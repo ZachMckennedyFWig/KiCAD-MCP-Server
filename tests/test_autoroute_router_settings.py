@@ -181,9 +181,16 @@ def test_autoroute_without_settings_is_unchanged(workdir, fake_jar):
     out, seen, _ = _autoroute(workdir, fake_jar, {})
     assert out["success"], out
     assert out["router_settings"] == []
-    assert [a for a in seen["cmd"] if a.startswith("--router.")] == [
-        next(a for a in seen["cmd"] if a.startswith("--router.job_timeout="))
-    ]
+    # Only the time budget and the optimizer thread count, which is always
+    # named so a count saved in Freerouting's settings file cannot cap it.
+    threads = fr_mod.optimizer_thread_count()
+    assert sorted(a for a in seen["cmd"] if a.startswith("--router.")) == sorted(
+        [
+            next(a for a in seen["cmd"] if a.startswith("--router.job_timeout=")),
+            f"--router.optimizer.max_threads={threads}",
+        ]
+    )
+    assert seen["cmd"][seen["cmd"].index("-mt") + 1] == str(threads)
 
 
 # Freerouting master 842ad835 with --router.bogus_setting=1 --router.via_costs=abc

@@ -51,7 +51,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from utils.jobs import JOBS, Job, JobContext, run_process
@@ -471,11 +473,40 @@ _UNFIXABLE_RE = re.compile(r"(\d+) unfixable violation")
 _PREEXISTING_RE = re.compile(r"Board has (\d+) pre-existing clearance violation")
 
 
+class AttemptProgressGroup:
+    """Job progress for attempts running side by side: the mean of their shares.
+
+    Sequential attempts each own a slice of the bar; parallel ones would move it
+    back and forth, so each reports its own fraction here instead.
+    """
+
+    def __init__(self, ctx: Optional[JobContext], attempts: int):
+        self.ctx = ctx
+        self.done = [0.0] * max(1, attempts)
+        self.lock = threading.Lock()
+
+    def update(self, attempt: int, fraction: float, message: str) -> None:
+        with self.lock:
+            i = attempt - 1
+            self.done[i] = max(self.done[i], min(1.0, max(0.0, fraction)))
+            frac = 0.12 + 0.72 * sum(self.done) / len(self.done)
+        if self.ctx is not None:
+            self.ctx.progress(frac, message)
+
+
 class FreeroutingProgress:
     """Turns Freerouting's log lines into progress events and a summary."""
 
-    def __init__(self, ctx: Optional[JobContext], max_passes: int, attempt: int, attempts: int):
+    def __init__(
+        self,
+        ctx: Optional[JobContext],
+        max_passes: int,
+        attempt: int,
+        attempts: int,
+        group: Optional["AttemptProgressGroup"] = None,
+    ):
         self.ctx = ctx
+        self.group = group
         self.max_passes = max(1, int(max_passes or 1))
         self.attempt = attempt
         self.attempts = attempts
@@ -491,6 +522,9 @@ class FreeroutingProgress:
 
     def _progress(self, message: str) -> None:
         if self.ctx is None:
+            return
+        if self.group is not None:
+            self.group.update(self.attempt, self.passes / self.max_passes, message)
             return
         base = 0.12 + 0.72 * (self.attempt - 1) / self.attempts
         span = 0.72 / self.attempts
@@ -746,6 +780,7 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Background body of an orchestrated autoroute (see module docstring)."""
     from commands.freerouting import (
         _KICAD_RULE_EXTENSIONS,
+        PARALLEL_START_STAGGER_S,
         _build_freerouting_cmd,
         _describe_exit,
         _kicad_rules_hint,
@@ -856,29 +891,44 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
     best = None
     best_tail: List[str] = []
     stop_reason = None
-    for idx in range(attempts):
-        ctx.check_cancelled()
+    # Freerouting routes on one thread, so best-of-N attempts run side by side
+    # (parallelAttempts). Each writes its own SES; results are read in order.
+    parallel = max(1, min(int(cfg.get("parallelAttempts") or 1), attempts))
+    group = AttemptProgressGroup(ctx, attempts) if parallel > 1 else None
+
+    def _attempt_ses(idx: int) -> str:
+        if attempts == 1:
+            return ses_path
+        return os.path.join(stage, f"{stem}.attempt{idx + 1}.ses")
+
+    def _run_attempt(idx: int) -> Dict[str, Any]:
+        if ctx.cancelled:
+            return {"idx": idx, "skipped": True}
+        if group is not None and idx < parallel:
+            # Each Freerouting start rewrites its user settings file.
+            time.sleep(idx * PARALLEL_START_STAGGER_S)
         mp = cfg["maxPasses"] if attempts == 1 else schedule[idx % len(schedule)]
+        a_ses = _attempt_ses(idx)
         try:
-            os.remove(ses_path)
+            os.remove(a_ses)
         except FileNotFoundError:
             pass
         cmd = _build_freerouting_cmd(
             cfg["jar"],
             dsn_path,
-            ses_path,
+            a_ses,
             mp,
             cfg["useDocker"],
             single_thread=attempts > 1,
             design_files=kicad_rule_files,
         )
-        tracker = FreeroutingProgress(ctx, mp, idx + 1, attempts)
+        tracker = FreeroutingProgress(ctx, mp, idx + 1, attempts, group=group)
         rule_lines: List[str] = []
 
-        def _on_line(line: str, _tracker=tracker, _lines=rule_lines) -> None:
-            _tracker.feed(line)
+        def _on_line(line: str) -> None:
+            tracker.feed(line)
             if kicad_rule_files and ("kicad_" in line or "KiCad" in line):
-                _lines.append(line)
+                rule_lines.append(line)
 
         ctx.log(f"--- Freerouting attempt {idx + 1}/{attempts} (max passes {mp}) ---")
         res = run_process(
@@ -888,54 +938,90 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
             timeout=cfg["timeout"],
             stall_timeout=cfg.get("stallTimeout"),
             on_line=_on_line,
+            log_prefix=f"[{idx + 1}] " if group is not None else "",
         )
-        if kicad_rule_files and kicad_rules is None and res["reason"] != "cancelled":
-            kicad_rules = _kicad_rules_report("\n".join(rule_lines), kicad_rule_files)
-        entry = {
-            "attempt": idx + 1,
-            "max_passes": mp,
-            "elapsed_seconds": res["elapsed"],
-            "stopReason": res["reason"],
-            **tracker.summary(),
+        if group is not None:
+            group.update(idx + 1, 1.0, f"Freerouting attempt {idx + 1}/{attempts} finished")
+        return {
+            "idx": idx,
+            "mp": mp,
+            "ses": a_ses,
+            "res": res,
+            "tracker": tracker,
+            "rule_lines": rule_lines,
         }
-        if res["reason"] == "cancelled":
-            entry["ok"] = False
+
+    if parallel > 1:
+        ctx.log(f"Running {attempts} Freerouting attempts, {parallel} at a time")
+    executor = ThreadPoolExecutor(max_workers=parallel) if parallel > 1 else None
+    outcomes = (
+        executor.map(_run_attempt, range(attempts))
+        if executor is not None
+        else (_run_attempt(i) for i in range(attempts))
+    )
+    try:
+        for out in outcomes:
+            if out.get("skipped"):
+                continue
+            idx, mp, res, tracker = out["idx"], out["mp"], out["res"], out["tracker"]
+            rule_text = "\n".join(out["rule_lines"])
+            if kicad_rule_files and kicad_rules is None and res["reason"] != "cancelled":
+                kicad_rules = _kicad_rules_report(rule_text, kicad_rule_files)
+            entry = {
+                "attempt": idx + 1,
+                "max_passes": mp,
+                "elapsed_seconds": res["elapsed"],
+                "stopReason": res["reason"],
+                **tracker.summary(),
+            }
+            if res["reason"] == "cancelled":
+                entry["ok"] = False
+                attempt_results.append(entry)
+                stop_reason = "cancelled"
+                break
+            if res["reason"] in ("timeout", "stalled") or res["returncode"] != 0:
+                entry["ok"] = False
+                if res["reason"] == "stalled":
+                    entry["error"] = (
+                        f"no progress for {cfg.get('stallTimeout')} s (no better pass score, "
+                        "no fewer unrouted, no new stage); Freerouting was stopped and wrote "
+                        "no SES"
+                    )
+                elif res["reason"] == "timeout":
+                    entry["error"] = f"attempt timed out after {cfg['timeout']} s"
+                else:
+                    entry["error"] = (
+                        f"exit code {res['returncode']}{_describe_exit(res['returncode'])}"
+                    )
+                if kicad_rule_files:
+                    entry["rules_log"] = _rules_log_line(rule_text, kicad_rule_files)
+                attempt_results.append(entry)
+                stop_reason = res["reason"]
+                continue
+            if not os.path.isfile(out["ses"]):
+                entry.update(ok=False, error="no SES produced")
+                attempt_results.append(entry)
+                continue
+            with open(out["ses"], "r", encoding="utf-8", errors="replace") as fh:
+                ses_text = fh.read()
+            score = _score_ses(ses_text, cfg.get("targetNets") or [])
+            entry.update(ok=True, **score)
             attempt_results.append(entry)
-            stop_reason = "cancelled"
-            break
-        if res["reason"] in ("timeout", "stalled") or res["returncode"] != 0:
-            entry["ok"] = False
-            if res["reason"] == "stalled":
-                entry["error"] = (
-                    f"no progress for {cfg.get('stallTimeout')} s (no better pass score, no "
-                    "fewer unrouted, no new stage); Freerouting was stopped and wrote no SES"
-                )
-            elif res["reason"] == "timeout":
-                entry["error"] = f"attempt timed out after {cfg['timeout']} s"
-            else:
-                entry["error"] = f"exit code {res['returncode']}{_describe_exit(res['returncode'])}"
-            if kicad_rule_files:
-                entry["rules_log"] = _rules_log_line("\n".join(rule_lines), kicad_rule_files)
-            attempt_results.append(entry)
-            stop_reason = res["reason"]
-            continue
-        if not os.path.isfile(ses_path):
-            entry.update(ok=False, error="no SES produced")
-            attempt_results.append(entry)
-            continue
-        with open(ses_path, "r", encoding="utf-8", errors="replace") as fh:
-            ses_text = fh.read()
-        score = _score_ses(ses_text, cfg.get("targetNets") or [])
-        entry.update(ok=True, **score)
-        attempt_results.append(entry)
-        # Fewer unrouted (Freerouting's own count) wins; SES score breaks ties.
-        rank = (
-            -(tracker.unrouted if tracker.unrouted is not None else 10**9),
-            score["score"],
-        )
-        if best is None or rank > best[0]:
-            best = (rank, idx, ses_text)
-            best_tail = list(res["tail"])
+            # Fewer unrouted (Freerouting's own count) wins; SES score breaks ties.
+            rank = (
+                -(tracker.unrouted if tracker.unrouted is not None else 10**9),
+                score["score"],
+            )
+            if best is None or rank > best[0]:
+                best = (rank, idx, ses_text)
+                best_tail = list(res["tail"])
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
+    if best is not None and attempts > 1:
+        # The canonical SES (kept with keepArtifacts) is the winning attempt's.
+        with open(ses_path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(best[2])
     _trim_shared_freerouting_log()
     result["freerouting"] = {
         "mode": "docker" if cfg["useDocker"] else "direct",

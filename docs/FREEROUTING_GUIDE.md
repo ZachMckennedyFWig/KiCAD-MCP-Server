@@ -111,6 +111,8 @@ Run the full autorouting workflow (export DSN, route, import SES).
 | `jobTimeout` | number | No | `timeout` minus 10 % (60–120 s); none when `timeout` < 120 s | Seconds Freerouting may route before it stops by itself and writes what it has (`--router.job_timeout`). Needs Freerouting 2.4 or later (older versions stop but write no session file). `0` passes no budget |
 | `routerSettings` | object | No | none | Freerouting settings for this run, e.g. `{"autorouter.priority_net_classes": ["DIFF"], "autorouter.plane_as_priority": true}`. Each is passed as `--router.<name>=<value>`. Freerouting skips a setting it does not know (a typo, or one the installed jar lacks) and keeps routing; those come back in `router_settings_rejected`. `autorouter.priority_net_classes` and `autorouter.plane_as_priority` are on Freerouting master only (merged 2026-11-07), not in a v2 release. With `attempts` above 1 the thread count (`max_threads`, `autorouter.max_threads`, `optimizer.max_threads`) is refused: best-of-N runs single-threaded so the attempts stay comparable |
 | `kicadRules` | boolean | No | true | Pass the board's `.kicad_dru` and `.kicad_pro` to Freerouting in `-de` (see below). `false` leaves them out |
+| `attempts` | number | No | 1 | Best-of-N: run Freerouting N times with varied max passes and import the best-scoring result |
+| `parallelAttempts` | number or `"auto"` | No | `auto`: `KICAD_MCP_AUTOROUTE_PARALLEL`, else one per physical core | How many of those attempts run at the same time. Freerouting routes on one thread, so this is what puts the other cores to work. `1` runs them one after another |
 
 **KiCad custom rules.** A DSN carries only the net-class clearances. The board's custom rules
 (`.kicad_dru`: isolation between voltage domains, larger or smaller clearances in an area) and
@@ -263,6 +265,30 @@ For complex boards, increase the timeout:
 ```
 Autoroute with timeout 600 and max passes 30.
 ```
+
+### Speed
+
+Freerouting's routing passes run on **one thread** (its log says "autorouter pass
+is single-threaded"); only the optimizer that follows has a thread pool. It has
+no GPU support. What helps, measured on a 208-net, 4-layer board (Ryzen 7 3700X,
+routing from scratch):
+
+- **Freerouting 2.6.0.** A routing pass took 67 s instead of 195 s on 2.5.0 and
+  left about half as many connections unrouted (65 vs 118 after pass 1). The
+  whole job (fanout, 20 passes, optimizer) finished in 13 minutes with 7
+  unrouted; 2.5.0 still had 150 unrouted after 11 minutes. Download it from the
+  [releases page](https://github.com/freerouting/freerouting/releases) and
+  replace `~/.kicad-mcp/freerouting.jar` (it needs Java 25 or later).
+- **Best-of-N in parallel.** `attempts: 8` runs the eight attempts side by side
+  (`parallelAttempts`, default one per physical core): 2243 s of routing took
+  292 s of wall time. Each attempt is a little slower than alone (shared memory
+  bandwidth), so expect roughly 5-7x on eight cores rather than 8x.
+- **The optimizer uses all cores again.** `autoroute` now names the optimizer
+  thread count on every run; before, a count of 1 saved in Freerouting's
+  settings file by an earlier best-of-N run could cap it.
+- **Give it a time budget.** With the default `timeout` of 300 s, Freerouting
+  gets `jobTimeout` 240 s and writes what it has routed by then. Raise
+  `timeout` (or pass `async: true` and poll `job_status`) for a dense board.
 
 ### Routing Quality
 

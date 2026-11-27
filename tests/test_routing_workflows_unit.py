@@ -449,6 +449,26 @@ def test_freerouting_progress_parser():
     assert fractions == sorted(fractions) and all(0 < f < 1 for f in fractions)
 
 
+def test_parallel_attempts_share_one_monotone_progress_bar():
+    """Attempts running side by side report into one group: the bar is the
+    mean of their shares, so it never jumps back when another attempt reports."""
+    ctx = _Ctx()
+    group = ap.AttemptProgressGroup(ctx, attempts=3)
+    trackers = [
+        ap.FreeroutingProgress(ctx, max_passes=10, attempt=i + 1, attempts=3, group=group)
+        for i in range(3)
+    ]
+    for line in LOG:
+        for t in reversed(trackers):  # interleaved, last attempt first
+            t.feed(line)
+    for i in range(3):
+        group.update(i + 1, 1.0, f"attempt {i + 1} finished")
+    fractions = [f for f, _ in ctx.events if f is not None]
+    assert fractions == sorted(fractions)
+    assert fractions[-1] == pytest.approx(0.84)
+    assert all(0.12 <= f <= 0.84 + 1e-9 for f in fractions)
+
+
 # --------------------------------------------------------------- evaluation
 
 

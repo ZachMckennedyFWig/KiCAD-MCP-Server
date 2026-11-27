@@ -42,6 +42,44 @@ All notable changes to the KiCAD MCP Server project are documented here.
 
 ### New Features
 
+- **`autoroute` runs best-of-N attempts in parallel (`parallelAttempts`).**
+  Freerouting routes on a single thread (its log says "autorouter pass is
+  single-threaded"; only its optimizer has a thread pool), so `attempts: N`
+  used one core for N times as long. The attempts now run side by side, by
+  default one per physical core (`KICAD_MCP_AUTOROUTE_PARALLEL`, or
+  `parallelAttempts` on the call; `1` runs them one after another as
+  before). Each writes its own SES, results are still scored in attempt
+  order, and each stays single-threaded (`-mt 1`), so N attempts never
+  oversubscribe the CPU.
+  - Both paths: the in-process autoroute and the orchestrated (`async`)
+    pipeline. In the pipeline the job's progress is the mean of the running
+    attempts, and each attempt's log lines are prefixed `[n]`.
+  - A best-of-N attempt that times out is now one failed attempt; it no longer
+    discards the attempts that finished.
+  - The orchestrated pipeline's kept SES (`keepArtifacts`) is the winning
+    attempt's, not the last one's.
+- **`autoroute` names the optimizer thread count on every run.** Freerouting
+  writes each run's settings back to its user settings file
+  (`%APPDATA%\freerouting\freerouting.json`, `~/.config/freerouting` on
+  Linux) and reads them at the next start. One best-of-N run's `-mt 1` was
+  saved there, and every later single-attempt run optimised on one thread
+  instead of all but one of the logical processors. A single attempt now
+  passes `-mt N --router.optimizer.max_threads=N` (N = logical processors
+  - 1) unless `routerSettings` names a thread count.
+
+- **Freerouting no longer opens console windows through Oracle's Java
+  launcher.** The Oracle installer puts
+  `Common Files\Oracle\Java\javapath\java.exe` on PATH: not Java but a small
+  launcher that starts the real
+  `java.exe` as a child. Started without a console window, as the server
+  starts every program, the launcher has no console, so that child opened a
+  console window of its own: one per Freerouting attempt (and per version
+  check), many at once with parallel attempts. `autoroute`, `check_freerouting`
+  and the orchestrated pipeline now resolve the launcher to the JDK the
+  installer recorded in the registry (`HKLM\SOFTWARE\JavaSoft\JDK`, current
+  version first) without running it, and use the launcher only when no JDK is
+  recorded.
+
 - **No console windows on Windows.** Under an MCP client every command-line
   program the server started got its own console window, which flashed up and
   took the focus: the Python worker, `kicad-cli` for DRC and exports, Java for

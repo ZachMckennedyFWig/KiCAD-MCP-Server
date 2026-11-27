@@ -82,6 +82,14 @@ def _java_on_path(monkeypatch):
     monkeypatch.setattr(fr_mod, "_find_java", lambda *a, **k: "java")
 
 
+@pytest.fixture(autouse=True)
+def _sequential_attempts(monkeypatch):
+    """These fakes hand out per-call results in call order, so the attempts run
+    one at a time here; the parallel runner has its own tests below."""
+    monkeypatch.setenv(fr_mod.AUTOROUTE_PARALLEL_ENV, "1")
+    monkeypatch.setattr(fr_mod, "PARALLEL_START_STAGGER_S", 0.0)
+
+
 @pytest.fixture()
 def workdir(tmp_path):
     # Pretend we have an existing board file
@@ -520,3 +528,139 @@ def test_killed_subprocess_is_reported_as_such(workdir, fake_jar):
 
     assert not out["success"]
     assert "terminated externally" in out["message"], out["message"]
+
+
+# ---------------------------------------------------------------------------
+# Parallel best-of-N: Freerouting routes on one thread, so attempts run side by
+# side. These fakes key each result on the attempt's -mp value, not call order.
+# ---------------------------------------------------------------------------
+def _passes_of(cmd):
+    return int(cmd[cmd.index("-mp") + 1])
+
+
+@pytest.mark.unit
+def test_parallel_attempts_overlap_and_still_pick_the_best(workdir, fake_jar, monkeypatch):
+    import threading
+    import time as _time
+
+    cc = _make_cmds(workdir / "test.kicad_pcb")
+    _patch_exec_mode(cc)
+    nets_by_passes = {10: 5, 20: 9, 30: 7, 40: 6}
+    lock = threading.Lock()
+    state = {"running": 0, "peak": 0, "ses": set()}
+
+    def fake_run(cmd, **kw):
+        with lock:
+            state["running"] += 1
+            state["peak"] = max(state["peak"], state["running"])
+            state["ses"].add(str(_ses_from_cmd(cmd)))
+        _time.sleep(0.2)
+        _ses_from_cmd(cmd).write_text(_make_ses(num_nets=nets_by_passes[_passes_of(cmd)]))
+        with lock:
+            state["running"] -= 1
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    with (
+        patch.object(fr_mod, "subprocess") as sp,
+        patch.dict(sys.modules, {"pcbnew": _stub_pcbnew()}),
+    ):
+        sp.run.side_effect = fake_run
+        sp.TimeoutExpired = TimeoutError
+        out = cc.autoroute(
+            {
+                "boardPath": str(workdir / "test.kicad_pcb"),
+                "freeroutingJar": str(fake_jar),
+                "attempts": 4,
+                "passSchedule": [10, 20, 30, 40],
+                "parallelAttempts": 4,
+            }
+        )
+
+    assert out["success"], out
+    assert state["peak"] > 1, "attempts should have run at the same time"
+    assert len(state["ses"]) == 4, "each attempt writes its own SES"
+    assert out["best_attempt"] == 2
+    assert [a["max_passes"] for a in out["attempts"]] == [10, 20, 30, 40]
+    # Best-of-N attempts stay single-threaded, so N of them never oversubscribe.
+    assert all(c.args[0][c.args[0].index("-mt") + 1] == "1" for c in sp.run.call_args_list)
+
+
+@pytest.mark.unit
+def test_a_timed_out_parallel_attempt_does_not_discard_the_others(workdir, fake_jar):
+    cc = _make_cmds(workdir / "test.kicad_pcb")
+    _patch_exec_mode(cc)
+
+    def fake_run(cmd, **kw):
+        if _passes_of(cmd) == 20:
+            raise TimeoutError("killed")
+        _ses_from_cmd(cmd).write_text(_make_ses(num_nets=_passes_of(cmd) // 10))
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    with (
+        patch.object(fr_mod, "subprocess") as sp,
+        patch.dict(sys.modules, {"pcbnew": _stub_pcbnew()}),
+    ):
+        sp.run.side_effect = fake_run
+        sp.TimeoutExpired = TimeoutError
+        out = cc.autoroute(
+            {
+                "boardPath": str(workdir / "test.kicad_pcb"),
+                "freeroutingJar": str(fake_jar),
+                "attempts": 3,
+                "passSchedule": [10, 20, 30],
+                "parallelAttempts": 3,
+            }
+        )
+
+    assert out["success"], out
+    assert out["best_attempt"] == 3
+    assert out["attempts"][1]["ok"] is False
+    assert "timed out" in out["attempts"][1]["error"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad", [0, -2, "many", True, 1.5j])
+def test_invalid_parallel_attempts_rejected(workdir, fake_jar, bad):
+    cc = _make_cmds(workdir / "test.kicad_pcb")
+    out = cc.autoroute(
+        {
+            "boardPath": str(workdir / "test.kicad_pcb"),
+            "freeroutingJar": str(fake_jar),
+            "attempts": 2,
+            "parallelAttempts": bad,
+        }
+    )
+    assert out["success"] is False
+    assert out["message"] == "Invalid parallelAttempts value"
+
+
+@pytest.mark.unit
+def test_parallel_default_is_one_per_physical_core(monkeypatch):
+    monkeypatch.delenv(fr_mod.AUTOROUTE_PARALLEL_ENV, raising=False)
+    monkeypatch.setattr(fr_mod.os, "cpu_count", lambda: 16)
+    assert fr_mod.resolve_parallel_attempts() == 8
+    assert fr_mod.resolve_parallel_attempts("auto") == 8
+    assert fr_mod.resolve_parallel_attempts(3) == 3
+    monkeypatch.setenv(fr_mod.AUTOROUTE_PARALLEL_ENV, "2")
+    assert fr_mod.resolve_parallel_attempts() == 2
+    assert fr_mod.resolve_parallel_attempts(5) == 5, "the call's value wins over the env var"
+    monkeypatch.setattr(fr_mod.os, "cpu_count", lambda: None)
+    monkeypatch.delenv(fr_mod.AUTOROUTE_PARALLEL_ENV)
+    assert fr_mod.resolve_parallel_attempts() == 1
+
+
+@pytest.mark.unit
+def test_single_attempt_names_the_optimizer_thread_count(monkeypatch):
+    """A count saved in Freerouting's settings file must not cap the optimizer."""
+    monkeypatch.setattr(fr_mod.os, "cpu_count", lambda: 16)
+    cmd = fr_mod._build_freerouting_cmd("fr.jar", "b.dsn", "b.ses", 20, False)
+    assert cmd[cmd.index("-mt") + 1] == "15"
+    assert "--router.optimizer.max_threads=15" in cmd
+    one = fr_mod._build_freerouting_cmd("fr.jar", "b.dsn", "b.ses", 20, False, single_thread=True)
+    assert one[one.index("-mt") + 1] == "1"
+    assert not any("optimizer.max_threads" in a for a in one)
+    own = fr_mod._build_freerouting_cmd(
+        "fr.jar", "b.dsn", "b.ses", 20, False, router_args=["--router.optimizer.max_threads=4"]
+    )
+    assert "-mt" not in own
+    assert own.count("--router.optimizer.max_threads=4") == 1

@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -40,6 +41,49 @@ DEFAULT_REQUIRED_JAVA = 21
 # runs to surface a better result than any single fixed value. Ported from
 # morningfire-pcb-automation/scripts/routing/freeroute_runner.py.
 DEFAULT_PASS_SCHEDULE = [50, 60, 65, 70, 75, 80, 85, 90, 55, 95]
+
+# Best-of-N attempts run side by side: Freerouting's routing stage uses one
+# thread ("the autorouter stage currently runs single-threaded"), so N
+# sequential attempts leave every other core idle. ``parallelAttempts`` on the
+# call, else this variable, else one attempt per physical core.
+AUTOROUTE_PARALLEL_ENV = "KICAD_MCP_AUTOROUTE_PARALLEL"
+# Seconds between the starts of the first wave of parallel attempts.
+PARALLEL_START_STAGGER_S = 1.0
+
+
+def default_parallel_attempts() -> int:
+    """One attempt per physical core (logical processors / 2 on an SMT CPU)."""
+    return max(1, (os.cpu_count() or 2) // 2)
+
+
+def resolve_parallel_attempts(requested: Any = None) -> int:
+    """``parallelAttempts`` as a positive int; ``None``/``"auto"`` reads the env var.
+
+    Raises ValueError for anything that is not a positive integer.
+    """
+    if requested is None or (isinstance(requested, str) and requested.strip().lower() == "auto"):
+        env = os.environ.get(AUTOROUTE_PARALLEL_ENV, "").strip()
+        if not env or env.lower() == "auto":
+            return default_parallel_attempts()
+        requested = env
+    if isinstance(requested, bool):
+        raise ValueError(
+            f"parallelAttempts must be a positive integer or 'auto'; got {requested!r}"
+        )
+    try:
+        n = int(requested)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"parallelAttempts must be a positive integer or 'auto'; got {requested!r}"
+        ) from None
+    if n < 1:
+        raise ValueError(f"parallelAttempts must be >= 1; got {n}")
+    return n
+
+
+def optimizer_thread_count() -> int:
+    """Freerouting's own default optimizer pool: logical processors minus one."""
+    return max(1, (os.cpu_count() or 2) - 1)
 
 
 def _jar_required_java(jar_path: str) -> int:
@@ -71,6 +115,70 @@ def _docker_image(required_java: int) -> str:
     return f"eclipse-temurin:{max(required_java, DEFAULT_REQUIRED_JAVA)}-jre"
 
 
+def _registry_java_homes() -> List[str]:
+    """JDK/JRE homes the Oracle and OpenJDK installers record, current version first."""
+    try:
+        import winreg
+    except ImportError:
+        return []
+    homes: List[str] = []
+    for base in (r"SOFTWARE\JavaSoft\JDK", r"SOFTWARE\JavaSoft\Java Runtime Environment"):
+        try:
+            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base)
+        except OSError:
+            continue
+        versions: List[str] = []
+        i = 0
+        while True:
+            try:
+                versions.append(winreg.EnumKey(key, i))
+            except OSError:
+                break
+            i += 1
+        try:
+            current = str(winreg.QueryValueEx(key, "CurrentVersion")[0])
+        except OSError:
+            current = ""
+
+        def _ver(v: str) -> Tuple[int, ...]:
+            return tuple(int(p) for p in re.findall(r"\d+", v))
+
+        ordered = sorted(versions, key=lambda v: (v != current, tuple(-n for n in _ver(v))))
+        for v in ordered:
+            try:
+                homes.append(str(winreg.QueryValueEx(winreg.OpenKey(key, v), "JavaHome")[0]))
+            except OSError:
+                continue
+    return homes
+
+
+def _is_java_launcher_shim(path: str) -> bool:
+    """The Oracle installer's ``Common Files\\Oracle\\Java\\javapath\\java.exe``.
+
+    It is not Java but a small launcher that starts the real ``java.exe`` as a
+    child. Started without a console window (the server's default), the shim
+    has no console, so that child gets a console window of its own: one window
+    per Freerouting attempt, flashing up while the user works.
+    """
+    low = os.path.normcase(os.path.abspath(path)).replace("/", "\\")
+    return "\\oracle\\java\\javapath" in low
+
+
+def _real_java(path: str) -> str:
+    """``path``, or for the Oracle launcher shim the ``java.exe`` it would start.
+
+    Read from the registry rather than by running the shim, which would itself
+    open a window. Falls back to ``path`` when no installed JDK is recorded.
+    """
+    if os.name != "nt" or not path or not _is_java_launcher_shim(path):
+        return path
+    for home in _registry_java_homes():
+        exe = os.path.join(home, "bin", "java.exe")
+        if os.path.isfile(exe):
+            return exe
+    return path
+
+
 def _find_java(required: int = DEFAULT_REQUIRED_JAVA) -> Optional[str]:
     """Find a java executable, preferring one that runs Java ``required``+.
 
@@ -95,7 +203,17 @@ def _find_java(required: int = DEFAULT_REQUIRED_JAVA) -> Optional[str]:
         "/usr/bin/java",
         "/usr/local/bin/java",
     ]
+    if os.name == "nt":
+        # Never the Oracle launcher shim (see _is_java_launcher_shim); and a JDK
+        # the installer recorded counts even when it is not on PATH.
+        candidates = [_real_java(c) for c in candidates]
+        candidates += [os.path.join(h, "bin", "java.exe") for h in _registry_java_homes()]
+        if which and _is_java_launcher_shim(which):
+            which = _real_java(which)
     found = [c for c in dict.fromkeys(candidates) if c == which or os.path.isfile(c)]
+    if os.name == "nt":
+        real = [c for c in found if not _is_java_launcher_shim(c)]
+        found = real + [c for c in found if c not in real]
     for candidate in found:
         if _java_version_ok(candidate, required):
             return candidate
@@ -991,7 +1109,17 @@ def _build_freerouting_cmd(
     best-of-N callers should pass this so each attempt's score reflects a
     valid routed board, not an artefact of MT optimisation.
     """
-    extra = ["-mt", "1"] if single_thread else []
+    if single_thread:
+        extra = ["-mt", "1"]
+    elif any("max_threads" in a.split("=", 1)[0] for a in (router_args or [])):
+        extra = []  # routerSettings names the thread count itself
+    else:
+        # Freerouting writes the settings of each run back to its user settings
+        # file (%APPDATA%\freerouting\freerouting.json) and reads them on the
+        # next start, so one best-of-N run's "-mt 1" left every later run
+        # optimising on a single thread. Name the count every time.
+        n = optimizer_thread_count()
+        extra = ["-mt", str(n), f"--router.optimizer.max_threads={n}"]
     if rules_path:
         extra += ["-dr", rules_path]
     if job_timeout:
@@ -1608,6 +1736,14 @@ class FreeroutingCommands:
                 "message": "Invalid attempts value",
                 "errorDetails": "attempts must be >= 1",
             }
+        try:
+            parallel_attempts = resolve_parallel_attempts(params.get("parallelAttempts"))
+        except ValueError as e:
+            return {
+                "success": False,
+                "message": "Invalid parallelAttempts value",
+                "errorDetails": str(e),
+            }
         target_nets = list(params.get("targetNets") or [])
         pass_schedule = list(params.get("passSchedule") or DEFAULT_PASS_SCHEDULE)
         if not pass_schedule:
@@ -1668,6 +1804,7 @@ class FreeroutingCommands:
                 timeout=timeout,
                 passes=passes,
                 attempts=attempts,
+                parallel_attempts=parallel_attempts,
                 target_nets=target_nets,
                 pass_schedule=pass_schedule,
                 use_docker=use_docker,
@@ -1763,6 +1900,10 @@ class FreeroutingCommands:
             return bad(str(exc))
         if attempts < 1 or max_passes < 1 or timeout <= 0 or (stall is not None and stall <= 0):
             return bad("attempts, passes, timeout and stallTimeout must be positive")
+        try:
+            parallel_attempts = resolve_parallel_attempts(params.get("parallelAttempts"))
+        except ValueError as exc:
+            return bad(str(exc))
         nets = params.get("nets")
         if nets is not None and (
             not isinstance(nets, list) or not all(isinstance(n, str) for n in nets) or not nets
@@ -1820,6 +1961,7 @@ class FreeroutingCommands:
             "evaluate": bool(params.get("evaluate", True)),
             "lockRouted": bool(params.get("lockRouted", False)),
             "kicadRules": params.get("kicadRules", True) is not False,
+            "parallelAttempts": min(parallel_attempts, attempts),
         }
         warnings = []
         if staged["source"] == "disk":
@@ -1851,6 +1993,7 @@ class FreeroutingCommands:
             **{k: options[k] for k in ("lockExisting", "stripRuleAreas", "attempts")},
             **{k: options[k] for k in ("timeout", "importMode", "evaluate", "lockRouted")},
             "kicadRules": options["kicadRules"],
+            "parallelAttempts": options["parallelAttempts"],
             "nets": nets,
             "stallTimeout": stall,
         }
@@ -1921,6 +2064,7 @@ class FreeroutingCommands:
         target_nets: List[Any],
         pass_schedule: List[Any],
         use_docker: bool,
+        parallel_attempts: int = 1,
     ) -> Dict[str, Any]:
         """Body of autoroute, running against a staged artifact directory."""
         import pcbnew
@@ -2027,42 +2171,51 @@ class FreeroutingCommands:
         # passSchedule. Always run single-threaded when scoring multiple
         # attempts so the optimiser doesn't introduce clearance violations
         # that would distort the comparison.
-        for idx in range(attempts):
+        #
+        # Freerouting's routing stage is single-threaded, so best-of-N attempts
+        # run side by side (parallelAttempts, default one per physical core).
+        # Each attempt writes its own SES, so none can read another's output
+        # (#249); results are still processed in attempt order.
+        parallel = min(parallel_attempts, attempts)
+
+        def _attempt_ses(idx: int) -> str:
             if attempts == 1:
-                attempt_passes = passes
-                single_thread = False
-            else:
-                attempt_passes = pass_schedule[idx % len(pass_schedule)]
-                single_thread = True
+                return ses_path
+            stem, ext = os.path.splitext(ses_path)
+            return f"{stem}.attempt{idx + 1}{ext}"
 
-            cmd = _build_freerouting_cmd(
-                jar_path,
-                dsn_path,
-                ses_path,
-                attempt_passes,
-                use_docker,
-                single_thread=single_thread,
-                rules_path=rules_path,
-                design_files=kicad_rule_files,
-                job_timeout=job_timeout,
-                router_args=router_args,
-            )
-            logger.info(
-                f"Freerouting attempt {idx + 1}/{attempts} "
-                f"(mp={attempt_passes}, mode={mode_label})"
-            )
-
-            # Remove the previous attempt's SES before launching: an attempt
-            # that exits 0 without writing output must read as "no SES", not
-            # silently re-score its predecessor's file (#249).
+        def _run_attempt(idx: int) -> Dict[str, Any]:
+            attempt_passes = passes if attempts == 1 else pass_schedule[idx % len(pass_schedule)]
+            out: Dict[str, Any] = {"idx": idx, "passes": attempt_passes, "ses": _attempt_ses(idx)}
+            if parallel > 1 and idx < parallel:
+                # Each Freerouting start rewrites its user settings file; do not
+                # start the first wave in the same instant.
+                time.sleep(idx * PARALLEL_START_STAGGER_S)
             try:
-                os.remove(ses_path)
-            except FileNotFoundError:
-                pass
-
-            attempt_start = time.time()
-            try:
-                proc = subprocess.run(
+                cmd = _build_freerouting_cmd(
+                    jar_path,
+                    dsn_path,
+                    out["ses"],
+                    attempt_passes,
+                    use_docker,
+                    single_thread=attempts > 1,
+                    rules_path=rules_path,
+                    design_files=kicad_rule_files,
+                    job_timeout=job_timeout,
+                    router_args=router_args,
+                )
+                logger.info(
+                    f"Freerouting attempt {idx + 1}/{attempts} "
+                    f"(mp={attempt_passes}, mode={mode_label})"
+                )
+                # An attempt that exits 0 without writing output must read as
+                # "no SES", never as a stale file (#249).
+                try:
+                    os.remove(out["ses"])
+                except FileNotFoundError:
+                    pass
+                attempt_start = time.time()
+                out["proc"] = subprocess.run(
                     cmd,
                     capture_output=True,
                     text=True,
@@ -2070,125 +2223,46 @@ class FreeroutingCommands:
                     cwd=os.path.dirname(dsn_path),
                     stdin=subprocess.DEVNULL,
                 )
-                attempt_elapsed = round(time.time() - attempt_start, 1)
-                if kicad_rule_files and kicad_rules is None:
-                    kicad_rules = _kicad_rules_report(
-                        (proc.stdout or "") + (proc.stderr or ""), kicad_rule_files
-                    )
+                out["elapsed"] = round(time.time() - attempt_start, 1)
             except subprocess.TimeoutExpired:
-                return {
-                    "success": False,
-                    "message": f"Freerouting timed out after {timeout}s",
-                    "errorDetails": (
-                        "Increase timeout or reduce board complexity. Nothing it routed was "
-                        "kept: "
-                        "Freerouting writes its result only when it ends"
-                        + (
-                            f", and no session file came out of its own time budget of "
-                            f"{job_timeout}s (--router.job_timeout). Freerouting before 2.4 "
-                            "stops at the budget but writes nothing; use 2.4 or later."
-                            if job_timeout
-                            else ". " + _no_budget_reason(timeout, params.get("jobTimeout"))
-                        )
-                    ),
-                    "attempts_completed": idx,
-                }
+                out["timeout"] = True
             except Exception as e:
-                return {
-                    "success": False,
-                    "message": "Failed to run Freerouting",
-                    "errorDetails": str(e),
-                    "attempts_completed": idx,
-                }
+                out["error"] = str(e)
+            return out
 
-            if proc.returncode != 0:
-                # Don't abort the whole best-of-N just because one attempt
-                # exits nonzero — record it and move on.
-                exit_note = _describe_exit(proc.returncode)
-                attempt_results.append(
-                    {
-                        "attempt": idx + 1,
-                        "max_passes": attempt_passes,
-                        "elapsed_seconds": attempt_elapsed,
-                        "ok": False,
-                        "exit_code": proc.returncode,
-                        "exit_reason": exit_note.lstrip(" -") or "nonzero exit",
-                        "stderr": (proc.stderr or "")[:200],
-                    }
-                )
-                if kicad_rule_files:
-                    attempt_results[-1]["rules_log"] = _rules_log_line(
-                        (proc.stdout or "") + "\n" + (proc.stderr or ""), kicad_rule_files
-                    )
-                if attempts == 1:
-                    failed: Dict[str, Any] = {
-                        "success": False,
-                        "message": (f"Freerouting exited with code {proc.returncode}{exit_note}"),
-                        "errorDetails": proc.stderr or proc.stdout,
-                        "elapsed_seconds": attempt_elapsed,
-                        "mode": mode_label,
-                    }
-                    if kicad_rule_files:
-                        failed["kicad_rules"] = kicad_rules
-                        failed["hint"] = _kicad_rules_hint(kicad_rule_files)
-                    return failed
-                continue
-
-            if not os.path.isfile(ses_path):
-                attempt_results.append(
-                    {
-                        "attempt": idx + 1,
-                        "max_passes": attempt_passes,
-                        "elapsed_seconds": attempt_elapsed,
-                        "ok": False,
-                        "error": "no SES produced",
-                    }
-                )
-                if attempts == 1:
-                    return {
-                        "success": False,
-                        "message": "Freerouting did not produce SES output",
-                        "errorDetails": (f"Expected at: {ses_path}. Stdout: {proc.stdout[:500]}"),
-                        "elapsed_seconds": attempt_elapsed,
-                    }
-                continue
-
-            # Score this attempt
-            with open(ses_path, "r", encoding="utf-8", errors="replace") as fh:
-                ses_text = fh.read()
-            score_info = _score_ses(ses_text, target_nets)
-            score = score_info["score"]
-            budget_reached = _TIME_BUDGET_MARKER in ((proc.stdout or "") + (proc.stderr or ""))
-            for key in _rejected_router_settings(
-                (proc.stdout or "") + (proc.stderr or ""), router_args
-            ):
-                if key not in rejected_settings:
-                    rejected_settings.append(key)
-            attempt_results.append(
-                {
-                    "attempt": idx + 1,
-                    "max_passes": attempt_passes,
-                    "elapsed_seconds": attempt_elapsed,
-                    "ok": True,
-                    "time_budget_reached": budget_reached,
-                    **score_info,
-                }
+        if parallel > 1:
+            logger.info(f"Running {attempts} Freerouting attempts, {parallel} at a time")
+        executor = ThreadPoolExecutor(max_workers=parallel) if parallel > 1 else None
+        outcomes = (
+            executor.map(_run_attempt, range(attempts))
+            if executor is not None
+            else (_run_attempt(i) for i in range(attempts))
+        )
+        try:
+            result_or_none = self._collect_attempts(
+                outcomes,
+                attempts,
+                timeout,
+                job_timeout,
+                params,
+                kicad_rule_files,
+                router_args,
+                target_nets,
+                best_ses_path,
+                mode_label,
             )
-            logger.info(
-                f"  attempt {idx + 1}: score={score} "
-                f"({score_info['nets']} nets, {score_info['segments']} segs, "
-                f"{score_info['vias']} vias)"
-            )
-
-            if score > best_score:
-                best_score = score
-                best_attempt_idx = idx
-                best_proc_stdout = proc.stdout or ""
-                best_budget_reached = budget_reached
-                # Snapshot the SES that produced this score so later
-                # attempts (which overwrite ses_path) don't clobber it.
-                shutil.copy2(ses_path, best_ses_path)
-
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True)
+        if "early_return" in result_or_none:
+            return result_or_none["early_return"]
+        attempt_results = result_or_none["attempt_results"]
+        best_score = result_or_none["best_score"]
+        best_attempt_idx = result_or_none["best_attempt_idx"]
+        best_proc_stdout = result_or_none["best_proc_stdout"]
+        best_budget_reached = result_or_none["best_budget_reached"]
+        rejected_settings = result_or_none["rejected_settings"]
+        kicad_rules = result_or_none["kicad_rules"]
         elapsed = round(time.time() - total_start, 1)
 
         if best_attempt_idx == -1:
@@ -2203,6 +2277,12 @@ class FreeroutingCommands:
                 all_failed["kicad_rules"] = kicad_rules
                 all_failed["hint"] = _kicad_rules_hint(kicad_rule_files)
             return all_failed
+        if parallel > 1:
+            attempt_seconds = sum(a.get("elapsed_seconds") or 0 for a in attempt_results)
+            logger.info(
+                f"{attempts} attempts took {elapsed}s wall time "
+                f"({attempt_seconds:.1f}s of routing, {parallel} at a time)"
+            )
 
         # Restore the winning SES as the canonical output file. Write to a
         # sibling path and rename over ses_path instead of truncating it in
@@ -2340,6 +2420,197 @@ class FreeroutingCommands:
                 os.path.join(board_dir, os.path.basename(best_ses_path)) if keep_artifacts else None
             )
         return response
+
+    def _collect_attempts(
+        self,
+        outcomes: Iterable[Dict[str, Any]],
+        attempts: int,
+        timeout: Any,
+        job_timeout: Optional[int],
+        params: Dict[str, Any],
+        kicad_rule_files: List[str],
+        router_args: List[str],
+        target_nets: List[str],
+        best_ses_path: str,
+        mode_label: str,
+    ) -> Dict[str, Any]:
+        """Score each attempt's outcome, in attempt order.
+
+        Returns ``{"early_return": reply}`` when a single attempt fails (the
+        legacy replies), otherwise the best attempt and the per-attempt rows.
+        """
+        attempt_results: List[Dict[str, Any]] = []
+        best_score = -1
+        best_attempt_idx = -1
+        best_proc_stdout = ""
+        best_budget_reached = False
+        rejected_settings: List[str] = []
+        kicad_rules: Optional[Dict[str, Any]] = None
+        for outcome in outcomes:
+            idx = outcome["idx"]
+            attempt_passes = outcome["passes"]
+            ses_path = outcome["ses"]
+            if outcome.get("timeout"):
+                if attempts == 1:
+                    return {
+                        "early_return": {
+                            "success": False,
+                            "message": f"Freerouting timed out after {timeout}s",
+                            "errorDetails": (
+                                "Increase timeout or reduce board complexity. Nothing it "
+                                "routed was kept: Freerouting writes its result only when it "
+                                "ends"
+                                + (
+                                    f", and no session file came out of its own time budget "
+                                    f"of {job_timeout}s (--router.job_timeout). Freerouting "
+                                    "before 2.4 stops at the budget but writes nothing; use "
+                                    "2.4 or later."
+                                    if job_timeout
+                                    else ". " + _no_budget_reason(timeout, params.get("jobTimeout"))
+                                )
+                            ),
+                            "attempts_completed": idx,
+                        }
+                    }
+                # Best-of-N: a timed-out attempt is one failed attempt; the
+                # others (possibly run alongside it) still count.
+                attempt_results.append(
+                    {
+                        "attempt": idx + 1,
+                        "max_passes": attempt_passes,
+                        "elapsed_seconds": timeout,
+                        "ok": False,
+                        "error": f"timed out after {timeout}s",
+                    }
+                )
+                continue
+            if "error" in outcome:
+                if attempts == 1:
+                    return {
+                        "early_return": {
+                            "success": False,
+                            "message": "Failed to run Freerouting",
+                            "errorDetails": outcome["error"],
+                            "attempts_completed": idx,
+                        }
+                    }
+                attempt_results.append(
+                    {
+                        "attempt": idx + 1,
+                        "max_passes": attempt_passes,
+                        "ok": False,
+                        "error": outcome["error"],
+                    }
+                )
+                continue
+            proc = outcome["proc"]
+            attempt_elapsed = outcome["elapsed"]
+            if kicad_rule_files and kicad_rules is None:
+                kicad_rules = _kicad_rules_report(
+                    (proc.stdout or "") + (proc.stderr or ""), kicad_rule_files
+                )
+
+            if proc.returncode != 0:
+                # Don't abort the whole best-of-N just because one attempt
+                # exits nonzero — record it and move on.
+                exit_note = _describe_exit(proc.returncode)
+                attempt_results.append(
+                    {
+                        "attempt": idx + 1,
+                        "max_passes": attempt_passes,
+                        "elapsed_seconds": attempt_elapsed,
+                        "ok": False,
+                        "exit_code": proc.returncode,
+                        "exit_reason": exit_note.lstrip(" -") or "nonzero exit",
+                        "stderr": (proc.stderr or "")[:200],
+                    }
+                )
+                if kicad_rule_files:
+                    attempt_results[-1]["rules_log"] = _rules_log_line(
+                        (proc.stdout or "") + "\n" + (proc.stderr or ""), kicad_rule_files
+                    )
+                if attempts == 1:
+                    failed: Dict[str, Any] = {
+                        "success": False,
+                        "message": (f"Freerouting exited with code {proc.returncode}{exit_note}"),
+                        "errorDetails": proc.stderr or proc.stdout,
+                        "elapsed_seconds": attempt_elapsed,
+                        "mode": mode_label,
+                    }
+                    if kicad_rule_files:
+                        failed["kicad_rules"] = kicad_rules
+                        failed["hint"] = _kicad_rules_hint(kicad_rule_files)
+                    return {"early_return": failed}
+                continue
+
+            if not os.path.isfile(ses_path):
+                attempt_results.append(
+                    {
+                        "attempt": idx + 1,
+                        "max_passes": attempt_passes,
+                        "elapsed_seconds": attempt_elapsed,
+                        "ok": False,
+                        "error": "no SES produced",
+                    }
+                )
+                if attempts == 1:
+                    return {
+                        "early_return": {
+                            "success": False,
+                            "message": "Freerouting did not produce SES output",
+                            "errorDetails": (
+                                f"Expected at: {ses_path}. Stdout: {proc.stdout[:500]}"
+                            ),
+                            "elapsed_seconds": attempt_elapsed,
+                        }
+                    }
+                continue
+
+            # Score this attempt
+            with open(ses_path, "r", encoding="utf-8", errors="replace") as fh:
+                ses_text = fh.read()
+            score_info = _score_ses(ses_text, target_nets)
+            score = score_info["score"]
+            budget_reached = _TIME_BUDGET_MARKER in ((proc.stdout or "") + (proc.stderr or ""))
+            for key in _rejected_router_settings(
+                (proc.stdout or "") + (proc.stderr or ""), router_args
+            ):
+                if key not in rejected_settings:
+                    rejected_settings.append(key)
+            attempt_results.append(
+                {
+                    "attempt": idx + 1,
+                    "max_passes": attempt_passes,
+                    "elapsed_seconds": attempt_elapsed,
+                    "ok": True,
+                    "time_budget_reached": budget_reached,
+                    **score_info,
+                }
+            )
+            logger.info(
+                f"  attempt {idx + 1}: score={score} "
+                f"({score_info['nets']} nets, {score_info['segments']} segs, "
+                f"{score_info['vias']} vias)"
+            )
+
+            if score > best_score:
+                best_score = score
+                best_attempt_idx = idx
+                best_proc_stdout = proc.stdout or ""
+                best_budget_reached = budget_reached
+                # Snapshot the SES that produced this score so later
+                # attempts (which overwrite ses_path) don't clobber it.
+                shutil.copy2(ses_path, best_ses_path)
+
+        return {
+            "attempt_results": attempt_results,
+            "best_score": best_score,
+            "best_attempt_idx": best_attempt_idx,
+            "best_proc_stdout": best_proc_stdout,
+            "best_budget_reached": best_budget_reached,
+            "rejected_settings": rejected_settings,
+            "kicad_rules": kicad_rules,
+        }
 
     def export_dsn(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Export the board to Specctra DSN format only."""

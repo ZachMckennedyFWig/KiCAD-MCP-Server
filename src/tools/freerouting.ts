@@ -53,7 +53,13 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
         .min(1)
         .optional()
         .describe(
-          "Number of Freerouting runs to try (default: 1 — backward-compatible). When > 1, runs best-of-N: scores each attempt by routing completeness and keeps the SES with the highest score. Recommended: 3–5 for dense boards.",
+          "Number of Freerouting runs to try (default: 1 — backward-compatible). When > 1, runs best-of-N: scores each attempt by routing completeness and keeps the SES with the highest score. The attempts run side by side (see parallelAttempts), so on a multi-core PC N attempts take about as long as one. Recommended: 3–5 for dense boards, or one per physical core.",
+        ),
+      parallelAttempts: z
+        .union([z.number().int().min(1), z.literal("auto")])
+        .optional()
+        .describe(
+          "How many best-of-N attempts run at the same time (default 'auto': KICAD_MCP_AUTOROUTE_PARALLEL, else one per physical core). Freerouting's routing stage uses a single thread, so running attempts in parallel is what uses the other cores. 1 runs them one after another.",
         ),
       targetNets: z
         .array(z.string())
