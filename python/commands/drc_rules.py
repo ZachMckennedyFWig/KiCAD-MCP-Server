@@ -365,7 +365,9 @@ class DrcRuleCommands:
         shutil.copyfile(board, staged_board)
         if pro and os.path.isfile(pro):
             shutil.copyfile(pro, os.path.join(stage, stem + ".kicad_pro"))
-        with open(os.path.join(stage, stem + ".kicad_dru"), "w", encoding="utf-8") as fh:
+        with open(
+            os.path.join(stage, stem + ".kicad_dru"), "w", encoding="utf-8", newline=""
+        ) as fh:
             fh.write(dru_text)
         src_dir = os.path.dirname(pro or board)
         prj_mod = src_dir.replace("\\", "/")
@@ -374,7 +376,7 @@ class DrcRuleCommands:
             if os.path.isfile(src):
                 with open(src, "r", encoding="utf-8") as fh:
                     t = fh.read().replace("${KIPRJMOD}", prj_mod).replace("$(KIPRJMOD)", prj_mod)
-                with open(os.path.join(stage, table), "w", encoding="utf-8") as fh:
+                with open(os.path.join(stage, table), "w", encoding="utf-8", newline="") as fh:
                     fh.write(t)
         return stage, staged_board
 
@@ -430,7 +432,11 @@ class DrcRuleCommands:
                 cmd += ["--units", "mm", *flags, staged_board]
                 procs[label] = (
                     subprocess.Popen(
-                        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        stdin=subprocess.DEVNULL,
+                        text=True,
                     ),
                     out_json,
                 )

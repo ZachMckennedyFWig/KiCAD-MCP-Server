@@ -295,6 +295,7 @@ def _net_drc_violations(cli, pcb: Path, net: str):
         check=True,
         capture_output=True,
         timeout=300,
+        stdin=subprocess.DEVNULL,
     )
     data = json.loads(report.read_text(encoding="utf-8"))
     tag = f"[{net}]"

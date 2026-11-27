@@ -296,7 +296,7 @@ def record_run(kind: str, target_path: str, violations: List[Dict[str, Any]]) ->
         tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            with open(tmp, "w", encoding="utf-8") as fh:
+            with open(tmp, "w", encoding="utf-8", newline="") as fh:
                 fh.write(payload)
             os.replace(tmp, path)
             return str(path)

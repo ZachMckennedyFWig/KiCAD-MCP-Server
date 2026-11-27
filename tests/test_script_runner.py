@@ -137,6 +137,7 @@ def _child_has_pcbnew() -> bool:
             [sr._interpreter(), "-c", code, str(Path(sr.__file__).resolve().parents[1])],
             capture_output=True,
             timeout=60,
+            stdin=subprocess.DEVNULL,
         )
         return proc.returncode == 0
     except Exception:

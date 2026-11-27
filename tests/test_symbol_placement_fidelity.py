@@ -723,7 +723,9 @@ def _kicad_cli():
 
 
 def _cli_major(cli: str) -> str:
-    out = subprocess.run([cli, "version"], capture_output=True, text=True, timeout=60).stdout
+    out = subprocess.run(
+        [cli, "version"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL
+    ).stdout
     return out.strip().split(".")[0]
 
 
@@ -776,6 +778,7 @@ def test_kicad_cli_netlist_and_erc_agree_with_placement(tmp_path):
         check=True,
         capture_output=True,
         timeout=300,
+        stdin=subprocess.DEVNULL,
     )
     actual = {}
     for n in ET.parse(net).getroot().findall(".//net"):
@@ -784,11 +787,26 @@ def test_kicad_cli_netlist_and_erc_agree_with_placement(tmp_path):
     wrong = {k: (v, actual.get(k)) for k, v in expected.items() if actual.get(k) != v}
     assert not wrong, f"labels bound to the wrong pins (expected, got): {wrong}"
 
+    # conftest points KiCad's config variables at an empty per-test directory
+    # (upstream ffb0b1c), so kicad-cli no longer sees the user's global
+    # sym-lib-table. Give the project its own table for the stock libraries,
+    # or every symbol is reported as lib_symbol_issues ("library not in the
+    # current configuration").
+    rows = "".join(
+        f'  (lib (name "{lib}")(type "KiCad")(uri "{_stock_library(lib).as_posix()}")'
+        '(options "")(descr ""))\n'
+        for lib in sorted({lib for lib, _ in _STOCK})
+    )
+    (tmp_path / "sym-lib-table").write_bytes(f"(sym_lib_table\n{rows})\n".encode("utf-8"))
+    if not sch.with_suffix(".kicad_pro").exists():
+        sch.with_suffix(".kicad_pro").write_bytes(b"{}\n")
+
     erc = tmp_path / "erc.rpt"
     subprocess.run(
         [cli, "sch", "erc", "--severity-all", "-o", str(erc), str(sch)],
         capture_output=True,
         timeout=300,
+        stdin=subprocess.DEVNULL,
     )
     report = erc.read_text(encoding="utf-8", errors="replace")
     assert "lib_symbol_mismatch" not in report and "lib_symbol_issues" not in report, report

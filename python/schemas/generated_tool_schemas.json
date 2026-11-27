@@ -1142,7 +1142,7 @@
         },
         "reference": {
           "type": "string",
-          "description": "Component reference (e.g., R1, U1)"
+          "description": "Component reference (e.g., R1, U1). Required except for power symbols: for power:GND, … omit it or pass \"#PWR?\" to use the next free #PWRnn in the project (power:PWR_FLAG gets the next free #FLGnn). A non-power symbol placed without a reference is an error."
         },
         "value": {
           "type": "string",
@@ -1185,8 +1185,7 @@
       },
       "required": [
         "schematicPath",
-        "symbol",
-        "reference"
+        "symbol"
       ],
       "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
@@ -1977,7 +1976,7 @@
   },
   "autoplace_schematic_fields": {
     "name": "autoplace_schematic_fields",
-    "description": "Automatically reposition every component's Reference and Value field so they sit outside the component body AND outside any net labels attached to its pins, avoiding collisions with other components and already-placed fields. Like KiCAD's built-in field auto-placement but net-label aware. Optionally limit to specific references.",
+    "description": "Automatically reposition every component's Reference and Value field so they sit horizontally outside the component body AND outside any net labels attached to its pins, avoiding collisions with other components and already-placed fields (rotation-aware for 90°/270° symbols). Like KiCAD's built-in field auto-placement but net-label aware. Optionally limit to specific references.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2090,6 +2089,10 @@
             "type": "string"
           },
           "description": "Leave these nets (names or globs) out of the routing job, e.g. high-current nets you will pour by hand."
+        },
+        "kicadRules": {
+          "type": "boolean",
+          "description": "Pass the board's .kicad_dru (custom design rules: isolation, per-area clearances) and .kicad_pro (minimum track width) to Freerouting, which a DSN does not carry (default: true; a board without them is unaffected). Freerouting master after 2.5.0 applies them; 2.2 to 2.5.0 log them as unknown and 2.0/2.1 skip them silently, and both route with net-class clearances only. The reply's kicad_rules says which: applied, ignored (logged as unknown), unconfirmed (not mentioned in the log, so not used), and the rules Freerouting could only approximate (warnings, e.g. creepage applied as its clearance). false leaves them out."
         },
         "keepArtifacts": {
           "type": "boolean",
@@ -2265,7 +2268,7 @@
   },
   "batch_add_and_connect": {
     "name": "batch_add_and_connect",
-    "description": "Place multiple components AND wire their nets in a single call — the fewest-round-trip way to build a subcircuit. Each component is like batch_add_components plus an optional 'nets' map {pin: netName}. Components are placed first, then nets are connected via batch_connect. labelType selects 'label' (sheet-local, default) or 'global_label' (cross-sheet by name) for all the nets wired in this call.",
+    "description": "Place multiple components AND wire their nets in a single call — the fewest-round-trip way to build a subcircuit. Each component is like batch_add_components plus an optional 'nets' map {pin: netName}. Components are placed first, then nets are connected via batch_connect. labelType selects 'label' (sheet-local, default) or 'global_label' (cross-sheet by name) for all the nets wired in this call. Labels can land on Reference/Value text placed earlier; run autoplace_schematic_fields afterwards to move that text clear (connectivity is not touched).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2282,7 +2285,8 @@
                 "type": "string"
               },
               "reference": {
-                "type": "string"
+                "type": "string",
+                "description": "Reference designator. Optional only for power symbols, which get the next free #PWRnn (PWR_FLAG: #FLGnn); their nets follow the number chosen."
               },
               "value": {
                 "type": "string"
@@ -2318,8 +2322,7 @@
               }
             },
             "required": [
-              "symbol",
-              "reference"
+              "symbol"
             ],
             "additionalProperties": false
           },
@@ -2383,7 +2386,7 @@
               },
               "reference": {
                 "type": "string",
-                "description": "Reference designator (e.g., R1)"
+                "description": "Reference designator (e.g., R1). Required except for power symbols: for power:GND, … omit it or pass \"#PWR?\" to use the next free #PWRnn in the project (power:PWR_FLAG: #FLGnn); the reply names the number chosen."
               },
               "value": {
                 "type": "string"
@@ -2419,8 +2422,7 @@
               }
             },
             "required": [
-              "symbol",
-              "reference"
+              "symbol"
             ],
             "additionalProperties": false
           },
@@ -2489,7 +2491,7 @@
   },
   "batch_connect": {
     "name": "batch_connect",
-    "description": "Place net labels on multiple pins in one call to wire nets quickly. 'connections' is a map {reference: {pin: netName}} where pin is a number or name. labelType selects 'label' (sheet-local, the default) or 'global_label' (connects across all sheets by name — use this for power rails and any net that spans sheets). For local labels, if a label for the same net lies straight out in front of the pin, on the pin's axis, a straight wire is drawn to it instead of a duplicate label (never diagonal); when that wire would land on or cross another object a plain label is placed instead. stubLength draws a wire that long out of each pin and puts the label at its end. All labels and wires are written in one pass, so a batch never stops half-written. Global labels are placed one-per-pin since they join their net by name. On two-pin parts a label whose text would overlap a visible Reference/Value field is moved 2.54 or 5.08 mm out along the pin with a stub wire (avoidFieldOverlap, default true; an explicit stubLength wins). scope='auto' picks global_label per net when the name is already used on another sheet of the hierarchy, else a local label (each placed row then reports labelType). Set replace=true to remove every existing label (local, global, hierarchical) on each pin first, an earlier run's stub wire and the label at its end, plus a wire run from the pin that ends at a label of another net (e.g. an earlier auto-wire to another pin's label) when nothing else hangs off it; removals happen in the same write as the new labels. Coordinates are schematic mm, origin top-left, Y down. Returns {success, message, placed:[{ref, pin, net, position:{x,y}, label_position?, wire?, note?, replaced?}], failed:[{ref, pin, reason}], warnings?}. Warns only about nets touched by this call that hold a power_in pin and no power_out pin (PWR_FLAG or regulator output) anywhere in the sheet hierarchy.",
+    "description": "Place net labels on multiple pins in one call to wire nets quickly. 'connections' is a map {reference: {pin: netName}} where pin is a number or name. labelType selects 'label' (sheet-local, the default) or 'global_label' (connects across all sheets by name — use this for power rails and any net that spans sheets). For local labels, if a label for the same net lies straight out in front of the pin, on the pin's axis, a straight wire is drawn to it instead of a duplicate label (never diagonal); when that wire would land on or cross another object a plain label is placed instead. stubLength draws a wire that long out of each pin and puts the label at its end. All labels and wires are written in one pass, so a batch never stops half-written. Global labels are placed one-per-pin since they join their net by name. On two-pin parts a label whose text would overlap a visible Reference/Value field is moved 2.54 or 5.08 mm out along the pin with a stub wire (avoidFieldOverlap, default true; an explicit stubLength wins). scope='auto' picks global_label per net when the name is already used on another sheet of the hierarchy, else a local label (each placed row then reports labelType). Set replace=true to remove every existing label (local, global, hierarchical) on each pin first, an earlier run's stub wire and the label at its end, plus a wire run from the pin that ends at a label of another net (e.g. an earlier auto-wire to another pin's label) when nothing else hangs off it; removals happen in the same write as the new labels. Coordinates are schematic mm, origin top-left, Y down. Returns {success, message, placed:[{ref, pin, net, position:{x,y}, label_position?, wire?, note?, replaced?}], failed:[{ref, pin, reason}], warnings?}. Warns only about nets touched by this call that hold a power_in pin and no power_out pin anywhere in the sheet hierarchy, saying what a PWR_FLAG does and that one belongs only where the rail is supplied from off the sheet (a connector or a battery). Labels can still land on Reference/Value text of other parts; run autoplace_schematic_fields afterwards to move that text clear (connectivity is not touched).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2685,7 +2687,7 @@
   },
   "batch_set_schematic_property_positions": {
     "name": "batch_set_schematic_property_positions",
-    "description": "Move many Reference/Value field labels in a single file read/write — far faster than repeated set_schematic_property_position calls. Pass an 'updates' array; each item is {reference, property:'Reference'|'Value', x, y, angle?, visible?}. Returns per-item applied/failed lists.",
+    "description": "Move many Reference/Value field labels in a single file read/write — far faster than repeated set_schematic_property_position calls. Pass an 'updates' array; each item is {reference, property:'Reference'|'Value', x, y, angle?, visible?}. Each optional 'angle' is sheet-absolute as drawn (0 = horizontal, 90 = vertical) and converted to the symbol's local frame; omitting 'angle' preserves the existing field angle. Returns per-item applied (with stored_angle, drawn_angle, effective_justify) and failed lists.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2716,7 +2718,7 @@
               },
               "angle": {
                 "type": "number",
-                "default": 0
+                "description": "Desired sheet-absolute text angle in degrees (0 = horizontal, 90 = vertical); omit to preserve existing angle"
               },
               "visible": {
                 "type": "boolean",
@@ -4094,6 +4096,33 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "create_variant": {
+    "name": "create_variant",
+    "description": "Register a named assembly variant in a KiCad project.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to the saved .kicad_pro project file"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "projectPath",
+        "name"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "delete_component": {
     "name": "delete_component",
     "description": "Remove a component from the PCB by its reference designator.",
@@ -4219,7 +4248,7 @@
   },
   "delete_schematic_wire": {
     "name": "delete_schematic_wire",
-    "description": "Remove a wire from the schematic by start and end coordinates.",
+    "description": "Remove one wire segment from the schematic by its start and end coordinates. Both stored end points must lie within 0.5 mm of start and end (in either order). A run that KiCad split into several segments at a junction or a T is deleted one segment at a time. On a miss, the reply lists the wire segments at each point with their stored coordinates.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -6890,6 +6919,41 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "export_variant_bom": {
+    "name": "export_variant_bom",
+    "description": "Export the bill of materials for a named assembly variant.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to the saved .kicad_pro project file"
+        },
+        "variant": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Registered assembly variant name"
+        },
+        "outputPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path for the output CSV file"
+        },
+        "excludeDnp": {
+          "type": "boolean",
+          "description": "Exclude do-not-populate components from the BOM"
+        }
+      },
+      "required": [
+        "projectPath",
+        "variant",
+        "outputPath"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "fab_package": {
     "name": "fab_package",
     "description": "One-call JLCPCB fabrication package (MCP_ISSUES F3). Writes into outputDir: gerbers/ (all copper, mask, paste, silk, Edge.Cuts, job file, Excellon PTH/NPTH + Gerber X2 drill maps) and <board>_gerbers_JLCPCB.zip; <board>_BOM_JLCPCB.csv (Comment, Designator, Footprint, LCSC Part #); <board>_CPL_JLCPCB.csv (Designator, Mid X, Mid Y, Layer, Rotation, from kicad-cli pos, mm) with the JLC rotation-correction table applied (SOT-23 +180, QFN/SOIC/TSSOP +270, ...; configurable, every correction is listed); <board>_HAND_SOLDER_parts.csv (handSolder refs: not assembled, still listed with LCSC); <board>-pos.csv; <board>_fab_report.json.\nAlso runs the fee/stock report (jlc_bom_report), DRC (project rules, schematic parity, saved zone fills) and ERC, re-checks stored assert_connectivity sets and schematic/board parity. Reads the SAVED board and schematic; never modifies the design. Takes up to a few minutes on large boards.\nReturns {readyToOrder, blockers[], warnings[], files{gerberZip, bom, cpl, handSolder, pos, report}, counts{bomLines, assembledParts, cplRows, handSolderLines, gerberFiles, drillFiles, missingLcsc}, rotationCorrections[{ref, package, kicad, jlc, rule}], fees{totals, lines}, checks{drc, erc, connectivity, parity}}.",
@@ -7572,6 +7636,43 @@
       },
       "required": [
         "reference"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "get_component_variant": {
+    "name": "get_component_variant",
+    "description": "Read a component's DNP and field overrides for an assembly variant.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to the saved .kicad_pro project file"
+        },
+        "schematicPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to the .kicad_sch containing the component"
+        },
+        "reference": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Component reference, e.g. R1"
+        },
+        "variant": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Registered assembly variant name"
+        }
+      },
+      "required": [
+        "projectPath",
+        "schematicPath",
+        "reference",
+        "variant"
       ],
       "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
@@ -9466,6 +9567,25 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "list_variants": {
+    "name": "list_variants",
+    "description": "List the assembly variants registered in a KiCad project.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to the saved .kicad_pro project file"
+        }
+      },
+      "required": [
+        "projectPath"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "modify_trace": {
     "name": "modify_trace",
     "description": "Modify an existing trace (change width, layer, or net).",
@@ -9875,16 +9995,11 @@
                 "type": "array",
                 "items": {
                   "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
                   "minItems": 2,
-                  "maxItems": 2,
-                  "items": [
-                    {
-                      "type": "number"
-                    },
-                    {
-                      "type": "number"
-                    }
-                  ]
+                  "maxItems": 2
                 }
               },
               {
@@ -12380,6 +12495,61 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "set_component_variant": {
+    "name": "set_component_variant",
+    "description": "Set or remove a component's DNP and field overrides for an assembly variant.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to the saved .kicad_pro project file"
+        },
+        "schematicPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to the .kicad_sch containing the component"
+        },
+        "reference": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Component reference, e.g. R1"
+        },
+        "variant": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Registered assembly variant name"
+        },
+        "dnp": {
+          "type": "boolean",
+          "description": "Override do-not-populate for this variant"
+        },
+        "fields": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": "Field overrides by name; null removes that field's override"
+        },
+        "reset": {
+          "type": "boolean",
+          "description": "Remove all overrides for this component and variant"
+        }
+      },
+      "required": [
+        "projectPath",
+        "schematicPath",
+        "reference",
+        "variant"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "set_design_rules": {
     "name": "set_design_rules",
     "description": "Configure PCB design rules: clearance, track width, via dimensions and courtyard requirements.",
@@ -12731,7 +12901,7 @@
   },
   "set_schematic_property_position": {
     "name": "set_schematic_property_position",
-    "description": "Move a component's Reference or Value field label to an absolute (x, y) coordinate (mm), optionally rotating or hiding it. Only 'Reference' and 'Value' are supported. Use autoplace_schematic_fields to place all of them automatically.",
+    "description": "Move a component's Reference or Value field label to an absolute (x, y) coordinate (mm), optionally rotating or hiding it. When 'angle' is provided, it is the desired sheet-absolute angle as drawn (0 = horizontal, 90 = vertical) and is converted automatically to KiCad's symbol-local frame. When 'angle' is omitted, the field's existing stored angle is preserved. Returns stored_angle, drawn_angle, and effective_justify (accounting for symbol rotation and mirror) so callers know where the text renders relative to the anchor. Only 'Reference' and 'Value' are supported. Use autoplace_schematic_fields to place all of them automatically.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -12761,8 +12931,7 @@
         },
         "angle": {
           "type": "number",
-          "default": 0,
-          "description": "Text angle in degrees (default 0)"
+          "description": "Desired text angle as drawn on the sheet in degrees (0 = horizontal, 90 = vertical). Converted to the symbol's local frame automatically. Omit to keep the existing field angle."
         },
         "visible": {
           "type": "boolean",
@@ -13090,16 +13259,11 @@
                   },
                   {
                     "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
                     "minItems": 2,
-                    "maxItems": 2,
-                    "items": [
-                      {
-                        "type": "number"
-                      },
-                      {
-                        "type": "number"
-                      }
-                    ]
+                    "maxItems": 2
                   }
                 ],
                 "description": "Potential (V) against the shared reference: a number for a fixed node, [min, max] for one that swings"
@@ -13174,16 +13338,11 @@
                 },
                 {
                   "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
                   "minItems": 2,
-                  "maxItems": 2,
-                  "items": [
-                    {
-                      "type": "number"
-                    },
-                    {
-                      "type": "number"
-                    }
-                  ]
+                  "maxItems": 2
                 }
               ]
             },
@@ -13497,16 +13656,11 @@
                   "anyOf": [
                     {
                       "type": "array",
+                      "items": {
+                        "type": "number"
+                      },
                       "minItems": 2,
-                      "maxItems": 2,
-                      "items": [
-                        {
-                          "type": "number"
-                        },
-                        {
-                          "type": "number"
-                        }
-                      ]
+                      "maxItems": 2
                     },
                     {
                       "type": "object",

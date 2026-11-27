@@ -89,6 +89,27 @@ All notable changes to the KiCAD MCP Server project are documented here.
     threshold, a plain 15 s DRC was deferred and its result arrived through
     `job_status`.
 
+- **Batch labelling tools point to `autoplace_schematic_fields`.** Labels that
+  `batch_add_and_connect` and `batch_connect` put on pins can cover the
+  Reference/Value text placed earlier; both descriptions now say to run
+  `autoplace_schematic_fields` afterwards.
+
+- **`autoroute` passes the board's KiCad rules to Freerouting: `kicadRules`.**
+  A DSN carries only net-class clearances; the board's `.kicad_dru` (custom
+  rules such as isolation between voltage domains) and the `.kicad_pro`'s
+  minimum track width were lost, so the KiCad DRC rejected copper Freerouting
+  thought was legal. Freerouting master after 2.5.0 reads both files given in
+  `-de` (freerouting #1121, #1130). `autoroute` now stages copies beside the
+  DSN and passes them (default on; `kicadRules: false` leaves them out). The
+  reply's `kicad_rules` lists the files `applied`, `ignored` (2.2.0 to 2.5.0
+  log them as unknown and route on) and `unconfirmed` (2.0.x and 2.1.0 skip
+  them without a word, so the log does not mention them), and the rules
+  Freerouting could only approximate. A failed run, single or best-of-N,
+  names the files and how to leave them out, and each failed attempt carries
+  `rules_log`: the first log line naming a rule file. An explicit
+  `routerSettings: {"neck_width_um": ...}` overrides the `.kicad_pro`
+  minimum track width.
+
 - **`autoroute` passes Freerouting settings: `routerSettings`.** An object of
   setting name to value, by the names in Freerouting's `docs/settings.md` under
   `router`. Each is passed as `--router.<name>=<value>`; a list is joined with
@@ -337,6 +358,132 @@ All notable changes to the KiCAD MCP Server project are documented here.
 
 ### Bug Fixes
 
+- **The test suite no longer runs against a KiCad you have open.** With KiCad
+  running, the interface's runtime IPC switch connected to it and tests ran
+  against the live session; two failed on macOS. `tests/conftest.py` now
+  defaults `KICAD_BACKEND` to `swig`; tests that exercise IPC already patch it.
+
+- **`batch_add_components` and `batch_add_and_connect` resolve references like
+  `add_schematic_component`.** After #570 the single tool numbered power
+  symbols and refused a non-power symbol without a reference, but the batch
+  tools still wrote `#PWR?` literally and placed a missing reference as `X?`.
+  Both now share `utils/power_reference.py`: a power symbol without a
+  reference, or with `#PWR?`, gets the next free `#PWRnn` (`PWR_FLAG`:
+  `#FLGnn`), each one in a batch its own number, and a non-power symbol
+  without one is a per-component error. `batch_add_and_connect` wires each
+  component's nets to the reference it was placed as (by list position), so
+  two power symbols sent as `#PWR?` no longer share one entry, and the nets of
+  a multi-unit part's units are merged instead of the last unit's replacing
+  the others. Both replies now list the placed references.
+
+- **`validate_schematic` names items nested inside `(sheet_instances ...)` (#524).**
+  A symbol pasted into the block -- the reproduction is a copy of a power
+  symbol hand-edited in -- is syntactically balanced, so the structure scan
+  passed it, and kicad-cli refused the file with a bare
+  `Failed to load schematic` and no position. `validate_schematic` now reports
+  each such item as an error with its line number, and warns when a placed
+  symbol's Reference property matches none of the references on the instance
+  paths its own project's hierarchy reaches for it -- only the current
+  project's `(project ...)` block counts, and only on paths the hierarchy
+  reaches, so a sheet used twice (a reference per use by design) or another
+  project's instance block no longer warns. Both checks have regression
+  tests: the nested-symbol fixture is built exactly as the maintainer
+  reproduced it, and a stale-Reference fixture covers the warning.
+
+- **`add_schematic_component` auto-picks the next free `#PWR` reference for power symbols (#524).**
+  Placing a power symbol (`power:GND`, …) without a reference, or with the
+  `#PWR?` placeholder, wrote the literal placeholder into the schematic,
+  so every power symbol placed that way ended up with the same unannotated
+  reference `#PWR?` — cloning a power symbol by hand was the only
+  workaround. (A lone `#PWR?` loads in KiCad; the duplicate references are
+  the problem.) The tool now allocates the next unused `#PWRnn` in the
+  project, counting every sheet and every instance path, writes it on the
+  Reference property and every instance entry, and reports it as
+  `component_reference`. `power:PWR_FLAG` gets the next free `#FLGnn`
+  instead. A non-power symbol placed without a reference is now an error:
+  the optional reference exists only so power symbols can omit it. An
+  explicit reference other than the placeholder behaves exactly as before.
+
+- **IPC tools that rewrite a footprint warn that KiCad drops data from it**
+  (#569). `move_component`, `rotate_component`, `set_footprint_type` and
+  `add_component_3d_model` send each footprint back to KiCad with
+  `UpdateItems`, and KiCad rebuilds it from the message, losing what the
+  message does not carry: the `(units ...)` map before KiCad 10.0.8
+  (kicad#25859), pad fabrication properties such as a heatsink pad, and the
+  stroke type `default`, which becomes `solid` (kicad#26112). The next save
+  wrote the loss to the file with no sign of it. The loss happens inside
+  KiCad, so the server cannot restore it; these replies now carry a
+  `warnings` entry naming the rewritten footprints and what can be lost, and
+  name the units map only on the KiCad versions that drop it. The version is
+  read from the running KiCad: the IPC backend's reported version is the one
+  kicad-python was built against.
+
+- **Windows: files keep LF line endings, `KICAD_CONFIG_HOME` is the only
+  config root when set, the board file keeps its on-disk name, and no child
+  process gets the server's stdin.** Found on Windows 11 / KiCad 10.0.1 by
+  Tristan Lewis.
+  - Text-mode writes (`open`, `os.fdopen`, `NamedTemporaryFile`) pass
+    `newline=""`, so an edit no longer turns a whole `.kicad_sch`,
+    `.kicad_dru` or `.kicad_pro` into CRLF. `tests/test_lf_writes.py` scans
+    the source for all three forms.
+  - Every `subprocess` call under `python/` passes `stdin=subprocess.DEVNULL`.
+    The Python half reads its JSON-RPC commands on stdin, so a child that
+    inherits it can read the server's input, and on Windows it fails with
+    WinError 6 (netlist export, DRC, via audit, the Eagle import check).
+    `tests/test_subprocess_stdin.py` keeps it that way.
+  - Tests that use `kicad-cli` as an oracle find it the way the server does
+    (PATH, then the install directories) and warn when it is missing, instead
+    of skipping silently.
+
+- **`delete_schematic_wire` says why a delete missed** (#521). A delete removes
+  one wire segment whose stored end points are both within 0.5 mm of `start`
+  and `end`; a run that KiCad split at a junction or a T is not matched as a
+  whole, and the reply was a bare "No matching wire found". It now lists the
+  segments that end at or pass through each point, with their stored
+  coordinates (`wiresAtStart`, `wiresAtEnd`), and the tool description
+  documents the tolerance and the per-segment match.
+  `get_schematic_pin_locations` rounds to 0.0001 mm, so `439.42` no longer
+  reads as `439.41999999999996`.
+
+- **`set_voltage_clearance_rules` loads in Codex CLI** (#566). Its `[min, max]`
+  voltages (`classes[].voltage`, `otherNetsVoltage`) were zod tuples, which
+  reach `tools/list` as a JSON Schema `items` array with one schema per
+  position. Codex CLI reads `items` as a single schema, so it left the tool out
+  of every turn and logged "failed to build tool spec: invalid type: map,
+  expected a string". They are now arrays of two numbers (`minItems` and
+  `maxItems` 2), which accept the same input.
+
+- **An SES import keeps each via's drill.** KiCad's `ImportSpecctraSES`
+  keeps a via padstack's drill, except when it equals the Default netclass's
+  via drill: `makeVIA` stores that one as undefined, and it then resolves
+  through the via's net's own class. So on a board whose Default via drill is
+  0.3 mm, a 0.5/0.3 mm via (`Via[0-5]_500:300_um`) on a net whose class asks
+  for 0.8/0.4 mm vias came back as 0.5 mm with a 0.4 mm drill: a 0.05 mm
+  annular ring, below any fab's minimum. On a 6-layer board this left 22 such
+  vias after every Freerouting pass. `autoroute` and `import_ses` now give
+  every via the import created the drill its padstack's name gives (KiCad
+  names them `Via[a-b]_<diameter>:<drill>_um`), and report what they changed
+  in `viaDrillsRestored`. Vias KiCad kept right, vias that were on the board
+  before the import, and diameters that two padstacks give different drills
+  are left alone.
+
+- **`set_schematic_property_position`, `batch_set_schematic_property_positions`,
+  and `autoplace_schematic_fields` handle symbol rotation and mirror correctly
+  (#520).** KiCad stores a field's angle and justification in the symbol's own
+  frame, swapping horizontal and vertical on 90°/270° symbols and flipping
+  justification on 180° or mirrored symbols. Previously `angle` was written
+  verbatim (and defaulted to `0` when omitted, turning horizontal labels on
+  rotated symbols vertical), and `autoplace_schematic_fields` always wrote
+  stored angle `0` (and crashed on a missing `text_height` reference).
+  `set_schematic_property_position` and `batch_set_schematic_property_positions`
+  now interpret `angle` as a sheet-absolute drawn angle (`0` = horizontal,
+  `90` = vertical) and convert it into the symbol's local frame, preserve the
+  existing stored angle when `angle` is omitted (removing the Zod `.default(0)`
+  override too), and return `stored_angle`, `drawn_angle`, `effective_justify`,
+  `stored_justify`, `symbol_rotation`, and `symbol_mirror`.
+  `autoplace_schematic_fields` now converts its horizontal target (`0°`) per
+  symbol rotation so 90°/270° parts store `90` and render horizontally.
+
 - **`delete_trace` deletes from the live KiCad board in realtime mode (#553).**
   Its IPC handler called the SWIG `delete_trace`, which removed the track from
   the server's own copy of the board while KiCad kept it, and the reply still
@@ -394,6 +541,10 @@ All notable changes to the KiCAD MCP Server project are documented here.
   flags). Wire endpoints meeting `bus_entry` anchors or `no_connect` flags
   were not included in connection points. Both `bus_entry` and `no_connect`
   endpoints are now counted as connection anchors.
+
+- **Schematic text edits preserve line endings and are atomic.** Component,
+  label, and wire edits now avoid truncated files after an interrupted write
+  and avoid rewriting LF schematics as CRLF on Windows.
 
 - **The Windows setup scripts no longer stop at "Detecting KiCAD Installation"**
   (#534). `setup-windows-opencode.ps1` runs under `Set-StrictMode`, and it read
@@ -511,6 +662,34 @@ All notable changes to the KiCAD MCP Server project are documented here.
   default of 100 when they pass no `limit`; when the list was cut, the reply
   says "showing N of M" and how to get the rest.
 
+- **`add_component_annotation` is removed** (#407). It was registered but no
+  Python command answered it, so every call failed with "unknown command",
+  and KiCad has no per-component annotation it could map to. Text on the
+  board is `add_board_text`.
+
+- **`edit_component` is auto-saved like other board edits.** It was missing
+  from `_BOARD_MUTATING_COMMANDS`, so a footprint swap or value change
+  reported success but reached the board file
+  only on an explicit `save_project`, unlike `place_component` or
+  `delete_component`.
+
+- **`get_footprint_info` reads the library and footprint both schemas
+  declare** (#407). The Node tool sends `library_name` and `footprint_name`,
+  the JSON-RPC schema declares `library` and `footprint`, and the handler
+  read only `footprint_name`. So the library was ignored (a name in two
+  libraries came back from whichever was listed first), and a JSON-RPC call
+  always failed with "Missing footprint parameter". A footprint that wasn't
+  found now says "Footprint not found: ..." instead of failing with a Python
+  error, and a `Library:Footprint` name in another library than `library` is
+  refused.
+
+- **`group_components`: a footprint moved out of an unnamed group is named
+  by its uuid** (from upstream #407). This fork already had its own
+  `group_components` (it extends an existing group of the same name and moves
+  footprints out of another group), so upstream's narrower implementation was
+  not taken; only its uuid labelling for unnamed groups, including KiCad 10's
+  `EDA_GROUP`, was folded into `movedFromOtherGroup`.
+
 - **`search_footprints` reads `+`, `.`, `(` and other characters literally,
   like `list_library_footprints`.** It only turned `*` into a wildcard and
   read the rest of the pattern as a regex, so `3x14+6` found nothing (`+`
@@ -518,6 +697,18 @@ All notable changes to the KiCAD MCP Server project are documented here.
   failed with "missing ), unterminated subpattern". Both tools now share one
   helper: substring, case-insensitive, `*` as a wildcard, everything else
   literal. The "did you mean" suggestions in `place_component` use it too.
+
+- **`search_footprints` reads the `query` its JSON-RPC schema declares**
+  (#407). The handler only read `pattern` (sent by the Node tool) and
+  `search_term`, so a JSON-RPC client that sent the required `query` searched
+  for `*` and got the first 20 footprints, whatever it asked for. `pattern`
+  still takes precedence, then `query`, then `search_term`.
+
+- **`replace_component` treats a blank or whitespace-only `newFootprint` or
+  `newValue` as absent** (from upstream). Upstream turned `replace_component`
+  into an alias of `edit_component`; this fork keeps its own command, which
+  also keeps pad nets, custom fields, side and schematic link, so only the
+  blank-field handling was taken.
 
 - **`add_library_symbol_property` no longer breaks the schematic when it
   updates a property** (#379). The update matched the old property with a
@@ -601,6 +792,12 @@ All notable changes to the KiCAD MCP Server project are documented here.
   and `tool_schemas.py` uses them for every tool it does not describe itself.
   A test fails when that file's tool list differs from `src/tools/*.ts`.
   Internal commands such as `_warmup` are no longer listed as tools.
+
+- **macOS: KiCad process detection no longer matches this server.** The server
+  runs on KiCad's bundled Python inside `KiCad.app`, so `pgrep -f "KiCad|pcbnew"`
+  always found the server itself and `is_running()` was True with KiCad
+  closed. It now matches the `kicad`, `pcbnew` and `eeschema` processes by
+  exact name, as the Linux branch does.
 
 ## [2.9.0] - 2026-11-11
 

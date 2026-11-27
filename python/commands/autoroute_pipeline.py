@@ -678,7 +678,7 @@ def stage_project(board: Any, board_path: str, stage_dir: str) -> Dict[str, Any]
             with open(src, "r", encoding="utf-8") as fh:
                 text = fh.read()
             text = text.replace("${KIPRJMOD}", prj_mod).replace("$(KIPRJMOD)", prj_mod)
-            with open(os.path.join(stage_dir, table), "w", encoding="utf-8") as fh:
+            with open(os.path.join(stage_dir, table), "w", encoding="utf-8", newline="") as fh:
                 fh.write(text)
     return {
         "stem": stem,
@@ -745,9 +745,13 @@ def _fail(message: str, **extra: Any) -> Dict[str, Any]:
 def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Background body of an orchestrated autoroute (see module docstring)."""
     from commands.freerouting import (
+        _KICAD_RULE_EXTENSIONS,
         _build_freerouting_cmd,
         _describe_exit,
+        _kicad_rules_hint,
+        _kicad_rules_report,
         _reconcile_ses_net_names,
+        _rules_log_line,
         _score_ses,
         _strip_ses_placement,
         _trim_shared_freerouting_log,
@@ -814,7 +818,7 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
             soft_regions.append(reg)
     if hard_regions:
         dsn, dsn_report["forbidKeepoutsAdded"] = add_region_keepouts(dsn, hard_regions)
-    with open(dsn_path, "w", encoding="utf-8") as fh:
+    with open(dsn_path, "w", encoding="utf-8", newline="") as fh:
         fh.write(dsn)
     result["dsn"] = dsn_report
     ctx.check_cancelled()
@@ -835,6 +839,17 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
     ctx.check_cancelled()
 
     # 4. Freerouting --------------------------------------------------------
+    # The board's custom rules (.kicad_dru) and minimum track width (.kicad_pro)
+    # do not reach the DSN; stage_project already copied them beside it, and
+    # Freerouting (master after 2.5.0) reads them from -de. kicadRules: false
+    # leaves them out.
+    kicad_rule_files: List[str] = []
+    if cfg.get("kicadRules", True):
+        for ext in _KICAD_RULE_EXTENSIONS:
+            candidate = os.path.join(stage, stem + ext)
+            if os.path.isfile(candidate):
+                kicad_rule_files.append(candidate)
+    kicad_rules: Optional[Dict[str, Any]] = None
     attempts = cfg["attempts"]
     schedule = cfg["passSchedule"]
     attempt_results = []
@@ -849,9 +864,22 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
         except FileNotFoundError:
             pass
         cmd = _build_freerouting_cmd(
-            cfg["jar"], dsn_path, ses_path, mp, cfg["useDocker"], single_thread=attempts > 1
+            cfg["jar"],
+            dsn_path,
+            ses_path,
+            mp,
+            cfg["useDocker"],
+            single_thread=attempts > 1,
+            design_files=kicad_rule_files,
         )
         tracker = FreeroutingProgress(ctx, mp, idx + 1, attempts)
+        rule_lines: List[str] = []
+
+        def _on_line(line: str, _tracker=tracker, _lines=rule_lines) -> None:
+            _tracker.feed(line)
+            if kicad_rule_files and ("kicad_" in line or "KiCad" in line):
+                _lines.append(line)
+
         ctx.log(f"--- Freerouting attempt {idx + 1}/{attempts} (max passes {mp}) ---")
         res = run_process(
             ctx,
@@ -859,8 +887,10 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
             cwd=stage,
             timeout=cfg["timeout"],
             stall_timeout=cfg.get("stallTimeout"),
-            on_line=tracker.feed,
+            on_line=_on_line,
         )
+        if kicad_rule_files and kicad_rules is None and res["reason"] != "cancelled":
+            kicad_rules = _kicad_rules_report("\n".join(rule_lines), kicad_rule_files)
         entry = {
             "attempt": idx + 1,
             "max_passes": mp,
@@ -884,6 +914,8 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
                 entry["error"] = f"attempt timed out after {cfg['timeout']} s"
             else:
                 entry["error"] = f"exit code {res['returncode']}{_describe_exit(res['returncode'])}"
+            if kicad_rule_files:
+                entry["rules_log"] = _rules_log_line("\n".join(rule_lines), kicad_rule_files)
             attempt_results.append(entry)
             stop_reason = res["reason"]
             continue
@@ -910,6 +942,8 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
         "attempts": attempt_results,
         "stopReason": stop_reason,
     }
+    # None when the board has no .kicad_dru / .kicad_pro or kicadRules is false.
+    result["kicad_rules"] = kicad_rules
     if best is None:
         result.update(
             success=False,
@@ -920,6 +954,8 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
         )
         if before:
             result["kicad"] = {"before": _brief(before)}
+        if kicad_rule_files and stop_reason != "cancelled":
+            result["hint"] = _kicad_rules_hint(kicad_rule_files)
         result["warnings"] = warnings
         return result
     result["freerouting"]["bestAttempt"] = best[1] + 1
@@ -950,10 +986,10 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
         )
     ses_text, dropped = filter_ses_nets(ses_text, import_nets)
     import_ses = os.path.join(stage, stem + ".import.ses")
-    with open(import_ses, "w", encoding="utf-8") as fh:
+    with open(import_ses, "w", encoding="utf-8", newline="") as fh:
         fh.write(ses_text)
     nets_file = os.path.join(stage, "import_nets.json")
-    with open(nets_file, "w", encoding="utf-8") as fh:
+    with open(nets_file, "w", encoding="utf-8", newline="") as fh:
         json.dump(sorted(import_nets), fh)
 
     # 6. import into a copy -------------------------------------------------

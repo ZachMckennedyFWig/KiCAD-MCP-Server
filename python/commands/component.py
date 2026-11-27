@@ -686,8 +686,15 @@ class ComponentCommands(PlacementOptimizerCommands):
                 }
 
             reference = params.get("reference")
-            spec = params.get("newFootprint") or params.get("newComponentId")
-            new_value = params.get("newValue")
+
+            # Clients often send "" for optional fields: a blank newFootprint or
+            # newValue counts as absent (upstream 49db72f).
+            def _present(key: str) -> Optional[str]:
+                v = params.get(key)
+                return v.strip() if isinstance(v, str) and v.strip() else None
+
+            spec = _present("newFootprint") or _present("newComponentId")
+            new_value = _present("newValue")
             if not reference or not spec:
                 return {
                     "success": False,

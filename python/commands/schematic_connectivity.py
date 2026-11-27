@@ -532,8 +532,14 @@ def power_driver_warnings(
             "Power nets without PWR_FLAG: "
             + "; ".join(details)
             + ". These nets have a power_in pin but no power_out pin anywhere in the "
-            "hierarchy, so ERC will report them as undriven. Add a PWR_FLAG (or wire "
-            "the source's power_out pin) to each."
+            'hierarchy, so ERC will report "power pin not driven". '
+            # #523 (upstream): explain what a flag does rather than telling the
+            # caller to add one — a flag silences exactly the finding that a
+            # rail without a source should keep.
+            "A PWR_FLAG marks a net as driven and silences that ERC; it belongs "
+            "only where the rail is genuinely supplied from off the sheet (a "
+            "connector or a battery). To tie a pin to an existing rail, place that "
+            "rail's power symbol on the pin, or wire it to the pin that drives it."
         ]
     except Exception as e:
         logger.debug(f"power driver check skipped: {e}")
@@ -647,7 +653,9 @@ def export_netlist(root_sch: Path, timeout: int = 120) -> Dict[str, Any]:
             tmp,
             str(root_sch),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL
+        )
         if proc.returncode != 0 or not Path(tmp).exists() or Path(tmp).stat().st_size == 0:
             raise RuntimeError(
                 f"kicad-cli netlist export failed (exit {proc.returncode}): "
@@ -787,7 +795,7 @@ def assert_connectivity(params: Dict[str, Any]) -> Dict[str, Any]:
         data.setdefault("sets", {})[set_name] = expectations
         store.parent.mkdir(parents=True, exist_ok=True)
         tmp = store.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.write_bytes((json.dumps(data, indent=2, sort_keys=True)).encode("utf-8"))
         os.replace(tmp, store)
         saved_to = {"path": str(store), "set": set_name}
 
@@ -1178,7 +1186,7 @@ def relabel_net(params: Dict[str, Any]) -> Dict[str, Any]:
             changes.append(entry)
             if not dry_run:
                 tmp = f.with_name(f.name + ".relabel.tmp")
-                tmp.write_text(new_text, encoding="utf-8")
+                tmp.write_bytes((new_text).encode("utf-8"))
                 os.replace(tmp, f)
 
     note = ""

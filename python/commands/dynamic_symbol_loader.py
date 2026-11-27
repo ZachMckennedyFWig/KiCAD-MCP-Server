@@ -788,6 +788,7 @@ class DynamicSymbolLoader:
         embedded copy moves the pins of instances already wired to it, which
         is update_symbol_from_library's job.
         """
+        schematic_path = Path(schematic_path)
         full_name = f"{library_name}:{symbol_name}"
         schematic_path = Path(schematic_path)
 
@@ -816,7 +817,7 @@ class DynamicSymbolLoader:
     def _extract_paren_block(text: str, start: int) -> str:
         """Return the substring from text[start] up to and including the matching closing paren."""
         end = match_paren(text, start)
-        return text[start : end + 1] if end != -1 else text[start:]
+        return text[start : end + 1] if end >= 0 else text[start:]
 
     def _extract_lib_property_positions(
         self,

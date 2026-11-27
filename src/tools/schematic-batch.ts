@@ -7,6 +7,12 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { reportsAppliedWork } from "./failure-as-error.js";
 
+/** The references a batch placed, in order, each once (a multi-unit part
+ * places one entry per unit under one reference). */
+export function placedReferences(added: { reference?: string }[]): string {
+  return [...new Set(added.map((a) => a.reference).filter(Boolean))].join(", ");
+}
+
 export function registerSchematicBatchTools(server: McpServer, callKicadScript: Function) {
   // Add many components at once
   server.tool(
@@ -18,7 +24,14 @@ export function registerSchematicBatchTools(server: McpServer, callKicadScript: 
         .array(
           z.object({
             symbol: z.string().describe("'Library:SymbolName' (e.g., Device:R)"),
-            reference: z.string().describe("Reference designator (e.g., R1)"),
+            reference: z
+              .string()
+              .optional()
+              .describe(
+                "Reference designator (e.g., R1). Required except for power symbols: for " +
+                  'power:GND, … omit it or pass "#PWR?" to use the next free #PWRnn in the ' +
+                  "project (power:PWR_FLAG: #FLGnn); the reply names the number chosen.",
+              ),
             value: z.string().optional(),
             footprint: z.string().optional(),
             position: z.object({ x: z.number(), y: z.number() }).optional(),
@@ -48,6 +61,9 @@ export function registerSchematicBatchTools(server: McpServer, callKicadScript: 
       if (r.success === false && r.message)
         return { content: [{ type: "text", text: `Failed: ${r.message}` }], isError: true };
       const lines = [`Added ${r.added_count} component(s), ${r.error_count} error(s).`];
+      // Power symbols sent without a reference come back as #PWRnn/#FLGnn,
+      // so name every placed reference: the caller needs them for wiring.
+      if (r.added?.length) lines.push(`  placed: ${placedReferences(r.added)}`);
       for (const e of r.errors || []) lines.push(`  ✗ ${e.reference} (${e.symbol}): ${e.error}`);
       return { content: [{ type: "text", text: lines.join("\n") }] };
     },
@@ -216,7 +232,7 @@ export function registerSchematicBatchTools(server: McpServer, callKicadScript: 
   // Net labels on many pins
   server.tool(
     "batch_connect",
-    "Place net labels on multiple pins in one call to wire nets quickly. 'connections' is a map {reference: {pin: netName}} where pin is a number or name. labelType selects 'label' (sheet-local, the default) or 'global_label' (connects across all sheets by name — use this for power rails and any net that spans sheets). For local labels, if a label for the same net lies straight out in front of the pin, on the pin's axis, a straight wire is drawn to it instead of a duplicate label (never diagonal); when that wire would land on or cross another object a plain label is placed instead. stubLength draws a wire that long out of each pin and puts the label at its end. All labels and wires are written in one pass, so a batch never stops half-written. Global labels are placed one-per-pin since they join their net by name. On two-pin parts a label whose text would overlap a visible Reference/Value field is moved 2.54 or 5.08 mm out along the pin with a stub wire (avoidFieldOverlap, default true; an explicit stubLength wins). scope='auto' picks global_label per net when the name is already used on another sheet of the hierarchy, else a local label (each placed row then reports labelType). Set replace=true to remove every existing label (local, global, hierarchical) on each pin first, an earlier run's stub wire and the label at its end, plus a wire run from the pin that ends at a label of another net (e.g. an earlier auto-wire to another pin's label) when nothing else hangs off it; removals happen in the same write as the new labels. Coordinates are schematic mm, origin top-left, Y down. Returns {success, message, placed:[{ref, pin, net, position:{x,y}, label_position?, wire?, note?, replaced?}], failed:[{ref, pin, reason}], warnings?}. Warns only about nets touched by this call that hold a power_in pin and no power_out pin (PWR_FLAG or regulator output) anywhere in the sheet hierarchy.",
+    "Place net labels on multiple pins in one call to wire nets quickly. 'connections' is a map {reference: {pin: netName}} where pin is a number or name. labelType selects 'label' (sheet-local, the default) or 'global_label' (connects across all sheets by name — use this for power rails and any net that spans sheets). For local labels, if a label for the same net lies straight out in front of the pin, on the pin's axis, a straight wire is drawn to it instead of a duplicate label (never diagonal); when that wire would land on or cross another object a plain label is placed instead. stubLength draws a wire that long out of each pin and puts the label at its end. All labels and wires are written in one pass, so a batch never stops half-written. Global labels are placed one-per-pin since they join their net by name. On two-pin parts a label whose text would overlap a visible Reference/Value field is moved 2.54 or 5.08 mm out along the pin with a stub wire (avoidFieldOverlap, default true; an explicit stubLength wins). scope='auto' picks global_label per net when the name is already used on another sheet of the hierarchy, else a local label (each placed row then reports labelType). Set replace=true to remove every existing label (local, global, hierarchical) on each pin first, an earlier run's stub wire and the label at its end, plus a wire run from the pin that ends at a label of another net (e.g. an earlier auto-wire to another pin's label) when nothing else hangs off it; removals happen in the same write as the new labels. Coordinates are schematic mm, origin top-left, Y down. Returns {success, message, placed:[{ref, pin, net, position:{x,y}, label_position?, wire?, note?, replaced?}], failed:[{ref, pin, reason}], warnings?}. Warns only about nets touched by this call that hold a power_in pin and no power_out pin anywhere in the sheet hierarchy, saying what a PWR_FLAG does and that one belongs only where the rail is supplied from off the sheet (a connector or a battery). Labels can still land on Reference/Value text of other parts; run autoplace_schematic_fields afterwards to move that text clear (connectivity is not touched).",
     {
       schematicPath: z.string().describe("Path to the .kicad_sch file"),
       connections: z
@@ -272,14 +288,20 @@ export function registerSchematicBatchTools(server: McpServer, callKicadScript: 
   // Place + wire in one call
   server.tool(
     "batch_add_and_connect",
-    "Place multiple components AND wire their nets in a single call — the fewest-round-trip way to build a subcircuit. Each component is like batch_add_components plus an optional 'nets' map {pin: netName}. Components are placed first, then nets are connected via batch_connect. labelType selects 'label' (sheet-local, default) or 'global_label' (cross-sheet by name) for all the nets wired in this call.",
+    "Place multiple components AND wire their nets in a single call — the fewest-round-trip way to build a subcircuit. Each component is like batch_add_components plus an optional 'nets' map {pin: netName}. Components are placed first, then nets are connected via batch_connect. labelType selects 'label' (sheet-local, default) or 'global_label' (cross-sheet by name) for all the nets wired in this call. Labels can land on Reference/Value text placed earlier; run autoplace_schematic_fields afterwards to move that text clear (connectivity is not touched).",
     {
       schematicPath: z.string().describe("Path to the .kicad_sch file"),
       components: z
         .array(
           z.object({
             symbol: z.string(),
-            reference: z.string(),
+            reference: z
+              .string()
+              .optional()
+              .describe(
+                "Reference designator. Optional only for power symbols, which get the next " +
+                  "free #PWRnn (PWR_FLAG: #FLGnn); their nets follow the number chosen.",
+              ),
             value: z.string().optional(),
             footprint: z.string().optional(),
             position: z.object({ x: z.number(), y: z.number() }).optional(),
@@ -316,6 +338,7 @@ export function registerSchematicBatchTools(server: McpServer, callKicadScript: 
       if (r.success === false && r.message)
         return { content: [{ type: "text", text: `Failed: ${r.message}` }], isError: true };
       const lines = [r.message];
+      if (r.added?.length) lines.push(`  placed: ${placedReferences(r.added)}`);
       for (const e of r.errors || []) lines.push(`  ✗ add ${e.reference}: ${e.error}`);
       for (const f of r.failed_connections || [])
         lines.push(`  ✗ connect ${f.ref}/${f.pin}: ${f.reason}`);

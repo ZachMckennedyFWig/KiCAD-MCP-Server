@@ -19,6 +19,23 @@ def _group_name(group: Any) -> str:
         return ""
 
 
+def _group_label(group: Any) -> str:
+    """Name a group for a message: its name, or its uuid when it has none.
+
+    On KiCad 10 ``GetParentGroup()`` returns an ``EDA_GROUP``, whose uuid is on
+    the item ``AsEdaItem()`` returns; on 8 and 9 it is the ``PCB_GROUP`` itself.
+    """
+    name = _group_name(group)
+    if name:
+        return name
+    for item in (group, getattr(group, "AsEdaItem", lambda: None)()):
+        try:
+            return f"unnamed group {item.m_Uuid.AsString()}"
+        except Exception:
+            continue
+    return "unnamed group"
+
+
 def group_components(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     """Put the footprints named by ``references`` into the group ``groupName``.
 
@@ -96,7 +113,7 @@ def group_components(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
                 already.append(ref)
                 continue
             parent.RemoveItem(fp)
-            moved.append({"reference": ref, "fromGroup": parent_name})
+            moved.append({"reference": ref, "fromGroup": _group_label(parent)})
         group.AddItem(fp)
         added.append(ref)
 

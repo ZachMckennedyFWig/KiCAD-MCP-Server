@@ -105,7 +105,7 @@ Setup and configuration operations.
 - `get_board_2d_view` - Get 2D visualization
 - `launch_kicad_ui` - Launch KiCAD UI
 
-#### 2. `component` - Advanced Component Operations (8 tools)
+#### 2. `component` - Advanced Component Operations (7 tools)
 
 Beyond basic placement.
 

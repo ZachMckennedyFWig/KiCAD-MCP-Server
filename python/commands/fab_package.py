@@ -85,7 +85,9 @@ def _refs(raw: Any) -> List[str]:
 
 def _run(cmd: List[str], timeout: int) -> subprocess.CompletedProcess:
     logger.info("fab_package: " + " ".join(cmd))
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(
+        cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL
+    )
 
 
 def _cli_error(step: str, proc: subprocess.CompletedProcess) -> str:
@@ -706,7 +708,7 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
     }
     report_path = out / f"{stem}_fab_report.json"
     tmp = report_path.with_name(report_path.name + ".tmp")
-    tmp.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    tmp.write_bytes((json.dumps(report, indent=2, default=str)).encode("utf-8"))
     os.replace(tmp, report_path)
     files["report"] = str(report_path)
 

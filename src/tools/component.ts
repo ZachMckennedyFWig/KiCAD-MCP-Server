@@ -409,7 +409,7 @@ export function registerComponentTools(server: McpServer, callKicadScript: Comma
       newValue: z.string().optional().describe("Optional new component value"),
     },
     async ({ reference, newComponentId, newFootprint, newValue }) => {
-      logger.debug(`Replacing component: ${reference} with ${newComponentId}`);
+      logger.debug(`Replacing component: ${reference} with ${newFootprint ?? newComponentId}`);
       const result = await callKicadScript("replace_component", {
         reference,
         newComponentId,

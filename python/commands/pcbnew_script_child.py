@@ -63,7 +63,7 @@ def main(request_path: str) -> int:
     result = {"ok": False, "stdout": "", "stderr": "", "saved": False}
 
     def finish(code: int) -> int:
-        with open(out_path, "w", encoding="utf-8") as fh:
+        with open(out_path, "w", encoding="utf-8", newline="") as fh:
             json.dump(result, fh, default=str)
         return code
 

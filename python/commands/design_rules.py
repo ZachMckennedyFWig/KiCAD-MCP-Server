@@ -789,7 +789,9 @@ class DesignRuleCommands:
             )
 
             # Create temporary JSON output file
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp:
+            with tempfile.NamedTemporaryFile(
+                mode="w", newline="", suffix=".json", delete=False
+            ) as tmp:
                 json_output = tmp.name
 
             try:
@@ -821,6 +823,7 @@ class DesignRuleCommands:
                     capture_output=True,
                     text=True,
                     timeout=timeout_sec,
+                    stdin=subprocess.DEVNULL,
                 )
 
                 if result.returncode != 0:
@@ -870,7 +873,7 @@ class DesignRuleCommands:
                 violations_file = os.path.join(board_dir, f"{board_name}_drc_violations.json")
 
                 # Always save violations to JSON file (for large result sets)
-                with open(violations_file, "w", encoding="utf-8") as f:
+                with open(violations_file, "w", encoding="utf-8", newline="") as f:
                     json.dump(
                         {
                             "board": board_file,
@@ -901,7 +904,12 @@ class DesignRuleCommands:
                         *drc_flags,
                         check_file,
                     ]
-                    subprocess.run(cmd_report, capture_output=True, timeout=timeout_sec)
+                    subprocess.run(
+                        cmd_report,
+                        capture_output=True,
+                        timeout=timeout_sec,
+                        stdin=subprocess.DEVNULL,
+                    )
 
                 normalized = [
                     check_summary.normalize_violation(raw, category)
@@ -1072,7 +1080,7 @@ class DesignRuleCommands:
                 with open(src_table, "r", encoding="utf-8") as fh:
                     text = fh.read()
                 text = text.replace("${KIPRJMOD}", prj_mod).replace("$(KIPRJMOD)", prj_mod)
-                with open(os.path.join(stage, table), "w", encoding="utf-8") as fh:
+                with open(os.path.join(stage, table), "w", encoding="utf-8", newline="") as fh:
                     fh.write(text)
         if with_schematic:
             for sch in glob.glob(os.path.join(pro_dir, "*.kicad_sch")):
@@ -1102,6 +1110,7 @@ class DesignRuleCommands:
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    stdin=subprocess.DEVNULL,
                 )
                 cls._refill_support[kicad_cli] = "--refill-zones" in (h.stdout or "") + (
                     h.stderr or ""

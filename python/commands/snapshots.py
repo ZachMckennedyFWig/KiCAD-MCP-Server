@@ -125,8 +125,19 @@ def create_snapshot(
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     snap_id = "_".join(p for p in (kind, stamp, _slug(label or tool or "")) if p)
     base = project_dir / SNAPSHOT_DIR
-    target = base / snap_id
-    target.mkdir(parents=True, exist_ok=False)
+    base.mkdir(parents=True, exist_ok=True)
+    # Windows' clock can return the same microsecond for two snapshots taken
+    # back to back; number a repeat instead of failing (WinError 183).
+    unique_id, n = snap_id, 1
+    while True:
+        target = base / unique_id
+        try:
+            target.mkdir(exist_ok=False)
+            break
+        except FileExistsError:
+            n += 1
+            unique_id = f"{snap_id}_{n}"
+    snap_id = unique_id
     entries = []
     for rel in rels:
         src = project_dir / rel
@@ -147,7 +158,7 @@ def create_snapshot(
         "projectDir": str(project_dir),
         "files": entries,
     }
-    (target / MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    (target / MANIFEST).write_bytes((json.dumps(manifest, indent=2)).encode("utf-8"))
     return manifest
 
 

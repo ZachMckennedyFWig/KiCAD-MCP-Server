@@ -151,9 +151,16 @@ def cmd_import(args: argparse.Namespace) -> Dict[str, Any]:
                 t.SetLocked(True)
                 temp_locked.add(uid)
 
+    from commands.freerouting import _restore_via_drills, _via_ids
+
+    vias_before = _via_ids(board)
     ok = pcbnew.ImportSpecctraSES(board, args.ses)
     if not (ok is True or (type(ok) is int and ok == 0)):
         return {"ok": False, "error": f"ImportSpecctraSES returned {ok}"}
+    # KiCad gives an imported via whose padstack drill equals the Default
+    # class's drill its net's class drill instead; put back the padstack's.
+    with open(args.ses, "r", encoding="utf-8", errors="replace") as fh:
+        via_drills = _restore_via_drills(board, fh.read(), vias_before, pcbnew)
 
     added_tracks = added_vias = 0
     for t in board.GetTracks():
@@ -190,6 +197,7 @@ def cmd_import(args: argparse.Namespace) -> Dict[str, Any]:
         "viasAfter": len(after) - n_tracks_after,
         "routedItemsFromSes": {"tracks": added_tracks, "vias": added_vias},
         "preservedItems": len(preserved),
+        "viaDrillsRestored": via_drills,
         "zoneFillSeconds": fill_s,
         "unconnectedAfterRefill": unconnected,
     }
@@ -236,7 +244,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         report = handler(args)
     except Exception as exc:
         report = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-    with open(args.report, "w", encoding="utf-8") as fh:
+    with open(args.report, "w", encoding="utf-8", newline="") as fh:
         json.dump(report, fh)
     return 0 if report.get("ok") else 2
 

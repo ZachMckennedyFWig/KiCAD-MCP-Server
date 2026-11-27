@@ -38,6 +38,7 @@ import { registerJobTools } from "./tools/jobs.js";
 import { registerEagleTools } from "./tools/eagle.js";
 import { registerPcbImportTools } from "./tools/pcb-import.js";
 import { registerFinishingTools } from "./tools/finishing.js";
+import { registerVariantTools } from "./tools/variants.js";
 import { registerValidationTools } from "./tools/validation.js";
 import { registerFabBomTools } from "./tools/fab-bom.js";
 import { registerRouterTools } from "./tools/router.js";
@@ -517,6 +518,7 @@ export class KiCADMcpServer {
     registerEagleTools(server, this.callKicadScript.bind(this));
     registerPcbImportTools(server, this.callKicadScript.bind(this));
     registerFinishingTools(server, this.callKicadScript.bind(this));
+    registerVariantTools(server, this.callKicadScript.bind(this));
     registerValidationTools(server, this.callKicadScript.bind(this));
     registerFabBomTools(server, this.callKicadScript.bind(this));
     // Register all resources

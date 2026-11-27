@@ -182,6 +182,7 @@ def _drc(path: Path):
         check=True,
         capture_output=True,
         timeout=600,
+        stdin=subprocess.DEVNULL,
     )
     return json.loads(out.read_text(encoding="utf-8"))
 

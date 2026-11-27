@@ -141,11 +141,16 @@ class ScriptRunnerCommands:
                 "pcbnewDir": _loaded_pcbnew_dir(),
             }
             req_file = work / "request.json"
-            req_file.write_text(json.dumps(request), encoding="utf-8")
+            req_file.write_bytes((json.dumps(request)).encode("utf-8"))
             cmd = [_interpreter(), str(CHILD), str(req_file)]
             try:
                 proc = subprocess.run(
-                    cmd, cwd=str(work), capture_output=True, text=True, timeout=timeout
+                    cmd,
+                    cwd=str(work),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    stdin=subprocess.DEVNULL,
                 )
             except subprocess.TimeoutExpired as exc:
                 return {

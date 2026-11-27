@@ -117,6 +117,24 @@ def test_member_of_another_group_is_moved_and_reported(fake_pcbnew: None) -> Non
 
 
 @pytest.mark.unit
+def test_move_from_an_unnamed_group_names_it_by_uuid(fake_pcbnew: None) -> None:
+    from types import SimpleNamespace
+
+    board = _FakeBoard(["U1", "C1"])
+    unnamed = _FakeGroup()
+    unnamed.m_Uuid = SimpleNamespace(AsString=lambda: "0000-abcd")
+    board.groups.append(unnamed)
+    unnamed.AddItem(board.fps["C1"])
+
+    result = group_components(board, {"references": ["C1"], "groupName": "B"})
+
+    assert result["success"] is True
+    assert result["movedFromOtherGroup"] == [
+        {"reference": "C1", "fromGroup": "unnamed group 0000-abcd"}
+    ]
+
+
+@pytest.mark.unit
 def test_missing_reference_changes_nothing(fake_pcbnew: None) -> None:
     board = _FakeBoard(["U1"])
     result = group_components(board, {"references": ["U1", "R99"], "groupName": "X"})

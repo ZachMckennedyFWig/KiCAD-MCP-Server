@@ -2,9 +2,10 @@
  * Parameter translations for tools whose schema predates the Python command
  * that now does the work.
  *
- * `add_zone`, `export_position_file` and `export_vrml` were registered on the
- * server and listed by search_tools, but the Python side never had a route for
- * them: every call failed with "Unknown command". Each has a newer sibling
+ * `add_zone`, `export_position_file` and `export_vrml`
+ * were registered on the server and listed by search_tools, but the Python
+ * side never had a route for them: every call failed with "Unknown command".
+ * Each has a newer sibling
  * that does the same job, so the tool keeps its schema and the call is sent to
  * that sibling instead. Kept as pure functions, like `command-timeout.ts`, so
  * the mapping is unit-testable without a worker.

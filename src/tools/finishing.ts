@@ -11,7 +11,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
 const point = z.union([
-  z.tuple([z.number(), z.number()]),
+  // [x, y]; z.array().length(2), not z.tuple(): Codex CLI drops tools whose
+  // schema has tuple-form items.
+  z.array(z.number()).length(2),
   z.object({ x: z.number(), y: z.number() }),
 ]);
 

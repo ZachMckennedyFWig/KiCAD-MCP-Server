@@ -134,7 +134,7 @@ export function registerBoardQueryTools(server: McpServer, callKicadScript: Func
       regions: z
         .record(
           z.union([
-            z.array(z.tuple([z.number(), z.number()])),
+            z.array(z.array(z.number()).length(2)),
             z.object({ x0: z.number(), y0: z.number(), x1: z.number(), y1: z.number() }),
           ]),
         )

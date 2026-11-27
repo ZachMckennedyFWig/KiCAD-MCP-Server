@@ -60,6 +60,7 @@ export const LONG_RUNNING_COMMANDS = [
   "export_gerbers",
   "export_gerber_single",
   "export_drill",
+  "export_variant_bom",
   "export_pdf",
   "export_svg",
   "export_3d",

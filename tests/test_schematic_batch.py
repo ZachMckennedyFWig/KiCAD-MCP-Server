@@ -323,7 +323,7 @@ class TestBatchAddAndConnect:
             add_args.update(params)
             return {
                 "added_count": 1,
-                "added": [{"reference": "R1"}],
+                "added": [{"index": 0, "reference": "R1"}],
                 "errors": [],
                 "placement_bbox": None,
             }
@@ -356,7 +356,12 @@ class TestBatchAddAndConnect:
         # stubLength (upstream) and scope / avoidFieldOverlap (fork) reach batch_connect.
         c = SchematicBatchCommands(types.SimpleNamespace())
         conn_args = {}
-        c.batch_add_components = lambda params: {"added_count": 1, "added": [], "errors": []}
+        # Nets follow each component by its index in "added" (upstream #524).
+        c.batch_add_components = lambda params: {
+            "added_count": 1,
+            "added": [{"index": 0, "reference": "R1"}],
+            "errors": [],
+        }
         c.batch_connect = lambda params: conn_args.update(params) or {"placed": [], "failed": []}
         c.batch_add_and_connect(
             {
@@ -473,3 +478,39 @@ class TestReplaceFieldRestore:
         assert len(edit_calls) == 1
         assert edit_calls[0]["reference"] == "D1"
         assert edit_calls[0]["properties"]["Description"] == {"value": "OLD DESC"}
+
+
+class TestPwrFlagWarning:
+    """#523: the batch_connect warning explains what a PWR_FLAG does instead of
+    reading as an instruction to add one. The check itself is hierarchy-wide
+    (see test_schematic_connectivity.TestPowerDriverWarnings)."""
+
+    @staticmethod
+    def _project(tmp_path, with_flag):
+        import _connectivity_fixtures as fx
+
+        body = fx.symbol("test:IC", "U1", "IC", 50.8, 50.8) + fx.label("VCC_A", 45.72, 50.8)
+        if with_flag:
+            body += fx.symbol("power:PWR_FLAG", "#FLG01", "PWR_FLAG", 45.72, 50.8)
+        return fx.write_project(tmp_path, "p", body)
+
+    _placed = [{"ref": "U1", "pin": "1", "net": "VCC_A", "position": {"x": 45.72, "y": 50.8}}]
+
+    def test_warning_explains_the_flag_and_does_not_recommend_one(self, tmp_path):
+        root = self._project(tmp_path, with_flag=False)
+        warnings = SchematicBatchCommands._pwr_flag_warnings(root, None, self._placed)
+
+        assert len(warnings) == 1
+        message = warnings[0]
+        assert "VCC_A" in message
+        assert "marks a net as driven" in message
+        assert "power pin not driven" in message
+        assert "off the sheet" in message
+        assert "connector" in message and "battery" in message
+        assert "regulator" not in message
+        assert "power symbol" in message
+        assert "Add a PWR_FLAG" not in message
+
+    def test_a_flag_on_the_power_net_silences_the_warning(self, tmp_path):
+        root = self._project(tmp_path, with_flag=True)
+        assert SchematicBatchCommands._pwr_flag_warnings(root, None, self._placed) == []
