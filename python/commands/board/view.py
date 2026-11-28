@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pcbnew
 from commands.board_render import render_board_view, wants_native_render
 from PIL import Image
+from utils.image_output import cap_size, default_canvas, encode_image, reencode_bytes, view_options
 from utils.kicad_cli import kicad_cli_not_found_message, resolve_kicad_cli
 
 logger = logging.getLogger("kicad_interface")
@@ -37,7 +38,9 @@ def _svg_to_png(svg_path: str, width: int, height: int) -> Optional[bytes]:
 
         doc = fitz.open(svg_path)
         page = doc[0]
-        mat = fitz.Matrix(width / page.rect.width, height / page.rect.height)
+        # Fit inside width x height with the board's aspect ratio (no stretching).
+        zoom = min(width / page.rect.width, height / page.rect.height)
+        mat = fitz.Matrix(zoom, zoom)
         return page.get_pixmap(matrix=mat).tobytes("png")
     except Exception:
         pass
@@ -175,8 +178,11 @@ class BoardViewCommands:
                     "errorDetails": pcb_path,
                 }
 
-            width = params.get("width", 1600)
-            height = params.get("height", 1200)
+            try:
+                image_opts = view_options(params)
+            except ValueError as exc:
+                return {"success": False, "message": str(exc), "errorDetails": str(exc)}
+            width, height, capped = cap_size(*default_canvas(params, image_opts), image_opts)
             fmt = params.get("format", "png")
             if fmt not in ("png", "jpg", "svg"):
                 return {
@@ -284,11 +290,9 @@ class BoardViewCommands:
                             }
                     if fmt == "jpg":
                         img = Image.open(io.BytesIO(png_bytes))
-                        buf = io.BytesIO()
-                        img.convert("RGB").save(buf, format="JPEG")
-                        image_bytes = buf.getvalue()
+                        image_bytes = encode_image(img, "jpg", image_opts)
                     else:
-                        image_bytes = png_bytes
+                        image_bytes = reencode_bytes(png_bytes, "png", image_opts)
                     mime_format = fmt
 
                 # --- Package response according to responseMode ---
@@ -303,11 +307,17 @@ class BoardViewCommands:
                         "message": f"2D view saved to {output_path}",
                     }
                 else:
-                    return {
+                    out = {
                         "success": True,
                         "format": mime_format,
                         "imageData": base64.b64encode(image_bytes).decode("utf-8"),
                     }
+                    if capped:
+                        out["message"] = (
+                            f"Image capped at {image_opts['maxPx']} px on its longer side; "
+                            "pass maxPx or fullResolution:true for more, or region to zoom in."
+                        )
+                    return out
 
         except FileNotFoundError:
             return {

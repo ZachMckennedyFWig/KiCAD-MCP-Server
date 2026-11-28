@@ -27,6 +27,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { computeCommandTimeout, LONG_COMMAND_TIMEOUT_MS } from "./command-timeout.js";
 import { flagFailure } from "./tools/failure-as-error.js";
+import { digestContent, type DigestOptions } from "./utils/reply-digest.js";
 
 /** Background-call job ids start with this; Python's own jobs are `<kind>-<hex>`. */
 export const BACKGROUND_JOB_PREFIX = "bg-";
@@ -54,6 +55,8 @@ export interface BackgroundJob {
   finishedAt?: number;
   reply?: Reply;
   error?: string;
+  /** The call's arguments (only used to find the project folder for report files). */
+  args?: unknown;
 }
 
 /**
@@ -79,13 +82,14 @@ export class BackgroundCalls {
   constructor(private readonly keepFinished = 200) {}
 
   /** Track `work` as a background job for `tool`. */
-  track(tool: string, work: Promise<unknown>, deferred: boolean): BackgroundJob {
+  track(tool: string, work: Promise<unknown>, deferred: boolean, args?: unknown): BackgroundJob {
     const job: BackgroundJob = {
       jobId: `${BACKGROUND_JOB_PREFIX}${randomBytes(5).toString("hex")}`,
       tool,
       state: "running",
       deferred,
       startedAt: Date.now(),
+      args,
     };
     this.jobs.set(job.jobId, job);
     work.then(
@@ -156,8 +160,11 @@ export class BackgroundCalls {
     });
   }
 
-  /** job_status's reply for a background call: status first, then the tool's own content. */
-  statusReply(job: BackgroundJob, includeResult = true): Reply {
+  /**
+   * job_status's reply for a background call: status first, then the tool's own content,
+   * summary-first (lists cut to `digest.limit`, default 10) unless `digest.detail` is "full".
+   */
+  statusReply(job: BackgroundJob, includeResult = true, digest: DigestOptions = {}): Reply {
     const elapsed = ((job.finishedAt ?? Date.now()) - job.startedAt) / 1000;
     const status: Record<string, unknown> = {
       success: true,
@@ -186,8 +193,11 @@ export class BackgroundCalls {
     if (!includeResult || !job.reply) return textReply(status);
     // The tool's own content blocks (JSON text, images) follow the status, so
     // nothing is lost by running the call in the background.
+    const content = digestContent(job.reply.content ?? [], digest, `job-${job.tool}-${job.jobId}`, [
+      job.args,
+    ]);
     return {
-      content: [{ type: "text", text: JSON.stringify(status, null, 2) }, ...job.reply.content],
+      content: [{ type: "text", text: JSON.stringify(status, null, 2) }, ...content],
     };
   }
 
@@ -318,7 +328,7 @@ export function enableBackgroundCalls(
             (handler as (...a: unknown[]) => unknown)(toolArgs, ...callArgs.slice(1)),
           );
         if (background) {
-          return calls.startedReply(calls.track(name, run(), false));
+          return calls.startedReply(calls.track(name, run(), false, toolArgs));
         }
         if (!policy.deferAfterMs) return run();
 
@@ -334,7 +344,7 @@ export function enableBackgroundCalls(
         } finally {
           clearTimeout(timer);
         }
-        return calls.startedReply(calls.track(name, work, true), policy.deferAfterMs);
+        return calls.startedReply(calls.track(name, work, true, toolArgs), policy.deferAfterMs);
       };
       return (original as (...a: unknown[]) => unknown).apply(server, args);
     };

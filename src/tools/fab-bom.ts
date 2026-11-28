@@ -126,7 +126,18 @@ Returns {totals:{lines, parts, boards, basicLines, preferredLines, extendedLines
         .optional()
         .describe("Max suggested alternatives per line, 0 to skip (default 3)"),
       exclude: z.array(z.string()).optional().describe("Refs left out of assembly (hand-soldered)"),
-      detail: z.enum(["summary", "full"]).optional().describe("summary (default) or full"),
+      detail: z
+        .enum(["summary", "full"])
+        .optional()
+        .describe(
+          "summary (default): byStatus counts and the first `limit` lines needing attention, worst first (refs capped, alternatives without attributes); full: every line (saved to a file when over ~20 KB)",
+        ),
+      limit: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("Lines (and missing-LCSC parts) listed in the summary view (default 10)"),
       dbPath: z.string().optional().describe("Catalog file to use instead of the default"),
     },
     async (args: Record<string, unknown>) => {
@@ -160,7 +171,7 @@ Returns {reference?, filters:{subcategory, package, library, parametricClass}, c
     "fab_package",
     `One-call JLCPCB fabrication package (MCP_ISSUES F3). Writes into outputDir: gerbers/ (all copper, mask, paste, silk, Edge.Cuts, job file, Excellon PTH/NPTH + Gerber X2 drill maps) and <board>_gerbers_JLCPCB.zip; <board>_BOM_JLCPCB.csv (Comment, Designator, Footprint, LCSC Part #); <board>_CPL_JLCPCB.csv (Designator, Mid X, Mid Y, Layer, Rotation, from kicad-cli pos, mm) with the JLC rotation-correction table applied (SOT-23 +180, QFN/SOIC/TSSOP +270, ...; configurable, every correction is listed); <board>_HAND_SOLDER_parts.csv (handSolder refs: not assembled, still listed with LCSC); <board>-pos.csv; <board>_fab_report.json.
 Also runs the fee/stock report (jlc_bom_report), DRC (project rules, schematic parity, saved zone fills) and ERC, re-checks stored assert_connectivity sets and schematic/board parity. Reads the SAVED board and schematic; never modifies the design. Takes up to a few minutes on large boards.
-Returns {readyToOrder, blockers[], warnings[], files{gerberZip, bom, cpl, handSolder, pos, report}, counts{bomLines, assembledParts, cplRows, handSolderLines, gerberFiles, drillFiles, missingLcsc}, rotationCorrections[{ref, package, kicad, jlc, rule}], fees{totals, lines}, checks{drc, erc, connectivity, parity}}.`,
+Returns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerberFiles, bom, cpl, handSolder, pos, report}, counts{bomLines, assembledParts, cplRows, handSolderLines, gerberFiles, drillFiles, missingLcsc}, rotationCorrections[{ref, package, kicad, jlc, rule}] (first limit), fees{totals, byStatus, lines}, checks{drc, erc, connectivity, parity}, assembly (counts)}; detail:'full' for the whole report.`,
     {
       fab: z.enum(["jlcpcb"]).optional().describe("Fabricator (only jlcpcb)"),
       boardPath: z.string().optional().describe(".kicad_pcb (default: from projectPath)"),
@@ -212,6 +223,18 @@ Returns {readyToOrder, blockers[], warnings[], files{gerberZip, bom, cpl, handSo
         })
         .optional(),
       timeout: z.number().optional().describe("Per kicad-cli step, seconds (default 600)"),
+      detail: z
+        .enum(["summary", "full"])
+        .optional()
+        .describe(
+          "summary (default): verdict, files, counts and the first `limit` items of each list (the full report is files.report); full: the whole report inline (as a file path when over ~20 KB)",
+        ),
+      limit: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("Items per list in the summary view (default 10)"),
     },
     async (args: Record<string, unknown>) => {
       const result = await callKicadScript("fab_package", args);

@@ -122,7 +122,7 @@ export function registerFinishingTools(server: McpServer, callKicadScript: Funct
     "Re-place (and optionally resize) footprint reference designators on the silkscreen so they clear pads/mask openings, other silk, other courtyards and the board edge. " +
       "Collisions use KiCad's stroke geometry (a connector's outline rectangle is four strokes, not a solid box). A reference already clear stays put (unless moveAll); " +
       "others try spots around the part (body centre for large parts), at 0 or 90 degrees; one that fits nowhere is hidden (hideIfNoFit) or reported unresolved. " +
-      "Units mm. Returns {processed, collidingBefore, kept, moved, resized, hidden:[refs], unresolved:[refs], moves:[{ref,from,to}] (first `limit`), saved}.",
+      "Units mm. Returns {processed, collidingBefore, kept, moved, resized, hiddenCount, hidden:[refs], unresolvedCount, unresolved:[refs], moves:[{ref,from,to}], saved}; every list holds the first `limit` entries.",
     {
       textHeight: z
         .number()
@@ -174,7 +174,12 @@ export function registerFinishingTools(server: McpServer, callKicadScript: Funct
         .enum(["avoid", "ignore"])
         .optional()
         .describe("Keep text out of other parts' courtyards (default avoid)"),
-      limit: z.number().int().optional().describe("Max moves listed in the reply (default 50)"),
+      limit: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("Max entries in each list of the reply: moves, hidden, unresolved (default 10)"),
       dryRun: z.boolean().optional().describe("Report the result without changing the board"),
     },
     async (args: any) => asText(await callKicadScript("tidy_silkscreen", args)),

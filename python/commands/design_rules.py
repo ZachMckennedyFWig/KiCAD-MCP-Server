@@ -734,7 +734,7 @@ class DesignRuleCommands:
         import subprocess
         import tempfile
 
-        from utils import check_summary
+        from utils import check_summary, drc_summary
 
         stage_dir = None
         try:
@@ -752,7 +752,12 @@ class DesignRuleCommands:
             }
             try:
                 check_summary.parse_detail_params(check_opts)
-                check_summary.parse_region(check_opts["region"])
+                # region: a box ({x1,y1,x2,y2} or {x0,y0,x1,y1}) or a half-plane like "y<100".
+                region_box = drc_summary.parse_region_spec(check_opts["region"])
+                check_opts["region"] = (
+                    drc_summary.region_as_dict(region_box) if region_box else None
+                )
+                summary_opts = self._drc_summary_options(params)
             except ValueError as exc:
                 return {"success": False, "message": f"Invalid parameter: {exc}"}
 
@@ -947,6 +952,9 @@ class DesignRuleCommands:
                     # Legacy shape (same as the violations file), for callers that
                     # read the list directly.
                     response["violations"] = violations
+                self._shape_drc_summary(
+                    response, normalized, check_opts, summary_opts, zones_refilled, params
+                )
                 # Project standards profile (MCP_ISSUES §2.9): its violations ride
                 # along with every DRC, so each edit's delta includes them.
                 if params.get("standards", True):
@@ -985,6 +993,140 @@ class DesignRuleCommands:
         finally:
             if stage_dir:
                 shutil.rmtree(stage_dir, ignore_errors=True)
+
+    @staticmethod
+    def _drc_summary_options(params: Dict[str, Any]) -> Dict[str, Any]:
+        """Validated run_drc options for the type/net/region summary (see utils.drc_summary)."""
+        from utils import drc_summary
+
+        def num(key: str, default: Optional[float]) -> Optional[float]:
+            raw = params.get(key)
+            if raw is None:
+                return default
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"{key} must be a number")
+            if val < 0:
+                raise ValueError(f"{key} must be >= 0")
+            return val
+
+        pour_nets = params.get("pourNets")
+        if isinstance(pour_nets, str):
+            pour_nets = [n.strip() for n in pour_nets.split(",") if n.strip()]
+        per_type = num("perType", None)
+        list_pairs = num("listPairs", None)
+        group = params.get("groupUnconnectedByNet")
+        region = params.get("region")
+        return {
+            "perType": int(per_type) if per_type is not None else None,
+            "listPairs": int(list_pairs) if list_pairs is not None else None,
+            "groupUnconnectedByNet": None if group is None else bool(group),
+            "pourNets": list(pour_nets) if pour_nets else None,
+            "finePitchMm": num("finePitchMm", drc_summary.DEFAULT_FINE_PITCH_MM),
+            "pourBridgeMm": num("pourBridgeMm", drc_summary.DEFAULT_POUR_BRIDGE_MM),
+            "regionText": region if isinstance(region, str) else None,
+        }
+
+    # Summary-view defaults: examples over all violation types (``limit`` overrides), real
+    # missing connections listed (``listPairs`` overrides), entries per delta list.
+    SUMMARY_EXAMPLES = 8
+    SUMMARY_PAIRS = 5
+    SUMMARY_DELTA_ITEMS = 3
+    SUMMARY_TOP_NETS = 10
+
+    def _shape_drc_summary(
+        self,
+        response: Dict[str, Any],
+        normalized: List[Dict[str, Any]],
+        check_opts: Dict[str, Any],
+        opts: Dict[str, Any],
+        zones_refilled: bool,
+        params: Dict[str, Any],
+    ) -> None:
+        """Summary-first run_drc reply (the BC_Player drc_sum.py as tool options).
+
+        detail=summary replaces the flat one-line item list with ``byType`` (count, severity,
+        message and the first items of each type, ``limit`` examples in all, round-robin) and
+        adds ``unconnected`` (missing connections by net, split into real leftovers and
+        pour-dependent gaps, plus the first ``listPairs`` real ones as text lines). The other
+        detail levels keep their lists and get ``unconnected`` only when asked for.
+        """
+        from utils import check_summary, drc_summary
+
+        detail = response.get("detail", "summary")
+        summary_view = detail == "summary"
+        group = opts["groupUnconnectedByNet"]
+        list_pairs = opts["listPairs"]
+        if group is None:
+            group = summary_view or bool(list_pairs)
+        if list_pairs is None:
+            list_pairs = self.SUMMARY_PAIRS if summary_view else 0
+        view, _ = check_summary.filter_violations(normalized, check_opts)
+        unconnected = [v for v in view if drc_summary.is_unconnected(v)]
+        if group:
+            ctx = None
+            if unconnected:
+                ctx = drc_summary.collect_pour_context(
+                    self.board, unconnected, zones_refilled=zones_refilled
+                )
+            response["unconnected"] = drc_summary.summarize_unconnected(
+                unconnected,
+                ctx,
+                opts["pourNets"],
+                opts["finePitchMm"],
+                opts["pourBridgeMm"],
+                list_pairs,
+                top_nets=self.SUMMARY_TOP_NETS if summary_view else None,
+            )
+            u = response["unconnected"]
+            if u["total"]:
+                response["message"] += (
+                    f"; {u['total']} unconnected in view ({u['real']['count']} real, "
+                    f"{u['pourDependent']['count']} pour-dependent)"
+                )
+            if ctx is None and unconnected:
+                response["unconnected"]["note"] = (
+                    "Board zones/pad pitches were unavailable, so pour-dependent gaps are only "
+                    "recognised with finePitchMm: 0."
+                )
+        if opts.get("regionText") and (response.get("filters") or {}).get("region"):
+            response["filters"]["region"] = opts["regionText"]
+        if not summary_view:
+            return
+        limit = params.get("limit")
+        examples = self.SUMMARY_EXAMPLES if limit is None else max(0, int(limit))
+        others = [v for v in view if not drc_summary.is_unconnected(v)]
+        response["byType"] = drc_summary.by_type_summary(others, examples, opts["perType"])
+        for key in ("items", "itemsShown", "itemsTruncated"):
+            response.pop(key, None)
+        # The unfiltered totals (legacy ``summary``); per-type counts are in ``counts``.
+        legacy = response.get("summary") or {}
+        response["summary"] = {
+            "total": legacy.get("total"),
+            "by_category": legacy.get("by_category"),
+        }
+        # The delta's lists stay short and compact here; detail "items" lists them all.
+        delta = response.get("delta") or {}
+        for key in ("new", "resolved"):
+            entries = delta.get(key)
+            if not isinstance(entries, list):
+                continue
+            if len(entries) > self.SUMMARY_DELTA_ITEMS:
+                entries = entries[: self.SUMMARY_DELTA_ITEMS]
+                delta[key + "Truncated"] = True
+            delta[key] = [self._compact_delta_entry(v) for v in entries]
+
+    @staticmethod
+    def _compact_delta_entry(v: Dict[str, Any]) -> Dict[str, Any]:
+        """``{type, at, items}`` for a delta entry in the summary view."""
+        out: Dict[str, Any] = {"type": v.get("type")}
+        loc = v.get("location") or {}
+        if "x" in loc:
+            out["at"] = [loc.get("x"), loc.get("y")]
+        items = v.get("items") or []
+        out["items"] = [it.get("description", "") if isinstance(it, dict) else it for it in items]
+        return out
 
     @staticmethod
     def _resolve_drc_project(

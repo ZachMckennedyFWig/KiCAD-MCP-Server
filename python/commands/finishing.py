@@ -629,7 +629,8 @@ class FinishingCommands:
         large_area = num(params, "largePartArea", 25.0)
         avoid_court = str(params.get("courtyards", "avoid")) != "ignore"
         dry_run = bool(params.get("dryRun", False))
-        limit = int(num(params, "limit", 50))
+        # Summary-first: `limit` caps every list in the reply (moves, hidden, unresolved).
+        limit = max(0, int(num(params, "limit", 10)))
         side_filter = str(params.get("side", "both"))
         if side_filter not in ("front", "back", "both"):
             raise ParamError("Invalid side", "use 'front', 'back' or 'both'")
@@ -758,8 +759,12 @@ class FinishingCommands:
             "kept": report["kept"],
             "moved": report["moved"],
             "resized": report["resized"],
-            "hidden": sorted(report["hidden"]),
-            "unresolved": sorted(report["unresolved"]),
+            "hiddenCount": len(report["hidden"]),
+            "hidden": sorted(report["hidden"])[:limit],
+            "hiddenTruncated": len(report["hidden"]) > limit,
+            "unresolvedCount": len(report["unresolved"]),
+            "unresolved": sorted(report["unresolved"])[:limit],
+            "unresolvedTruncated": len(report["unresolved"]) > limit,
             "moves": moves,
             "movesTruncated": report["moved"] > len(moves),
         }

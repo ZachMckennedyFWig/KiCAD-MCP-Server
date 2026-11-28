@@ -170,7 +170,7 @@ export function registerDesignRuleTools(server: McpServer, callKicadScript: Comm
   // ------------------------------------------------------
   server.tool(
     "run_drc",
-    "Run the KiCAD Design Rule Check (DRC) on the saved PCB with kicad-cli, against the project's own .kicad_pro/.kicad_dru (`rules` says which were used). Includes unconnected items and, on request, schematic-parity issues. Compact by default: counts by type/severity plus the first `limit` violations with coordinates (mm), and a `delta` (new/resolved) against the previous run on this board. Use `ignore`/`nets`/`refs`/`region` to narrow, detail='full' for everything. The full list is also saved to `violationsFile`. Zones are refilled first by default, as in KiCad's DRC dialog.",
+    "Run the KiCAD Design Rule Check (DRC) on the saved PCB with kicad-cli, against the project's own .kicad_pro/.kicad_dru (`rules` says which were used). Includes unconnected items and, on request, schematic-parity issues. Compact by default (detail summary): counts by type/severity, byType {type: {count, severity, message, first:[{at, items}]}}, unconnected {total, byNet, real:{count, byNet}, pourDependent:{count, byNet, reasons}, pairs} and a `delta` (new/resolved) against the previous run on this board. Pour-dependent = a fine-pitch pad of a ground/zone net whose outer-layer pour is missing or unfilled (closes when poured), kept apart from real leftovers. Use `ignore`/`nets`/`refs`/`region` to narrow, detail='full' for everything. The full list is also saved to `violationsFile`. Zones are refilled first by default, as in KiCad's DRC dialog.",
     {
       reportPath: z.string().optional().describe("Optional path to save the DRC report"),
       refillZones: z
@@ -196,6 +196,61 @@ export function registerDesignRuleTools(server: McpServer, callKicadScript: Comm
           "Append the project's standards profile result (standards.yaml/.json, see check_standards) when one exists (default true)",
         ),
       ...checkOutputParams,
+      limit: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe(
+          "summary: example items over all types in byType (default 8; the delta lists keep 3 each, use detail 'items' for all); items/full: max items listed (default all)",
+        ),
+      region: z
+        .union([
+          z.object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() }),
+          z.string(),
+        ])
+        .optional()
+        .describe(
+          "Only violations with an item inside this box (mm), or a half-plane such as 'y<100' or 'x>=50, y<100' (one board of a panel)",
+        ),
+      groupUnconnectedByNet: z
+        .boolean()
+        .optional()
+        .describe(
+          "Add `unconnected`: missing connections by net ({GND: 52, +1V1: 20, ...}), split into real leftovers and pour-dependent gaps (default true for detail summary)",
+        ),
+      listPairs: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe(
+          "List the first N real (not pour-dependent) missing connections as 'NET: item (x, y) -> item (x, y)' lines (default 5 for summary, 0 otherwise)",
+        ),
+      perType: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("summary: at most this many example items per violation type"),
+      pourNets: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "Nets whose gaps a pour will close (default: nets with a copper zone, plus ground-like names such as GND/AGND/VSS)",
+        ),
+      finePitchMm: z
+        .number()
+        .min(0)
+        .optional()
+        .describe(
+          "A missing connection is pour-dependent only when one end is a pad whose nearest neighbour pad is at most this far (default 0.65 mm; 0 = any pad)",
+        ),
+      pourBridgeMm: z
+        .number()
+        .min(0)
+        .optional()
+        .describe("...and both ends are at most this far apart (default 5 mm)"),
     },
     async (args) => {
       logger.debug("Running DRC check");

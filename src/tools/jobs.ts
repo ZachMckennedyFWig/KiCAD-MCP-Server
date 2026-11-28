@@ -42,7 +42,9 @@ export function registerJobTools(
       "reply is {jobId, tool, state: running|succeeded|failed, elapsedSeconds, message} followed " +
       "by the tool's own reply once finished. For autoroute jobs: {jobId, kind, state: " +
       "queued|running|succeeded|failed|cancelled, progress 0..1, message, elapsedSeconds, " +
-      "secondsSinceProgress, stalled, logTail, result, applyStep:{required, applied}}. Never " +
+      "secondsSinceProgress, stalled, logTail, result, applyStep:{required, applied}}. Results " +
+      "are summary-first: lists cut to `limit` (default 10) with truncatedLists; detail:'full' " +
+      "for everything; a result over ~20 KB is saved to a file (fullResultFile). Never " +
       "changes the board.",
     {
       jobId: z.string().describe("Job id returned by the tool that started it"),
@@ -60,6 +62,21 @@ export function registerJobTools(
         .boolean()
         .optional()
         .describe("Include the finished job's result (default true)"),
+      detail: z
+        .enum(["summary", "full"])
+        .optional()
+        .describe(
+          "summary (default): every list in the result cut to `limit` items, with " +
+            "truncatedLists giving the full lengths. full: the whole result. Either way a " +
+            "result over ~20 KB is written to <project>/.mcp-reports/ (or " +
+            "~/.kicad-mcp/reports) and returned as fullResultFile.",
+        ),
+      limit: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("Items kept per list in the summary view (default 10)"),
     },
     async (args: any) => {
       const waitMs =
@@ -79,7 +96,10 @@ export function registerJobTools(
             true,
           );
         }
-        return calls.statusReply(job, args.includeResult !== false);
+        return calls.statusReply(job, args.includeResult !== false, {
+          detail: args.detail,
+          limit: args.limit,
+        });
       }
       // A Python job: poll its status until it finishes or the wait runs out.
       const pythonArgs = { ...args };

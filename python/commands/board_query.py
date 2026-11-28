@@ -931,6 +931,10 @@ def _graphic_row(
     return row, extra
 
 
+# Rows returned by query_region without a limit (summary-first replies; was 60).
+QUERY_REGION_DEFAULT_LIMIT = 30
+
+
 def _rows_payload(
     rows: List[Tuple[list, Dict[str, Any]]], detail: str, limit: int
 ) -> Dict[str, Any]:
@@ -1758,7 +1762,7 @@ class BoardQueryCommands:
         detail, error = _detail(params, "items")
         if error:
             return error
-        limit, error = _limit(params, 60)
+        limit, error = _limit(params, QUERY_REGION_DEFAULT_LIMIT)
         if error:
             return error
         kinds_raw = params.get("kinds")
@@ -1882,7 +1886,12 @@ class BoardQueryCommands:
                 result["netsOmitted"] = len(net_counts) - 15
             return result
         result["nets"] = sorted(net_counts)[:40]
+        if len(net_counts) > 40:
+            result["netsOmitted"] = len(net_counts) - 40
         result.update(_rows_payload(rows, detail, limit))
+        if result.get("truncated"):
+            # What the omitted rows are, without listing them.
+            result["byNet"] = dict(net_counts.most_common(10))
         return result
 
     @staticmethod
