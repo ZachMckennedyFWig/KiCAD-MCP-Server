@@ -465,6 +465,7 @@ _NOT_SCHEMATIC_WRITERS = {
             "create_footprint",
             "edit_footprint_pad",
             "import_3d_model",
+            "import_lcsc_footprint",
             "register_footprint_library",
         ],
         "writes footprint libraries, 3D models or the board",

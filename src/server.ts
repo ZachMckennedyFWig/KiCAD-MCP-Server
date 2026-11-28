@@ -41,6 +41,7 @@ import { registerFinishingTools } from "./tools/finishing.js";
 import { registerVariantTools } from "./tools/variants.js";
 import { registerValidationTools } from "./tools/validation.js";
 import { registerFabBomTools } from "./tools/fab-bom.js";
+import { registerPartsWorkflowTools } from "./tools/parts-workflows.js";
 import { registerRouterTools } from "./tools/router.js";
 import {
   parseToolboxSetting,
@@ -521,6 +522,7 @@ export class KiCADMcpServer {
     registerVariantTools(server, this.callKicadScript.bind(this));
     registerValidationTools(server, this.callKicadScript.bind(this));
     registerFabBomTools(server, this.callKicadScript.bind(this));
+    registerPartsWorkflowTools(server, this.callKicadScript.bind(this));
     // Register all resources
     registerProjectResources(server, this.callKicadScript.bind(this));
     registerBoardResources(server, this.callKicadScript.bind(this));
