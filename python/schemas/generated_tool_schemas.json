@@ -1872,7 +1872,7 @@
   },
   "apply_design_file": {
     "name": "apply_design_file",
-    "description": "Build or extend a whole (hierarchical) schematic from a design file in one call, instead of\nsending hundreds of components through batch_add_and_connect (a 367-part, 1420-pin design is\n~100 KB of tool-call text; this reads it from disk). Long-running: use async:true on big designs.\n\nThe file is JSON, YAML, or a Python file defining DESIGN (same shape) or SHEETS/ORDER/TITLES:\n{\"sheets\": {\"power\": [<component>, ...], \"mcu\": {\"components\": [...], \"title\": \"MCU\"}},\n \"order\": [\"power\", \"mcu\"], \"components\": [...] (parts on the root sheet itself),\n \"pwrFlags\": true, \"labelType\": \"global\"}\n<component> = {\"reference\": \"U1\", \"symbol\": \"Lib:Name\", \"value\": \"...\", \"footprint\": \"Lib:Fp\"\n (omitted = the symbol's default), \"nets\": {\"1\": \"+3V3\", \"PA0\": \"BTN1\", \"12\": null},\n \"nc\": [\"13\"], \"dnp\": false, \"lcsc\": \"C1234\", \"fields\": {\"MPN\": \"...\"}, \"position\": {\"x\",\"y\"}?}\n(aliases: ref, lib, fp). nets keys are pin numbers or pin names (a name matches every pin with\nit); null = no-connect flag. Same structure as batch_add_and_connect, per sheet.\n\nEvery sheet other than the root is written to <name>.kicad_sch next to the root schematic and\nadded to the root as a hierarchical sheet. Parts are shelf-packed (paper size grows as needed),\nevery assigned pin gets a label exactly on its connection point, explicit NCs a no-connect flag,\nand power nets with a power input but no driver a PWR_FLAG. mode='merge' (default) skips parts\nwhose reference is already on the sheet; mode='replace' regenerates the listed sheets from the\nfile, keeping symbol UUIDs so board links survive (old files are copied to .mcp-backups/). At the\nend assert_connectivity checks every pin against KiCad's netlist. The reply is counts only.",
+    "description": "Build or extend a whole (hierarchical) schematic from a design file in one call, instead of\nsending hundreds of components through batch_add_and_connect (a 367-part, 1420-pin design is\n~100 KB of tool-call text; this reads it from disk). Long-running: use async:true on big designs.\n\nThe file is JSON, YAML, or a Python file defining DESIGN (same shape) or SHEETS/ORDER/TITLES:\n{\"sheets\": {\"power\": [<component>, ...], \"mcu\": {\"components\": [...], \"title\": \"MCU\"}},\n \"order\": [\"power\", \"mcu\"], \"components\": [...] (parts on the root sheet itself),\n \"pwrFlags\": true, \"labelType\": \"global\"}\n<component> = {\"reference\": \"U1\", \"symbol\": \"Lib:Name\", \"value\": \"...\", \"footprint\": \"Lib:Fp\"\n (omitted = the symbol's default), \"nets\": {\"1\": \"+3V3\", \"PA0\": \"BTN1\", \"12\": null},\n \"nc\": [\"13\"], \"dnp\": false, \"lcsc\": \"C1234\", \"fields\": {\"MPN\": \"...\"}, \"position\": {\"x\",\"y\"}?}\n(aliases: ref, lib, fp). nets keys are pin numbers or pin names (a name matches every pin with\nit); null = no-connect flag. Same structure as batch_add_and_connect, per sheet.\n\nEvery sheet other than the root is written to <name>.kicad_sch next to the root schematic (or,\nwith sheetDir: \"sch\", to sch/<name>.kicad_sch, referenced from the root as sch/<name>.kicad_sch)\nand added to the root as a hierarchical sheet. Parts are shelf-packed (paper size grows as needed),\nevery assigned pin gets a label exactly on its connection point, explicit NCs a no-connect flag,\nand power nets with a power input but no driver a PWR_FLAG. mode='merge' (default) skips parts\nwhose reference is already on the sheet; mode='replace' regenerates the listed sheets from the\nfile, keeping symbol UUIDs so board links survive (old files are copied to .mcp-backups/). At the\nend assert_connectivity checks every pin against KiCad's netlist. The reply is counts only.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1887,6 +1887,10 @@
         "projectPath": {
           "type": "string",
           "description": "Alternative to schematicPath: the .kicad_pro or the project directory"
+        },
+        "sheetDir": {
+          "type": "string",
+          "description": "Project-relative folder for the sheet files, e.g. 'sch' (default: next to the root schematic). Re-runs update the files there in place; sheets an earlier run wrote elsewhere are moved in (same UUIDs, old files backed up). Also a design-file key"
         },
         "sheets": {
           "type": "array",
@@ -2245,7 +2249,7 @@
   },
   "attach_lcsc_models": {
     "name": "attach_lcsc_models",
-    "description": "Attach EasyEDA's STEP model to footprints by their LCSC number. The model is placed by matching the EasyEDA land pattern's pads to the KiCad footprint's pads BY NUMBER (rotation in 90 deg steps + offset; numbers break symmetric outlines such as a 2x8 header that matches itself rotated 180 deg); a fit worse than tolerance, too few common pad numbers or an ambiguous fit is reported, not guessed.\nLibrary mode (footprintPath: a .kicad_mod or a .pretty folder): downloads the STEP into <library>.3dshapes (or modelDir) and writes the model into each footprint file; the LCSC number comes from the footprint's LCSC property, lcsc (one file) or lcsc {footprintName: 'C123'}. Board mode (boardPath + refs): computes offset/rotate for placed footprints and downloads the STEP into <project>/LCSC.3dshapes, without editing the board (apply with add_component_3d_model). onlyMissing (default true) skips footprints whose model already resolves. EasyEDA requests are cached and paced like import_lcsc_footprint. Check the result in the 3D viewer.\nReturns {counts{footprints, done, skipped, failed}, results:[{footprint|ref, lcsc, status, match{matched, theta, residual}, offset, rotate, model, error?}]}.",
+    "description": "Attach EasyEDA's STEP model to footprints by their LCSC number. The model is placed by matching the EasyEDA land pattern's pads to the KiCad footprint's pads BY NUMBER (rotation in 90 deg steps + offset; numbers break symmetric outlines such as a 2x8 header that matches itself rotated 180 deg); a fit worse than tolerance, too few common pad numbers or an ambiguous fit is reported, not guessed.\nLibrary mode (footprintPath: a .kicad_mod or a .pretty folder): downloads the STEP into <library>.3dshapes (or modelDir) and writes the model into each footprint file; the LCSC number comes from the footprint's LCSC property, lcsc (one file) or lcsc {footprintName: 'C123'}. Board mode (boardPath + refs): computes offset/rotate for placed footprints and downloads the STEP into <project>/LCSC.3dshapes, without editing the board (apply with add_component_3d_model). onlyMissing (default true) skips footprints whose model already resolves. EasyEDA requests are cached and paced like import_lcsc_footprint. Check the result in the 3D viewer.\nA part EasyEDA has no 3D model for is skipped (model:'none', counted in counts.noModel and named in the message), not failed. A footprint import_lcsc_footprint wrote whose pads were renumbered (MP/SH, stacked A1/B12, symbol pins) is matched by position when its numbers do not match (match.method 'position').\nReturns {counts{footprints, done, skipped, noModel, failed}, results:[{footprint|ref, lcsc, status, model: written|computed|none|failed, match{matched, theta, residual, method?}, offset, rotate, modelFile, error?}]}.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3742,7 +3746,7 @@
   },
   "check_standards": {
     "name": "check_standards",
-    "description": "Check the board against the project's standards profile (standards.yaml/.yml/.json next to the project; MCP_ISSUES §2.9): fab minimums (track, drill, annular ring, silkscreen, board rules looser than the fab), region intrusion (allowed_nets/forbidden_nets, forbid_regions), plane-split crossings for no_plane_split_crossing classes (from the zones on the plane layers), class width and preferred layer, GND SMD pads without a nearby via, exposed pads without vias, decoupling distance. Compact like run_drc: counts, first `limit` items, and a delta against the previous check. run_drc appends the same summary when a profile exists. Reviewed findings can be waived in the profile (waivers: [{rule, ref?, pin?, net?, reason}]; rule/ref are globs): they are reported under `waived` (count, byRule, items with the reason, unusedWaivers) and never counted as warnings. addWaiver appends one to the profile file.",
+    "description": "Check the board against the project's standards profile (standards.yaml/.yml/.json next to the project; MCP_ISSUES §2.9): fab minimums (track, drill, annular ring, silkscreen, board rules looser than the fab), region intrusion (allowed_nets/forbidden_nets, forbid_regions), plane-split crossings for no_plane_split_crossing classes (from the zones on the plane layers), class width and preferred layer, GND SMD pads without a nearby via, exposed pads without vias, decoupling distance, vias in SMD pads (checks: {no_via_in_pad: true}). Compact like run_drc: counts, first `limit` items, and a delta against the previous check. run_drc appends the same summary when a profile exists. Reviewed findings can be waived in the profile (waivers: [{rule, ref?, pin?, net?, reason}]; rule/ref are globs): they are reported under `waived` (count, byRule, items with the reason, unusedWaivers) and never counted as warnings. addWaiver appends one to the profile file.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3764,7 +3768,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Run only these: fab, regions, netclasses, or a checks: key such as decoupling_within_mm"
+          "description": "Run only these: fab, regions, netclasses, or a checks: key such as decoupling_within_mm or no_via_in_pad"
         },
         "record": {
           "type": "boolean",
@@ -3901,7 +3905,7 @@
   },
   "check_support_proximity": {
     "name": "check_support_proximity",
-    "description": "Audit: decoupling caps, charge-pump/bootstrap (flying) caps and other support parts that are too far from the IC pin they serve. Lists (part, IC, net, pin, distance, ownerBasis) worst first, plus counts per IC. The IC is inferred from the nets (same schematic sheet preferred); on a rail shared by several ICs the owner is the IC whose supply pin the cap is within the limit of, else the nearest IC (respectCurrentOwner), else schematic numbering. Distance is from the part's pad to the owner's nearest supply pin on the same net (power_in or VCC-like pins; for a flying cap, the worse leg). It is per cap: decap_coverage finds IC supply pins with no cap of their own. Runs automatically at the end of place_supporting_parts, resolve_overlaps and transform_group.",
+    "description": "Audit: decoupling caps, charge-pump/bootstrap (flying) caps and other support parts that are too far from the IC pin they serve. Lists (part, IC, net, pin, distance, ownerBasis) worst first, plus counts per IC. The IC is inferred from the nets (same schematic sheet preferred); on a rail shared by several ICs the owner is the IC that unambiguous schematic numbering names (ownerByNumbering, with ownerEvidence), else the IC whose supply pin the cap is within the limit of, else the nearest IC (respectCurrentOwner), else the closest reference number. Distance is from the part's pad to the owner's nearest supply pin on the same net (power_in or VCC-like pins; for a flying cap, the worse leg). It is per cap: decap_coverage finds IC supply pins with no cap of their own. suggestedMoves names each too-far part with intendedIc, pin, net, currentDistanceMm, nearestIcNow (a cap meant for one IC sitting at another) and reason; placeSupportingParts holds ready place_supporting_parts params ({ic, refs}) per IC to apply them. Runs automatically at the end of place_supporting_parts, resolve_overlaps and transform_group.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3956,6 +3960,10 @@
         "respectCurrentOwner": {
           "type": "boolean",
           "description": "Which IC a cap on a rail shared by several ICs serves: true (default) = the IC nearest the cap now (within ownerRadiusMm), as the designer placed it; false = by schematic numbering only (same sheet, same 1xx block, closest number: C125 -> U104). Either way a cap already within the limit of an IC's supply pin is that IC's"
+        },
+        "ownerByNumbering": {
+          "type": "boolean",
+          "description": "Let unambiguous schematic numbering decide which IC a shared-rail decap serves, before position (default true): per net and sheet instance, the one IC numbered in the cap's 1xx block, or the caps numbered in clear runs matched to the ICs in order (+VA C528 C529 | C534 C535 -> U504, U505). It may take a cap from the IC it sits at only when no other cap of its run is in place there. false = position first, as before"
         },
         "ownerRadiusMm": {
           "type": "number",
@@ -5150,7 +5158,7 @@
   },
   "decap_coverage": {
     "name": "decap_coverage",
-    "description": "Read-only audit per IC supply pin: the nearest capacitor on the same net (one pad on the net, the other on ground) and its distance, worst first (pins with no cap on their net at all first). Supply pins: pin type power_in (board pads, else the project's schematic), else a VCC/VDD/VIN/AVDD/VBAT-like pin name, else a power-like net name. capNearerTo names another IC whose supply pin is nearer that cap: an IC whose only cap sits in another IC's cluster, which check_support_proximity (per cap) does not flag.",
+    "description": "Read-only audit per IC supply pin: the nearest capacitor on the same net (one pad on the net, the other on ground) and its distance, worst first (pins with no cap on their net at all first). Supply pins: pin type power_in (board pads, else the project's schematic), else a VCC/VDD/VIN/AVDD/VBAT-like pin name, else a power-like net name. capNearerTo names another IC whose supply pin is nearer that cap: an IC whose only cap sits in another IC's cluster, which check_support_proximity (per cap) does not flag. For an uncovered pin, intendedCaps and suggestedMoves name the caps meant for it (owner by schematic numbering, see check_support_proximity) that sit elsewhere, and placeSupportingParts holds ready place_supporting_parts params ({ic, refs}) per IC.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -5194,6 +5202,14 @@
           "type": "boolean",
           "description": "Read pin types and names from the project's schematic when the pads lack them (default true)"
         },
+        "respectCurrentOwner": {
+          "type": "boolean",
+          "description": "For suggestedMoves: a shared-rail cap without numbering evidence belongs to the IC nearest it now (default true)"
+        },
+        "ownerByNumbering": {
+          "type": "boolean",
+          "description": "Let unambiguous schematic numbering decide which IC a shared-rail decap serves, before position (default true): per net and sheet instance, the one IC numbered in the cap's 1xx block, or the caps numbered in clear runs matched to the ICs in order (+VA C528 C529 | C534 C535 -> U504, U505). It may take a cap from the IC it sits at only when no other cap of its run is in place there. false = position first, as before"
+        },
         "limit": {
           "type": "number",
           "description": "Items per list in the reply (default 10)"
@@ -5213,7 +5229,7 @@
   },
   "dedupe_tracks": {
     "name": "dedupe_tracks",
-    "description": "Merge the debris a Freerouting import leaves: exact duplicate and overlapping collinear track fragments of one net on one layer (e.g. three identical 0.075 mm pieces with widths 0.1874/0.125/0.15 plus a chain of 0.03-0.1 mm pieces) become the fewest segments covering the same path, and duplicate vias (same net, position and layers) are dropped. A merged chain keeps a segment end wherever another track end or a via joins it; arcs are not changed. Width rule (width): 'widest' (default) = the widest of the replaced fragments' widths and the net-class width (each at least the board minimum track width) that keeps clearance to other-net copper (per-pair clearance incl. .kicad_dru rules), else the narrowest (listed as clearanceLimited); 'netclass'; or a width in mm. A merged segment is locked if any fragment was. Runs automatically after import_ses / autoroute / an autoroute job_apply (dedupeTracks: false there skips it). Returns {counts: {groups, segmentsRemoved, groupsResized, duplicateVias, clearanceLimited}, byNet, merged[]: {net, layer, fragments, segments, widthsBefore, widthsAfter, from, to}}.",
+    "description": "Merge the debris a Freerouting import leaves: exact duplicate and overlapping collinear track fragments of one net on one layer (e.g. three identical 0.075 mm pieces with widths 0.1874/0.125/0.15 plus a chain of 0.03-0.1 mm pieces) become the fewest segments covering the same path, and duplicate vias (same net, position and layers) are dropped. A merged chain keeps a segment end wherever another track end or a via joins it; arcs are not changed. Width rule (width): 'widest' (default) = the widest of the replaced fragments' widths and the net-class width (each at least the board minimum track width) that keeps clearance to other-net copper (per-pair clearance incl. .kicad_dru rules), else the narrowest (listed as clearanceLimited); 'narrowest'; 'netclass'; or a width in mm. Within skipNearFinePitchMm of a fine-pitch pad no merged segment is wider than the narrowest fragment it covers (keptNarrow). A merged segment is locked if any fragment was. keepIf 'noNewUnconnected' (default unless dryRun) refills the zones next to width changes in memory and reverts the groups that cut a pad off. Runs automatically (without keepIf) after import_ses / autoroute / an autoroute job_apply (dedupeTracks: false there skips it). Returns {counts: {groups, segmentsRemoved, groupsResized, duplicateVias, clearanceLimited, keptNarrow}, byNet, merged[]: {net, layer, fragments, segments, widthsBefore, widthsAfter, from, to}, nearFinePitch?, keepIf?: {checked, before, after, kept, reverted, newlyUnconnected?}, reverted[]?}.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -5300,6 +5316,7 @@
               "type": "string",
               "enum": [
                 "widest",
+                "narrowest",
                 "netclass"
               ]
             },
@@ -5308,7 +5325,7 @@
               "exclusiveMinimum": 0
             }
           ],
-          "description": "Width of merged segments: 'widest' (default), 'netclass' or mm"
+          "description": "Width of merged segments: 'widest' (default), 'narrowest', 'netclass' or mm"
         },
         "vias": {
           "type": "boolean",
@@ -5317,6 +5334,24 @@
         "toleranceMm": {
           "type": "number",
           "description": "Collinearity / overlap tolerance (default 0.001 mm)"
+        },
+        "skipNearFinePitchMm": {
+          "type": "number",
+          "minimum": 0,
+          "description": "No widening within this distance of a fine-pitch pad (default: the project's neck-down withinMm for the net class, else 1.2 mm; 0 = off)"
+        },
+        "finePitchMm": {
+          "type": "number",
+          "minimum": 0,
+          "description": "A footprint is fine-pitch below this pad pitch (default 0.8 mm)"
+        },
+        "keepIf": {
+          "type": "string",
+          "enum": [
+            "noNewUnconnected",
+            "none"
+          ],
+          "description": "noNewUnconnected (default unless dryRun): refill nearby zones, revert changes that disconnect a pad; none: skip the check"
         },
         "limit": {
           "type": "integer",
@@ -8568,7 +8603,7 @@
   },
   "fab_package": {
     "name": "fab_package",
-    "description": "One-call JLCPCB fabrication package (MCP_ISSUES F3). Writes into outputDir: gerbers/ (all copper, mask, paste, silk, Edge.Cuts, job file, Excellon PTH/NPTH + Gerber X2 drill maps) and <board>_gerbers_JLCPCB.zip; <board>_BOM_JLCPCB.csv (Comment, Designator, Footprint, LCSC Part #; one row per LCSC number, with a warning when one number appears under several values/footprints); <board>_CPL_JLCPCB.csv (Designator, Mid X, Mid Y, Layer, Rotation, from kicad-cli pos, mm) with the JLC rotation-correction table applied (SOT-23 +180, QFN/SOIC/TSSOP +270, ...; configurable, every correction is listed; footprints imported from EasyEDA/LCSC are already in JLC orientation and get no table correction); <board>_HAND_SOLDER_parts.csv (every handSolder ref: not assembled, still listed with LCSC; DNP ones marked DNP; unknown refs warned about); <board>-pos.csv; <board>_fab_report.json.\nWarnings list every QFN/DFN/BGA/QFP/LGA and polarised 2-pin part (diodes, LEDs, polarised caps, marked inductors) to verify in JLC's placement preview (rotationVerify), and parts Economic PCBA refuses (SMD aluminium electrolytics, THT; parts on both sides). rotationOverrides, expectedUnconnected, crossBoardNets and parityIgnorePrefixes are saved in <project>.kicad_mcp.json and reused on later runs (persist:false to not save).\nAlso runs the fee/stock report (jlc_bom_report), DRC (project rules, schematic parity, saved zone fills) and ERC, re-checks stored assert_connectivity sets and schematic/board parity. Unconnected items on cross-board nets and parity findings on mechanical footprints (exclude_from_bom + exclude_from_pos_files, or parityIgnorePrefixes) are reported as accepted, not blockers. Reads the SAVED board and schematic; never modifies the design. Takes up to a few minutes on large boards.\nReturns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerberFiles, bom, cpl, handSolder, pos, report}, counts{bomLines, assembledParts, cplRows, handSolderLines, gerberFiles, drillFiles, missingLcsc, lcscConflicts, standardOnlyLines, rotationVerify, easyedaFootprints}, rotationCorrections[{ref, package, kicad, jlc, rule}] (first limit), rotationVerify[{ref, package, reason}], rotationOverrides, settings, fees{totals, byStatus, lines}, checks{drc{..., accepted, crossBoardNets}, erc, connectivity, parity{..., ignoredMechanical}}, assembly (counts)}; detail:'full' for the whole report.",
+    "description": "One-call JLCPCB fabrication package (MCP_ISSUES F3). Writes into outputDir: gerbers/ (all copper, mask, paste, silk, Edge.Cuts, job file, Excellon PTH/NPTH + Gerber X2 drill maps) and <board>_gerbers_JLCPCB.zip (only this run's plot files: files earlier runs wrote into gerbers/ are replaced, any other file there is named in a warning and never zipped or counted); <board>_BOM_JLCPCB.csv (Comment, Designator, Footprint, LCSC Part #; one row per LCSC number, with a warning when one number appears under several values/footprints); <board>_CPL_JLCPCB.csv (Designator, Mid X, Mid Y, Layer, Rotation, from kicad-cli pos, mm) with the JLC rotation-correction table applied (SOT-23 +180, QFN/SOIC/TSSOP +270, ...; configurable, every correction is listed; footprints imported from EasyEDA/LCSC are already in JLC orientation and get no table correction); <board>_HAND_SOLDER_parts.csv (every handSolder ref: not assembled, still listed with LCSC; DNP ones marked DNP; unknown refs warned about); <board>-pos.csv; <board>_fab_report.json.\nWarnings list every QFN/DFN/BGA/QFP/LGA and polarised 2-pin part (diodes, LEDs, polarised caps, marked inductors) to verify in JLC's placement preview (rotationVerify), and parts Economic PCBA refuses (SMD aluminium electrolytics, THT; parts on both sides). rotationOverrides, expectedUnconnected, crossBoardNets and parityIgnorePrefixes are saved in <project>.kicad_mcp.json and reused on later runs (persist:false to not save).\nAlso runs the fee/stock report (jlc_bom_report), DRC (project rules, schematic parity, saved zone fills) and ERC, re-checks stored assert_connectivity sets and schematic/board parity. Unconnected items on cross-board nets and parity findings on mechanical footprints (exclude_from_bom + exclude_from_pos_files, or parityIgnorePrefixes) are reported as accepted, not blockers. Counts vias inside SMD pads (counts.viaInPad, checks.viaInPad; a warning, not a blocker; exposed/thermal pads exempt). An explicit boardPath is always the board packaged (e.g. a panel), even with projectPath; the message names it. Reads the SAVED board and schematic; never modifies the design. Takes up to a few minutes on large boards.\nReturns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerberFiles, bom, cpl, handSolder, pos, report}, counts{bomLines, assembledParts, cplRows, handSolderLines, gerberFiles, drillFiles, viaInPad, missingLcsc, lcscConflicts, standardOnlyLines, rotationVerify, easyedaFootprints}, rotationCorrections[{ref, package, kicad, jlc, rule}] (first limit), rotationVerify[{ref, package, reason}], rotationOverrides, settings, fees{totals, byStatus, lines}, checks{drc{..., accepted, crossBoardNets}, erc, connectivity, parity{..., ignoredMechanical}, viaInPad{flagged, drillInside, touching, sameNet, otherNet}}, assembly (counts)}; detail:'full' for the whole report.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -8581,7 +8616,7 @@
         },
         "boardPath": {
           "type": "string",
-          "description": ".kicad_pcb (default: from projectPath)"
+          "description": ".kicad_pcb to package (default: from projectPath); wins over projectPath's board"
         },
         "projectPath": {
           "type": "string",
@@ -9392,6 +9427,152 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "fix_via_in_pad": {
+    "name": "fix_via_in_pad",
+    "description": "Move same-net vias out of SMD pads (MCP_ISSUES #48), one via at a time, each as a transaction: the via is taken off the board; if the pad stays connected it stays removed (redundant); otherwise the pad is reconnected: plane nets (a zone of the net on another copper layer) get a stub + via beside the pad (drop_plane_vias), else, or when no spot is found, route_connection {from: pad, keepIf: 'fewerUnconnected'} (A* router; no via lands in an SMD pad) within maxRouteMm / maxRouteVias. When neither reconnects the pad, or the net ends up with more unconnected connections, everything written is deleted and the via restored with its UUID. A via joining several islands is restored untouched. After a fix, stubs of the net left dangling within 5 mm of the old via are trimmed (cleanup_dangling, connectivity-checked; trimStubs: false keeps them). drillInside vias by default (includeTouching for the rest); other-net vias (shorts), exposed pads, keepLocked and skipNets are skipped with a reason. Zones are not refilled: run refill_zones and run_drc afterwards. Returns {counts: {flagged, fixed, restored, skipped, planned?}, fixedBy (removed/planeVia/route), skippedBy, fixed[], restored[] (with reasons), skipped[], planned[] (dryRun), unconnected {before, after}, stubsTrimmed}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only pads of these footprints (references or globs, e.g. ['U*', 'C12'])"
+        },
+        "nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only vias of these nets (names/globs)"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                },
+                "x2": {
+                  "type": "number"
+                },
+                "y2": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x1",
+                "y1",
+                "x2",
+                "y2"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "x0": {
+                  "type": "number"
+                },
+                "y0": {
+                  "type": "number"
+                },
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x0",
+                "y0",
+                "x1",
+                "y1"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "Only vias inside this box {x1, y1, x2, y2} or {x0, y0, x1, y1} (mm, any two opposite corners)"
+        },
+        "includeExposedPads": {
+          "type": "boolean",
+          "description": "Also exposed/thermal pads (default false: a heatsink-property pad, one named EP/PAD/TAB..., or a footprint's pad >= 4x its median pad area, where thermal vias are intended)"
+        },
+        "includeTouching": {
+          "type": "boolean",
+          "description": "Also vias whose copper only touches a pad (default false: drill inside only)"
+        },
+        "keepLocked": {
+          "type": "boolean",
+          "description": "Skip locked vias (default false: fix them too)"
+        },
+        "skipNets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Never touch vias of these nets (names/globs), e.g. high-speed pairs"
+        },
+        "maxRouteMm": {
+          "type": "number",
+          "description": "Longest acceptable reconnection route in mm (default 3)"
+        },
+        "maxRouteVias": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Most vias a reconnection route may use (default 1)"
+        },
+        "maxSeconds": {
+          "type": "number",
+          "description": "Route search time limit per via in seconds (default 15)"
+        },
+        "maxTotalSeconds": {
+          "type": "number",
+          "description": "Stop starting new vias after this many seconds (default 540); re-run for the rest"
+        },
+        "maxDistanceMm": {
+          "type": "number",
+          "description": "Plane nets: search radius for the new via from the pad centre (default 1.5)"
+        },
+        "layersAllowed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Layers the reconnection route may use (default: the outer layers)"
+        },
+        "trimStubs": {
+          "type": "boolean",
+          "description": "Trim the net's stubs left dangling near a removed via (default true)"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Report the plan per via; change nothing"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max items per list (default 10)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "full: list every item"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "footprint_orientation": {
     "name": "footprint_orientation",
     "description": "Which way a connector's mouth / cable entry, a switch's actuator or a jack's opening faces, now and at rotation 0, inferred from the footprint geometry: a 'PCB edge' marker text if the footprint has one, else the side where the F.Fab body (or courtyard) reaches farthest beyond the signal pads (shield/mounting pads ignored). Directions are on screen: up = -y. Also reports the distance from the courtyard to the board edge in the facing direction (negative = overhang) and whether that is the nearest edge. Default refs: every J*/P*/SW*/CN*/USB* footprint.",
@@ -9451,7 +9632,7 @@
   },
   "get_board_2d_view": {
     "name": "get_board_2d_view",
-    "description": "Render a 2D image of the PCB using kicad-cli. Returns PNG, JPG, or SVG. Use layers to filter — e.g. [\"F.Cu\",\"B.Cu\",\"Edge.Cuts\"] for copper + outline only. Use responseMode to choose delivery:   \"inline\" (default) — PNG/JPG rendered as an image visible to Claude; SVG returned as text.   \"file\" — image written next to the .kicad_pcb as <board>_2d_view.<ext>; filePath is returned. Use file mode for large boards to avoid MCP message-size limits. Inline images are kept small by default: longer side capped at maxPx (1200), PNG quantised to 64 colours; fullResolution:true restores full-size, full-colour output. Zoom and highlight: region, scale, highlightNets, showRatsnest or showDrcMarkers switch to a native renderer (png/jpg) that draws the board from pcbnew geometry, in memory (unsaved edits included) or from pcbPath. It crops to region {x0,y0,x1,y1} (mm, KiCad board coordinates), draws highlightNets in colour with everything else grey, labels a mm grid, and returns a view legend: pixel (0,0) = (x0,y0), px = (x-x0)*pxPerMm, plus highlight colours, ratsnest gap lines and DRC markers in view.",
+    "description": "Render a 2D image of the PCB using kicad-cli. Returns PNG, JPG, or SVG. Use layers to filter — e.g. [\"F.Cu\",\"B.Cu\",\"Edge.Cuts\"] for copper + outline only. Use responseMode to choose delivery:   \"inline\" (default) — PNG/JPG rendered as an image visible to Claude; SVG returned as text.   \"file\" — image written next to the .kicad_pcb as <board>_2d_view.<ext>; filePath is returned. Use file mode for large boards to avoid MCP message-size limits. Inline images are kept small by default: longer side capped at maxPx (1200), PNG quantised to 64 colours; fullResolution:true restores full-size, full-colour output. Zoom and highlight: region, scale, highlightNets, showRatsnest or showDrcMarkers switch to a native renderer (png/jpg) that draws the board from pcbnew geometry, in memory (unsaved edits included) or from pcbPath. It crops to region {x0,y0,x1,y1} (mm, KiCad board coordinates), draws highlightNets in colour with everything else grey, labels a mm grid, and returns a view legend: pixel (0,0) = (x0,y0), px = (x-x0)*pxPerMm, plus highlight colours, ratsnest gap lines and DRC markers in view. When the KiCad worker is down, restarting, wedged or broken, the board FILE (pcbPath, else the board the worker last held) is rendered by a short-lived helper process instead, and the reply says so (unsaved in-memory edits are then not shown).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -10559,7 +10740,7 @@
   },
   "import_lcsc_footprint": {
     "name": "import_lcsc_footprint",
-    "description": "Fetch an LCSC part's EasyEDA footprint (the land pattern JLCPCB places against) and write it as a KiCad .kicad_mod into a footprint library, registering the library in the project's fp-lib-table if needed.\nConverts rect/oval/round pads, polygon pads (as KiCad custom pads), SMD top/bottom, plated and non-plated holes, slots, pad rotation, silkscreen/fab/document lines, circles, arcs and polygons, and adds a courtyard. EasyEDA's repeated pad numbers ('1' and '1`') become one KiCad pad number. Optional STEP 3D model. A package whose EasyEDA origin is far from its pads is re-centred on the pad bounding box (pads, graphics and model together; reply.origin says so). Every footprint gets an 'EasyEDA Footprint' property, so fab_package knows it is already in JLC orientation.\nAPI answers are cached (cache/easyeda); requests are rate limited to 6 per minute: further requests WAIT for a free slot (up to maxWaitSeconds each) instead of failing. lcsc may be a list: the parts are imported one after another with that pacing and reported per part ({imported, failed, results:[{lcsc, success, footprint, message}]}). A 403 pauses requests.\nFootprints come from the JLCEDA/EasyEDA official library; the footprint description names that source. Check the result against the datasheet before ordering.",
+    "description": "Fetch an LCSC part's EasyEDA footprint (the land pattern JLCPCB places against) and write it as a KiCad .kicad_mod into a footprint library, registering the library in the project's fp-lib-table if needed.\nConverts rect/oval/round pads, polygon pads (as KiCad custom pads), SMD top/bottom, plated and non-plated holes, slots, pad rotation, silkscreen/fab/document lines, circles, arcs and polygons, and adds a courtyard. EasyEDA's repeated pad numbers ('1' and '1`') become one KiCad pad number. Optional STEP 3D model. A package whose EasyEDA origin is far from its pads is re-centred on the pad bounding box (pads, graphics and model together; reply.origin says so). Every footprint gets an 'EasyEDA Footprint' property, so fab_package knows it is already in JLC orientation.\nPad numbers KiCad symbols can map (default renamePads:true): combined USB-C pads such as 'A1B12' become stacked pads A1 + B12 (same geometry); mounting/shell pads (EasyEDA symbol pin 'EH', pad 0, pads above the package's pin count) become 'MP' ('SH' on a USB-C receptacle). symbol:'Lib:Name' renumbers the pads to that KiCad symbol's pins: by unique pin name, else by number, else by position against KiCad's stock footprint of the part (stockFootprint, the symbol's Footprint, or a footprint named after the part number); unmappable pads or an ambiguous fit refuse the import with the proposed mapping (padMap fixes any pad). reply.pads: {method, mapping, mountPads, unmappedPads, pinsWithoutPad, stockFootprint}.\nEvery reply says whether a 3D model was written: model 'written' | 'none' (EasyEDA has no model) | 'failed' (+modelError) | 'notRequested'; a list reply counts them in models{}.\nAPI answers are cached (cache/easyeda); requests are rate limited to 6 per minute: further requests WAIT for a free slot (up to maxWaitSeconds each) instead of failing. lcsc may be a list: the parts are imported one after another with that pacing and reported per part ({imported, failed, models, results:[{lcsc, success, footprint, model, message}]}). A 403 pauses requests.\nFootprints come from the JLCEDA/EasyEDA official library; the footprint description names that source. Check the result against the datasheet before ordering.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -10622,6 +10803,130 @@
         "courtyardMargin": {
           "type": "number",
           "description": "Courtyard margin in mm (default 0.25)"
+        },
+        "renamePads": {
+          "type": "boolean",
+          "description": "Split combined pads (A1B12 -> A1 + B12) and name mounting pads MP/SH (default true); false keeps EasyEDA's numbers"
+        },
+        "mountPadName": {
+          "type": "string",
+          "description": "Number for mounting/shell pads (default MP; SH on a USB-C receptacle)"
+        },
+        "symbol": {
+          "type": "string",
+          "description": "KiCad symbol 'Lib:Name' whose pin numbers the pads get, e.g. 'Connector:USB_C_Receptacle_USB2.0_16P' or 'Switch:SW_Push'"
+        },
+        "stockFootprint": {
+          "type": "string",
+          "description": "KiCad footprint 'Lib:Name' (or .kicad_mod path) to match the pads against by position when symbol is given"
+        },
+        "padMap": {
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "description": "Explicit renumbering {EasyEDA pad number: new number or list of stacked numbers}, applied before anything else"
+        },
+        "matchTolerance": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Largest pad-centre mismatch for the stock-footprint position match, mm (default 0.6)"
+        }
+      },
+      "required": [
+        "lcsc"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "import_lcsc_symbol": {
+    "name": "import_lcsc_symbol",
+    "description": "Fetch an LCSC part's EasyEDA schematic symbol and write it into a project .kicad_sym (default <project>/LCSC.kicad_sym, nickname LCSC), registering the library in the project's sym-lib-table if needed. Pins keep EasyEDA's numbers, names, electrical types (undefined -> passive) and sides, on a 100 mil grid; the body is EasyEDA's rectangle (or a box around the pins). Properties: Reference (EasyEDA prefix), Value (part number), Footprint (the footprint import_lcsc_footprint wrote for the same LCSC part, if any), Datasheet (LCSC page), Description, LCSC. Multi-unit EasyEDA symbols become one KiCad unit each.\nPin numbers follow import_lcsc_footprint's default pad renaming so symbol and footprint agree: combined 'A1B12' pins become stacked A1/B12 pins, mounting/shell pins one MP (SH on USB-C) pin; renamePins:false keeps EasyEDA's numbers.\nSame cache, 6-per-minute pacing and list form as import_lcsc_footprint ({imported, failed, results:[{lcsc, success, symbol, footprint, pins, message}]}).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "lcsc": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1
+            }
+          ],
+          "description": "LCSC part number, e.g. 'C165948', or a list of them"
+        },
+        "library": {
+          "type": "string",
+          "description": "Target .kicad_sym (absolute or project-relative path) or a nickname from the project's sym-lib-table (default <project>/LCSC.kicad_sym, nickname LCSC)"
+        },
+        "projectPath": {
+          "type": "string",
+          "description": ".kicad_pro or project directory (for the default library and registration)"
+        },
+        "name": {
+          "type": "string",
+          "description": "Symbol name (default: the manufacturer part number)"
+        },
+        "reference": {
+          "type": "string",
+          "description": "Reference prefix (default EasyEDA's, e.g. U, J, SW)"
+        },
+        "footprint": {
+          "type": "string",
+          "description": "Footprint property 'Lib:Name' (default: the footprint imported for this LCSC part in footprintLibrary)"
+        },
+        "footprintLibrary": {
+          "type": "string",
+          "description": "Footprint library searched for the part's imported footprint (default <project>/LCSC.pretty)"
+        },
+        "renamePins": {
+          "type": "boolean",
+          "description": "Rename pins like import_lcsc_footprint renames pads (default true); false keeps EasyEDA's numbers"
+        },
+        "mountPadName": {
+          "type": "string",
+          "description": "Number for the mounting/shell pin (default MP; SH on a USB-C receptacle)"
+        },
+        "overwrite": {
+          "type": "boolean",
+          "description": "Replace an existing symbol of the same name"
+        },
+        "refresh": {
+          "type": "boolean",
+          "description": "Ignore the cache and fetch again"
+        },
+        "register": {
+          "type": "boolean",
+          "description": "Register the library in sym-lib-table (default true when projectPath is given)"
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "project",
+            "global"
+          ],
+          "description": "Library table to register in"
+        },
+        "maxWaitSeconds": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Longest wait for a free EasyEDA request slot, seconds (default 65)"
         }
       },
       "required": [
@@ -11079,7 +11384,7 @@
   },
   "kicad_execute": {
     "name": "kicad_execute",
-    "description": "Run a short Python program in the KiCad worker that chains many operations in one call (find them with kicad_search first). In the program:\n- kicad.<operation>(**params) runs an operation and returns its result dict; a failure raises KicadToolError (kicad.call(name, params, check=False) returns the failure dict instead). Parameter names that are Python keywords take a trailing underscore: from_=...\n- board is the live pcbnew BOARD, pcbnew the module; mm(1.2) -> internal units, to_mm(v), footprint('U1'), save(). kicad.wait(jobId) waits for a worker job; kicad.search('words').\n- print() output comes back (trimmed to maxResultChars); assign result = ... (or end with an expression) to return a value as JSON. Images from view operations are returned as images.\n- Board changes are saved once at the end (save:false keeps them in memory only) and automatically before operations that read the file (run_drc, exports, renders, reloads). With save:false, run_drc, kicad-cli exports, fab_package and autoroute refuse to run on the stale file: pass saveFirst=True (save first) or allowStale=True (use the saved file).\n- async:true (with notifyFile) runs the whole program in the background (see job_status).\nExample, route nets and collect failures:\nfailed = {}\nfor net in ['SDA', 'SCL', 'INT']:\n    r = kicad.call('route_connection', {'net': net}, check=False)\n    if not r['success']: failed[net] = r['message']\nresult = {'failed': failed}\nExample, DRC summarised by net:\nd = kicad.run_drc(detail='items')\nnets = collections.Counter(n for v in d['items'] for it in v.get('items', []) for n in re.findall(r'\\[([^\\]]+)\\]', it))\nresult = {'byType': d['summary']['by_type'], 'topNets': nets.most_common(8)}\nThe program runs with full access to the worker process (like run_pcbnew_script); only available in write mode.",
+    "description": "Run a short Python program in the KiCad worker that chains many operations in one call (find them with kicad_search first). In the program:\n- kicad.<operation>(**params) runs an operation and returns its result dict; a failure raises KicadToolError (kicad.call(name, params, check=False) returns the failure dict instead). Parameter names that are Python keywords take a trailing underscore: from_=...\n- board is the live pcbnew BOARD, pcbnew the module; mm(1.2) -> internal units, to_mm(v), footprint('U1'), save(). kicad.wait(jobId) waits for a worker job; kicad.search('words').\n- print() output comes back (trimmed to maxResultChars); assign result = ... (or end with an expression) to return a value as JSON. Images from view operations are returned as images.\n- Board changes are saved once at the end (save:false keeps them in memory only) and automatically before operations that read the file (run_drc, exports, renders, reloads). With save:false, run_drc, kicad-cli exports, fab_package and autoroute refuse to run on the stale file: pass saveFirst=True (save first) or allowStale=True (use the saved file).\n- async:true (with notifyFile) runs the whole program in the background (see job_status).\n- Delete board items with kicad.remove_items(uuids=[...]) (8-character uuid prefixes work), never board.Remove(item): in KiCad 10 it corrupts the worker for the rest of the session (inside a program it only detaches, with a warning). A broken or wedged worker is restarted with the restart_worker tool.\nExample, route nets and collect failures:\nfailed = {}\nfor net in ['SDA', 'SCL', 'INT']:\n    r = kicad.call('route_connection', {'net': net}, check=False)\n    if not r['success']: failed[net] = r['message']\nresult = {'failed': failed}\nExample, DRC summarised by net:\nd = kicad.run_drc(detail='items')\nnets = collections.Counter(n for v in d['items'] for it in v.get('items', []) for n in re.findall(r'\\[([^\\]]+)\\]', it))\nresult = {'byType': d['summary']['by_type'], 'topNets': nets.most_common(8)}\nThe program runs with full access to the worker process (like run_pcbnew_script); only available in write mode.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -13293,7 +13598,7 @@
   },
   "place_supporting_parts": {
     "name": "place_supporting_parts",
-    "description": "Place passives next to the IC pin they serve (BC_Player tools/place.py + fix_support.py). For each part: find the IC net it serves (decoupling: cap from GND to an IC net; flying: cap across two nets of the IC; local: part on a net only it and the IC share), pick the IC pin on that net -- for a decap a supply pin (pin type power_in from the board pads or the schematic, else a VCC/VDD/VIN/AVDD/VBAT-like pin name), not an address strap tied to the same rail; one decap per supply pin, round-robin, counting caps already in place; or the pin you pass -- then spiral-search outward from the pin for the nearest spot whose courtyard clears every other courtyard on that side, inside zone (or the board outline), trying rotations 0/90/180/270 and keeping the one whose pad lands closest to the pin. refs: 'auto' (default) = the 2-pad support parts this IC owns that are farther than the limit. Owner of a cap on a rail shared by several ICs: the IC whose supply pin it is already within the limit of (never taken away), else the nearest IC (respectCurrentOwner, default), else schematic numbering (C125 -> U104); a list of refs skips parts already within the limit of another IC unless respectCurrentOwner is false. Moved parts leave their old copper behind (reported as danglingTrackEnds: run cleanup_dangling). Ends with a support-proximity audit of the IC (ownership as at call time).",
+    "description": "Place passives next to the IC pin they serve (BC_Player tools/place.py + fix_support.py). For each part: find the IC net it serves (decoupling: cap from GND to an IC net; flying: cap across two nets of the IC; local: part on a net only it and the IC share), pick the IC pin on that net -- for a decap a supply pin (pin type power_in from the board pads or the schematic, else a VCC/VDD/VIN/AVDD/VBAT-like pin name), not an address strap tied to the same rail; one decap per supply pin, round-robin, counting caps already in place; or the pin you pass -- then spiral-search outward from the pin for the nearest spot whose courtyard clears every other courtyard on that side, inside zone (or the board outline), trying rotations 0/90/180/270 and keeping the one whose pad lands closest to the pin. refs: 'auto' (default) = the 2-pad support parts this IC owns that are farther than the limit. Owner of a cap on a rail shared by several ICs: the IC that unambiguous schematic numbering names (ownerByNumbering), else the IC whose supply pin it is already within the limit of (never taken away otherwise), else the nearest IC (respectCurrentOwner, default), else the closest reference number (C125 -> U104); a list of refs skips parts already within the limit of another IC unless respectCurrentOwner is false or the numbering names this IC. Parts that find no spot are listed in failed with a reason (reasonCode zoneTooSmall with both sizes, zoneOutOfReach, outsideZone/outsideBoard, courtyard, copper) and bestRejectedSpot, the least-bad candidate (x, y, rotation, side, blockedBy, overlapMm2 or copperItems or outsideMm); a zone that falls between grid points is searched off-grid. Moved parts leave their old copper behind (reported as danglingTrackEnds: run cleanup_dangling). Ends with a support-proximity audit of the IC (ownership as at call time).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -13488,6 +13793,10 @@
         "respectCurrentOwner": {
           "type": "boolean",
           "description": "Which IC a cap on a rail shared by several ICs serves: true (default) = the IC nearest the cap now (within ownerRadiusMm), as the designer placed it; false = by schematic numbering only (same sheet, same 1xx block, closest number: C125 -> U104). Either way a cap already within the limit of an IC's supply pin is that IC's"
+        },
+        "ownerByNumbering": {
+          "type": "boolean",
+          "description": "Let unambiguous schematic numbering decide which IC a shared-rail decap serves, before position (default true): per net and sheet instance, the one IC numbered in the cap's 1xx block, or the caps numbered in clear runs matched to the ICs in order (+VA C528 C529 | C534 C535 -> U504, U505). It may take a cap from the IC it sits at only when no other cap of its run is in place there. false = position first, as before"
         },
         "ownerRadiusMm": {
           "type": "number",
@@ -14163,6 +14472,86 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "remove_items": {
+    "name": "remove_items",
+    "description": "Delete board items by uuid: tracks, arcs, vias, zones (rule areas included), drawings and footprints (MCP_ISSUES #45). Each entry is a full uuid or a unique prefix of 4+ characters (the 8-character ids query_region and the copper reports print); an ambiguous prefix is never guessed. Unless allowMissing, nothing is deleted when any entry is unknown or ambiguous. Locked items are kept unless includeLocked. Items go through BOARD.Delete, so the worker stays healthy; in Code Mode use kicad.remove_items(uuids=[...]) instead of pcbnew's board.Remove(), which corrupts the worker in KiCad 10. Summary-first: {success, message, requested, removed: {count, byKind}, notFound?, ambiguous?, tooShort?, wrongKind?, skippedLocked? (each cut to `limit`, with counts), items? (detail items|full), drc?}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "uuids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "Item uuids or unique prefixes (4+ characters, e.g. the 8-character short ids)"
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "track",
+              "arc",
+              "via",
+              "zone",
+              "drawing",
+              "footprint"
+            ]
+          },
+          "description": "Only delete items of these kinds; others are reported in wrongKind"
+        },
+        "includeLocked": {
+          "type": "boolean",
+          "description": "Delete locked items too (default false: they are kept and listed)"
+        },
+        "allowMissing": {
+          "type": "boolean",
+          "description": "Delete what was found even if some entries are unknown or ambiguous (default false: nothing is deleted then)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "items",
+            "full"
+          ],
+          "description": "summary (default): counts and the first `limit` problems; items: also the first `limit` removed items; full: every item and problem"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Entries listed per list (default 10)"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Validate and report the would-be change without touching the board"
+        },
+        "drcDelta": {
+          "type": "boolean",
+          "description": "Save now and run DRC (project rules) to report violations this edit added/resolved (slower: one DRC, two when the last recorded run is stale)"
+        },
+        "drcLimit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max new/resolved items listed (default 10)"
+        },
+        "refillZones": {
+          "type": "boolean",
+          "description": "Refill zones in the drcDelta DRC run (default true)"
+        },
+        "projectPath": {
+          "type": "string",
+          "description": ".kicad_pro whose rules the drcDelta DRC uses (default: the board's project)"
+        }
+      },
+      "required": [
+        "uuids"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "remove_library_table_entry": {
     "name": "remove_library_table_entry",
     "description": "Remove one or more entries from a sym-lib-table or fp-lib-table by nickname — the counterpart to register_symbol_library / register_footprint_library. The table is re-parsed before it is written, so an edit that would leave it unbalanced is refused rather than saved; the write is atomic and the previous contents are kept in a sibling .mcp-backups/ directory. Use dryRun first when the target is scope='global', which every project on the machine loads. Removing a (type \"Table\") row unregisters every library in the table it points at, and the result says so.",
@@ -14636,6 +15025,10 @@
         "respectCurrentOwner": {
           "type": "boolean",
           "description": "Which IC a cap on a rail shared by several ICs serves: true (default) = the IC nearest the cap now (within ownerRadiusMm), as the designer placed it; false = by schematic numbering only (same sheet, same 1xx block, closest number: C125 -> U104). Either way a cap already within the limit of an IC's supply pin is that IC's"
+        },
+        "ownerByNumbering": {
+          "type": "boolean",
+          "description": "Let unambiguous schematic numbering decide which IC a shared-rail decap serves, before position (default true): per net and sheet instance, the one IC numbered in the cap's 1xx block, or the caps numbered in clear runs matched to the ICs in order (+VA C528 C529 | C534 C535 -> U504, U505). It may take a cap from the IC it sits at only when no other cap of its run is in place there. false = position first, as before"
         },
         "ownerRadiusMm": {
           "type": "number",
@@ -15271,7 +15664,7 @@
   },
   "route_connection": {
     "name": "route_connection",
-    "description": "Route one connection of a net with a grid A* router (R3): 45-degree moves on the allowed copper layers, layer changes through vias, obstacles = other-net pads/tracks/vias inflated by clearance + half width, rule areas that forbid tracks/vias, the board edge, and avoidRegions. Same-net copper is free, so the route may start/end anywhere on the copper already connected to each end. Tracks keep the board's min_hole_clearance (.kicad_pro rules, raised by unconditional .kicad_dru hole_clearance rules) from other nets' via and plated-pad drills; new vias keep min_hole_to_hole from every drill, and no via goes into an SMD pad of the net (allowViaInPad). from/to are {ref,pad} or {x,y,layer}; from alone routes to the nearest copper of the net that is not already connected to it (a pad, track, via or filled zone; reply to = what was reached, nearest:true); to:{plane:'In1.Cu'} routes from the pad to the nearest spot where a via lands inside the net's zone on that layer and places the via. Omit from/to to route a missing connection of the net (prefer: 'easiest' = closest pair (default), 'hardest' = the most crowded pad, or 'U7.44'). Layer names may be canonical (In1.Cu) or the board's own (In1.Cu.GND). Hard time limit maxSeconds (default 60); searchMargin is a hard bound when given. Unrouted pads' escape corridors are avoided (avoidPinEscapes). A neck-down width near the pads comes from neckDown or the project's neckDown setting for the net class. The path is re-checked with exact geometry before writing; maxLengthFactor and the net tags keepShort / switching (project netTags) refuse absurd detours. ripupRadius rips up unlocked other-net copper near a boxed-in end, routes, then re-routes the ripped nets. keepIf makes the write transactional (kept only if the affected nets got better). Units mm. Default reply: {success, net, from, to, lengthMm, segments, vias, layersUsed, written, warnings?, neckDown?, planeVia?, ripup?, keepIf?, nearest?}; on failure {errorDetails, diagnostics:{closest, blockers:{byNet, byRef, nearStart, nearGoal}, timedOut?}}; detail:'full' adds path, stats and options. Nothing is written with dryRun; the board is unchanged on failure.",
+    "description": "Route one connection of a net with a grid A* router (R3): 45-degree moves on the allowed copper layers, layer changes through vias, obstacles = other-net pads/tracks/vias inflated by clearance + half width, rule areas that forbid tracks/vias, the board edge, and avoidRegions. Same-net copper is free, so the route may start/end anywhere on the copper already connected to each end. Tracks keep the board's min_hole_clearance (.kicad_pro rules, raised by unconditional .kicad_dru hole_clearance rules) from other nets' via and plated-pad drills; new vias keep min_hole_to_hole from every drill, and no via goes into an SMD pad of the net (allowViaInPad). from/to are {ref,pad} or {x,y,layer}; from alone routes to the nearest copper of the net that is not already connected to it (a pad, track, via or filled zone; reply to = what was reached, nearest:true); to:{plane:'In1.Cu'} routes from the pad to the nearest spot where a via lands inside the net's zone on that layer and places the via (alreadyConnected only when KiCad's connectivity on freshly refilled zones of the net joins the pad to that layer's zone copper). Omit from/to to route a missing connection of the net (prefer: 'easiest' = closest pair (default), 'hardest' = the most crowded pad, or 'U7.44'). Layer names may be canonical (In1.Cu) or the board's own (In1.Cu.GND). Hard time limit maxSeconds (default 60); searchMargin is a hard bound when given. Unrouted pads' escape corridors are avoided (avoidPinEscapes). A neck-down width near the pads comes from neckDown or the project's neckDown setting for the net class. The path is re-checked with exact geometry before writing; maxLengthFactor and the net tags keepShort / switching (project netTags) refuse absurd detours. ripupRadius rips up unlocked other-net copper near a boxed-in end, routes, then re-routes the ripped nets. keepIf makes the write transactional (kept only if the affected nets got better). Units mm. Default reply: {success, net, from, to, lengthMm, segments, vias, layersUsed, written, warnings?, neckDown?, planeVia?, ripup?, keepIf?, nearest?}; on failure {errorDetails, diagnostics:{closest, blockers:{byNet, byRef, nearStart, nearGoal}, timedOut?}}; detail:'full' adds path, stats and options. Nothing is written with dryRun; the board is unchanged on failure.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -19052,6 +19445,10 @@
           "type": "boolean",
           "description": "Which IC a cap on a rail shared by several ICs serves: true (default) = the IC nearest the cap now (within ownerRadiusMm), as the designer placed it; false = by schematic numbering only (same sheet, same 1xx block, closest number: C125 -> U104). Either way a cap already within the limit of an IC's supply pin is that IC's"
         },
+        "ownerByNumbering": {
+          "type": "boolean",
+          "description": "Let unambiguous schematic numbering decide which IC a shared-rail decap serves, before position (default true): per net and sheet instance, the one IC numbered in the cap's 1xx block, or the caps numbered in clear runs matched to the ICs in order (+VA C528 C529 | C534 C535 -> U504, U505). It may take a cap from the IC it sits at only when no other cap of its run is in place there. false = position first, as before"
+        },
         "ownerRadiusMm": {
           "type": "number",
           "description": "With respectCurrentOwner: the nearest IC owns a shared-rail cap only within this distance (default 3 x the limit); farther caps go by schematic numbering"
@@ -19776,6 +20173,101 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "via_in_pad": {
+    "name": "via_in_pad",
+    "description": "Read-only audit of vias inside SMD pads (MCP_ISSUES #48), which DRC passes silently when the via is on the pad's net: unfilled, they wick solder away from the joint at reflow, and fabs charge for via-in-pad filling. Each via is classified against the SMD pads on its layers: drillInside (the whole drill inside the pad copper) or touching (the via's copper overlaps the pad); sameNet vs otherNet (an other-net via in a pad is a short DRC already reports). Exposed/thermal pads are skipped unless includeExposedPads. Returns {counts: {viasScanned, flagged, drillInside, touching, sameNet, otherNet, exposedSkipped}, byFootprint, byNet, items[]: {via (uuid prefix), pad 'REF.PAD', net, class, at, drill, footprint, padNet? (other net), alsoOverlaps?}}. run_drc's summary carries the same counts (summary.viaInPad); fix_via_in_pad moves them.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only pads of these footprints (references or globs, e.g. ['U*', 'C12'])"
+        },
+        "nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only vias of these nets (names/globs)"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                },
+                "x2": {
+                  "type": "number"
+                },
+                "y2": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x1",
+                "y1",
+                "x2",
+                "y2"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "x0": {
+                  "type": "number"
+                },
+                "y0": {
+                  "type": "number"
+                },
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x0",
+                "y0",
+                "x1",
+                "y1"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "Only vias inside this box {x1, y1, x2, y2} or {x0, y0, x1, y1} (mm, any two opposite corners)"
+        },
+        "includeExposedPads": {
+          "type": "boolean",
+          "description": "Also exposed/thermal pads (default false: a heatsink-property pad, one named EP/PAD/TAB..., or a footprint's pad >= 4x its median pad area, where thermal vias are intended)"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max items per list (default 10)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "full: list every item"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "why_unconnected": {
     "name": "why_unconnected",
     "description": "Explain why a net is not fully connected: its copper islands (pads, tracks, vias and zone fills per island, biggest first) and the nearest gap between islands with coordinates. Units: mm, KiCad board coordinates (absolute positions as stored in the .kicad_pcb, +y down; not relative to a grid or aux origin). Gaps are copper-edge to copper-edge distances measured on a shared layer; when two islands share no layer the 2D gap is given with needsVia: true. The gaps form a minimum spanning tree, so closing all of them connects the net. Returns {net, fullyConnected, islandCount, islands:[{island, pads, tracks, vias, zoneFills, layers, zoneLayers?, bbox, padList}], gaps?:[{fromIsland, toIsland, gapMm, from:{at:[x,y], kind, id, layers}, to:{...}, layer? | needsVia?}], notes?}. Notes flag unfilled zones (run refill_zones) and isolated fill fragments.",
@@ -19805,7 +20297,7 @@
   },
   "widen_tracks": {
     "name": "widen_tracks",
-    "description": "Widen the straight track segments of some nets toward targetWidth wherever clearance allows. For every other-net pad, track and via near a segment the clearance required for that pair is used (net classes from the .kicad_pro, .kicad_dru clearance rules whose condition matches the pair, KiCad's own per-item clearance), plus hole and board-edge clearance and track keepouts; zones are not obstacles (refill afterwards). Widths are rounded down to stepMm. Each segment ends widened (target reached), limited (wider, but short of the target; limitedBy names the nearest obstacle) or skipped (alreadyWide, blocked, belowMinWidth, locked, arc). Returns {counts: {widened, limited, skipped}, skippedByReason, byNet, limited[], widened[], skipped[]}.",
+    "description": "Widen the straight track segments of some nets toward targetWidth wherever clearance allows. For every other-net pad, track and via near a segment the clearance required for that pair is used (net classes from the .kicad_pro, .kicad_dru clearance rules whose condition matches the pair, KiCad's own per-item clearance), plus hole and board-edge clearance and track keepouts; zones are not obstacles (refill afterwards). Widths are rounded down to stepMm. Each segment ends widened (target reached), limited (wider, but short of the target; limitedBy names the nearest obstacle) or skipped (alreadyWide, blocked, belowMinWidth, locked, arc, nearFinePitch: within skipNearFinePitchMm of a fine-pitch pad, costsConnection: reverted by keepIf). keepIf 'noNewUnconnected' (default unless dryRun) refills the zones next to the widened segments in memory and reverts those that cut a pad off from its pour (e.g. a starved thermal spoke). Returns {counts: {widened, limited, skipped}, skippedByReason, byNet, limited[], widened[], skipped[], nearFinePitch?, keepIf?: {checked, before, after, kept, reverted, newlyUnconnected?}}.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -19912,6 +20404,24 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "description": "Width rounding step (default 0.005)"
+        },
+        "skipNearFinePitchMm": {
+          "type": "number",
+          "minimum": 0,
+          "description": "No widening within this distance of a fine-pitch pad (default: the project's neck-down withinMm for the net class, else 1.2 mm; 0 = off)"
+        },
+        "finePitchMm": {
+          "type": "number",
+          "minimum": 0,
+          "description": "A footprint is fine-pitch below this pad pitch (default 0.8 mm)"
+        },
+        "keepIf": {
+          "type": "string",
+          "enum": [
+            "noNewUnconnected",
+            "none"
+          ],
+          "description": "noNewUnconnected (default unless dryRun): refill nearby zones, revert changes that disconnect a pad; none: skip the check"
         },
         "limit": {
           "type": "integer",

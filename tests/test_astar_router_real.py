@@ -199,6 +199,61 @@ def test_plane_target_places_a_via_in_the_zone(pcbnew, tmp_path, base):
     assert nozone["success"] is False and "no copper zone" in nozone["errorDetails"]
 
 
+def _zone(pcbnew, board, net, layer, pts):
+    z = pcbnew.ZONE(board)
+    z.SetLayer(layer)
+    z.SetNet(board.FindNet(net))
+    poly = z.Outline()
+    poly.NewOutline()
+    for x, y in pts:
+        poly.Append(pcbnew.FromMM(x), pcbnew.FromMM(y))
+    board.Add(z)
+    return z
+
+
+def test_plane_target_checks_real_connectivity_not_a_stale_fill(pcbnew, tmp_path, base):
+    """MCP_ISSUES #46: R1.1 sits in a small F.Cu GND pour island with no via. A stale fill
+    (made when the island still reached a stitching via) must not make route_connection
+    answer "already reaches the plane"; with a real connection it still short-circuits."""
+    board, _ = base._build(pcbnew, tmp_path, gnd_zone=False)
+    gnd = board.FindNet("GND")
+    plane = _zone(pcbnew, board, "GND", pcbnew.B_Cu, [(1, 1), (39, 1), (39, 29), (1, 29)])
+    top = _zone(pcbnew, board, "GND", pcbnew.F_Cu, [(2, 2), (7.6, 2), (7.6, 18), (2, 18)])
+    via = pcbnew.PCB_VIA(board)
+    via.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(4), pcbnew.FromMM(5)))
+    via.SetWidth(pcbnew.FromMM(0.6))
+    via.SetDrill(pcbnew.FromMM(0.3))
+    via.SetNet(gnd)
+    board.Add(via)
+    pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+    board.BuildConnectivity()
+    req = {"net": "GND", "from": {"ref": "R1", "pad": "1"}, "to": {"plane": "B.Cu"}}
+    rc = _rc(board)
+    # positive case: the F.Cu island reaches the stitching via, which reaches the plane
+    ok = rc.route_connection(req)
+    assert ok["alreadyConnected"] is True, ok
+    assert plane.IsFilled() and len(base._items(board, "GND")) == 1  # nothing written
+
+    # shrink the island so it no longer reaches the via, without refilling: the old
+    # fill still joins R1.1 to the via
+    outline = top.Outline()
+    outline.RemoveAllContours()
+    outline.NewOutline()
+    for x, y in [(5.5, 13.5), (7.6, 13.5), (7.6, 16.5), (5.5, 16.5)]:
+        outline.Append(pcbnew.FromMM(x), pcbnew.FromMM(y))
+    fill_before = top.GetFilledPolysList(pcbnew.F_Cu).Area()
+    dry = rc.route_connection({**req, "dryRun": True})
+    assert dry.get("alreadyConnected") is not True, dry
+    assert dry["success"] is True and dry["vias"] == 1, dry
+    assert any("stale fill" in n for n in dry.get("notes", [])), dry
+    # the check put the fills back
+    assert top.GetFilledPolysList(pcbnew.F_Cu).Area() == pytest.approx(fill_before)
+    res = rc.route_connection(req)
+    assert res["success"] is True and res["vias"] == 1 and not res.get("alreadyConnected"), res
+    again = rc.route_connection(req)
+    assert again["alreadyConnected"] is True, again
+
+
 def test_length_sanity_refuses_detours(pcbnew, tmp_path, base):
     # the wall leaves only a slot along the bottom edge: a long detour (> 1.5 x straight)
     board, path = base._build(pcbnew, tmp_path, wall=(0.5, 28), gnd_zone=False)

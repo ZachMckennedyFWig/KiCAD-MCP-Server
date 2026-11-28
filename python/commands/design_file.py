@@ -25,7 +25,8 @@ JSON shape (a superset of ``batch_add_and_connect``'s components)::
       "titles": {"power": "Power"},    # optional
       "components": [ ... ],           # optional: parts placed on the root sheet itself
       "pwrFlags": true,                # optional, default true
-      "labelType": "global"            # optional: global | local | auto
+      "labelType": "global",           # optional: global | local | auto
+      "sheetDir": "sch"                # optional: sheet files go in this project subfolder
     }
 
     <component> = {
@@ -45,6 +46,9 @@ JSON shape (a superset of ``batch_add_and_connect``'s components)::
 
 Sheets other than the root are written to ``<name>.kicad_sch`` (or ``file``) next to the root
 schematic and added to the root as hierarchical sheets when the root does not reference them yet.
+With ``sheetDir`` (a project-relative folder, e.g. ``sch``) they go to ``sch/<name>.kicad_sch``
+instead and the root references ``sch/<name>.kicad_sch``; a root sheet of the same name that still
+points at a file elsewhere (an earlier run without ``sheetDir``) is moved there, keeping its UUIDs.
 """
 
 from __future__ import annotations
@@ -185,7 +189,33 @@ def normalize_component(raw: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def normalize_design(data: Dict[str, Any], root_name: str) -> List[Dict[str, Any]]:
+def normalize_sheet_dir(value: Any) -> Optional[str]:
+    """A project-relative folder for the sheet files ("sch", "sheets/v2"), "/"-separated;
+    None for none. Absolute paths and ``..`` are refused: the sheets stay in the project."""
+    if value is None or (isinstance(value, str) and value.strip() in ("", ".", "./")):
+        return None
+    if not isinstance(value, str):
+        raise DesignError("sheetDir must be a folder name relative to the project")
+    parts = [p for p in value.replace("\\", "/").split("/") if p not in ("", ".")]
+    if value.strip().startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", value.strip()):
+        raise DesignError(f"sheetDir must be relative to the project folder, got {value!r}")
+    if any(p == ".." for p in parts):
+        raise DesignError(f"sheetDir must stay inside the project folder, got {value!r}")
+    return "/".join(parts) or None
+
+
+def _sheet_file(name: str, file: Any, sheet_dir: Optional[str]) -> str:
+    """The project-relative, "/"-separated sheet file: ``file`` as given when it names a
+    folder, else ``<sheet_dir>/<file or name.kicad_sch>``."""
+    rel = str(file or f"{name}.kicad_sch").replace("\\", "/")
+    if sheet_dir and "/" not in rel:
+        rel = f"{sheet_dir}/{rel}"
+    return rel
+
+
+def normalize_design(
+    data: Dict[str, Any], root_name: str, sheet_dir: Optional[str] = None
+) -> List[Dict[str, Any]]:
     """[{name, title, file, components}] in apply order; ``file`` None = the root sheet."""
     sheets_raw = data.get("sheets") or {}
     titles = data.get("titles") or {}
@@ -229,7 +259,7 @@ def normalize_design(data: Dict[str, Any], root_name: str) -> List[Dict[str, Any
             {
                 "name": e["name"],
                 "title": e.get("title") or titles.get(e["name"]),
-                "file": e.get("file") or f"{e['name']}.kicad_sch",
+                "file": _sheet_file(e["name"], e.get("file"), sheet_dir),
                 "components": [normalize_component(c) for c in comps],
             }
         )
@@ -555,7 +585,10 @@ class DesignFileCommands:
         if label_type not in ("global", "local", "auto"):
             raise DesignError("labelType must be global, local or auto")
         pwr_flags = params.get("pwrFlags", data.get("pwrFlags", True))
-        sheets = normalize_design(data, root.stem)
+        sheet_dir = normalize_sheet_dir(
+            params.get("sheetDir") if params.get("sheetDir") is not None else data.get("sheetDir")
+        )
+        sheets = normalize_design(data, root.stem, sheet_dir)
         wanted = params.get("sheets")
         if wanted:
             names = {s["name"] for s in sheets}
@@ -656,8 +689,15 @@ class DesignFileCommands:
                 )
             root_uid = new_uid
         root_sheets = self._root_sheet_map(root_text, project_dir)
+        root_names = self._root_sheet_names(root_text)
+        root_bases = {
+            os.path.normcase(f.replace("\\", "/").rsplit("/", 1)[-1]): (u, f)
+            for u, f in root_names.values()
+        }
 
         writes: List[Tuple[Path, str, str]] = []
+        moved: List[Dict[str, Any]] = []  # sheets relocated into sheetDir
+        moved_from: List[Path] = []
         report_sheets = []
         totals = {"components": 0, "units": 0, "labels": 0, "noConnects": 0, "skipped": 0}
         new_root_sheets: List[Tuple[str, str, str]] = []  # (name, file, uuid)
@@ -671,8 +711,25 @@ class DesignFileCommands:
             else:
                 target = (project_dir / sh["file"]).resolve()
                 key = os.path.normcase(str(target))
+                source = target
+                old = root_names.get(sh["name"]) or root_bases.get(
+                    os.path.normcase(sh["file"].rsplit("/", 1)[-1])
+                )
                 if key in root_sheets:
                     sheet_uid = root_sheets[key]
+                elif (
+                    sheet_dir
+                    and old
+                    and not target.exists()
+                    and (project_dir / old[1]).resolve().is_file()
+                ):
+                    # The sheet exists under another file name (a run without sheetDir):
+                    # move it into sheetDir, same sheet UUID, so paths and links survive.
+                    sheet_uid = old[0]
+                    source = (project_dir / old[1]).resolve()
+                    moved.append({"sheet": sh["name"], "from": old[1], "to": sh["file"]})
+                    moved_from.append(source)
+                    root_text = self._set_sheet_file(root_text, old[0], sh["file"])
                 else:
                     sheet_uid = _uid(root_uid, "sheet", sh["name"])
                     new_root_sheets.append((sh["name"], sh["file"], sheet_uid))
@@ -701,8 +758,8 @@ class DesignFileCommands:
                         resolved[c["ref"]] = {"1": c["nets"]["1"]}
             if is_root:
                 existing_text = root_text
-            elif target.exists():
-                existing_text = read_text_preserve_newline(target)[0]
+            elif source.exists():
+                existing_text = read_text_preserve_newline(source)[0]
             else:
                 existing_text = None
             text, stats = self._sheet_text(
@@ -725,7 +782,7 @@ class DesignFileCommands:
             report_sheets.append(
                 {
                     "sheet": sh["name"],
-                    "file": target.name,
+                    "file": target.name if is_root else sh["file"],
                     "action": stats["action"],
                     "components": stats["components"],
                     "labels": stats["labels"],
@@ -741,6 +798,7 @@ class DesignFileCommands:
         if (
             not root_exists
             or new_root_sheets
+            or moved
             or any(s["file"] is None for s in sheets if not wanted or s["name"] in wanted)
         ):
             writes.append((root, root_text, root_nl))
@@ -759,6 +817,8 @@ class DesignFileCommands:
             "pwrFlagsAdded": len(flag_nets),
             "unassignedPins": unassigned_total,
             "sheets": report_sheets,
+            **({"sheetDir": sheet_dir} if sheet_dir else {}),
+            **({"movedSheets": moved} if moved else {}),
             **summarize_items(problems, limit, "problems"),
         }
         if dry_run:
@@ -768,9 +828,14 @@ class DesignFileCommands:
             )
             return result
 
-        backups = self._backup([w[0] for w in writes if w[0].exists()], project_dir)
+        backups = self._backup([w[0] for w in writes if w[0].exists()] + moved_from, project_dir)
         for target, text, nl in writes:
+            target.parent.mkdir(parents=True, exist_ok=True)
             write_text_atomic(target, text, nl)
+        written = {os.path.normcase(str(w[0])) for w in writes}
+        for old_file in moved_from:
+            if os.path.normcase(str(old_file)) not in written:
+                old_file.unlink()  # moved into sheetDir; the backup keeps a copy
         if backups:
             result["backupDir"] = backups
 
@@ -1012,6 +1077,35 @@ class DesignFileCommands:
         return out
 
     @staticmethod
+    def _root_sheet_names(root_text: str) -> Dict[str, Tuple[str, str]]:
+        """{sheet name: (sheet uuid, Sheetfile as written)} of the root's sheets."""
+        out = {}
+        for s, e in _top_level_spans(root_text, "sheet"):
+            block = root_text[s:e]
+            n = re.search(r'\(property\s+"Sheet ?[Nn]ame"\s+"((?:[^"\\]|\\.)*)"', block)
+            f = re.search(r'\(property\s+"Sheet ?[Ff]ile"\s+"((?:[^"\\]|\\.)*)"', block)
+            u = re.search(r"\(uuid\s+\"?([0-9a-fA-F-]{36})", block)
+            if n and f and u:
+                out[n.group(1)] = (u.group(1), f.group(1))
+        return out
+
+    @staticmethod
+    def _set_sheet_file(root_text: str, sheet_uuid: str, new_file: str) -> str:
+        """Point the root sheet ``sheet_uuid`` at ``new_file`` (its Sheetfile property)."""
+        for s, e in _top_level_spans(root_text, "sheet"):
+            block = root_text[s:e]
+            if not re.search(r"\(uuid\s+\"?" + re.escape(sheet_uuid), block):
+                continue
+            new_block = re.sub(
+                r'(\(property\s+"Sheet ?[Ff]ile"\s+)"(?:[^"\\]|\\.)*"',
+                lambda m: m.group(1) + _q(new_file),
+                block,
+                count=1,
+            )
+            return root_text[:s] + new_block + root_text[e:]
+        return root_text
+
+    @staticmethod
     def _add_root_sheets(root_text, new_sheets, project_name, root_uid) -> str:
         existing = _top_level_spans(root_text, "sheet")
         pages = [int(p) for p in re.findall(r'\(page\s+"(\d+)"\)', root_text)] or [1]
@@ -1046,7 +1140,12 @@ class DesignFileCommands:
         dest = project_dir / ".mcp-backups" / f"apply_design_file-{stamp}"
         dest.mkdir(parents=True, exist_ok=True)
         for p in paths:
-            shutil.copy2(p, dest / p.name)
+            try:
+                rel = p.resolve().relative_to(project_dir.resolve())
+            except ValueError:
+                rel = Path(p.name)
+            (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dest / rel)
         return str(dest)
 
     # -- verification --------------------------------------------------------------

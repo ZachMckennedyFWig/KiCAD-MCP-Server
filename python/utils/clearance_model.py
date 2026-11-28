@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import math
 import os
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -51,7 +52,8 @@ def parse_length_mm(text: str) -> Optional[float]:
     m = re.fullmatch(r"\s*([0-9]*\.?[0-9]+)\s*([a-z]*)\s*", str(text))
     if not m or m.group(2) not in _UNIT_MM:
         return None
-    return float(m.group(1)) * _UNIT_MM[m.group(2)]
+    value = float(m.group(1)) * _UNIT_MM[m.group(2)]
+    return value if math.isfinite(value) else None  # an absurd digit string overflows to inf
 
 
 def _tokens(text: str) -> List[Tuple[str, str]]:

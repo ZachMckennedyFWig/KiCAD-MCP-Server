@@ -226,6 +226,7 @@ class PlacementCommands:
         return {
             "respect_current": bool(params.get("respectCurrentOwner", True)),
             "owner_radius_mm": _num(params, "ownerRadiusMm", None),
+            "by_numbering": bool(params.get("ownerByNumbering", True)),
         }
 
     def _owners(
@@ -242,15 +243,22 @@ class PlacementCommands:
         refs: Optional[Sequence[str]] = None,
         limit: Optional[int] = 10,
         owners: Optional[Dict[str, Dict[str, Any]]] = None,
+        kinds: Optional[Sequence[str]] = None,
+        raw: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        """The support-proximity audit; ``raw`` (a dict) receives the full ``tooFar`` list
+        and the links, for suggested moves."""
         max_decap = _float(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
         max_local = _num(params, "maxSupportDistanceMm", None)
-        kinds = params.get("kinds") or ("decoupling", "flying")
+        kinds = kinds or params.get("kinds") or ("decoupling", "flying")
+        links = pg.support_links(parts, **self._audit_opts(params))
         res = pg.audit_support(
-            parts, max_decap, max_local, refs, kinds, owners=owners,
-            **self._owner_opts(params), **self._audit_opts(params),
+            parts, max_decap, max_local, refs, kinds, links=links, owners=owners,
+            **self._owner_opts(params),
         )  # fmt: skip
         far = res["tooFar"]
+        if raw is not None:
+            raw.update(tooFar=far, links={lk["ref"]: lk for lk in links})
         out = {
             "checked": len(res["checked"]),
             "maxDecapDistanceMm": max_decap,
@@ -259,6 +267,62 @@ class PlacementCommands:
         }
         out.update(summarize_items(far, limit, "tooFar"))
         return out
+
+    @staticmethod
+    def _suggested_moves(
+        far: Sequence[Dict[str, Any]],
+        links: Dict[str, Dict[str, Any]],
+        by_ref: Dict[str, Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """One move per too-far support part: the part, the IC pin it is meant for (its
+        owner, see assign_owners), where it sits now and why that IC."""
+        out = []
+        for m in far:
+            link = links.get(m["part"])
+            entry: Dict[str, Any] = {
+                "cap": m["part"],
+                "kind": m.get("kind"),
+                "intendedIc": m["ic"],
+                "pin": m["pin"],
+                "net": m["net"],
+                "currentDistanceMm": m["distanceMm"],
+            }
+            near = pg.measure_link(link, by_ref) if link else None
+            if near and near["ic"] != m["ic"]:
+                entry["nearestIcNow"] = near["ic"]
+                entry["nearestIcNowMm"] = near["distanceMm"]
+            basis = m.get("ownerBasis")
+            if basis == pg.NUMBERING_BASIS:
+                reason = f"schematic numbering: {m.get('ownerEvidence')}"
+            elif basis == "only":
+                reason = f"{m['ic']} is the only IC on {m['net']} it can serve"
+            elif basis == "nearest":
+                reason = f"{m['ic']} is the nearest IC on {m['net']} now (respectCurrentOwner)"
+            elif basis == "reference":
+                reason = (
+                    f"no IC within reach and no unambiguous numbering: closest reference "
+                    f"number on the same sheet ({m['ic']})"
+                )
+            else:
+                reason = f"served IC: {m['ic']}"
+            if entry.get("nearestIcNow"):
+                reason += f"; it sits {entry['nearestIcNowMm']} mm from {entry['nearestIcNow']}"
+            entry["reason"] = reason
+            out.append(entry)
+        return out
+
+    @staticmethod
+    def _place_calls(moves: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Ready place_supporting_parts params per IC for the suggested moves."""
+        calls: Dict[str, List[str]] = {}
+        for mv in moves:
+            calls.setdefault(mv["intendedIc"], [])
+            if mv["cap"] not in calls[mv["intendedIc"]]:
+                calls[mv["intendedIc"]].append(mv["cap"])
+        return [
+            {"ic": ic, "refs": sorted(refs, key=_natural)}
+            for ic, refs in sorted(calls.items(), key=lambda kv: _natural(kv[0]))
+        ]
 
     @staticmethod
     def _dangling_ends(board: Any, old_pads: List[Tuple[str, float, float]]) -> int:
@@ -291,12 +355,14 @@ class PlacementCommands:
             refs, missing = match_refs(params["refs"], [p["ref"] for p in parts])
             if missing:
                 return _fail(f"Footprint(s) not found: {', '.join(missing)}")
+        limit = resolve_limit(params)
+        raw: Dict[str, Any] = {}
         try:
-            audit = self._audit(params, parts, refs, resolve_limit(params))
+            audit = self._audit(params, parts, refs, limit, raw=raw)
         except (TypeError, ValueError) as exc:
             return _fail(f"Bad parameter: {exc}")
         n = audit["tooFarCount"]
-        return {
+        out: Dict[str, Any] = {
             "success": True,
             "message": (
                 f"{n} of {audit['checked']} support part(s) are farther than the limit "
@@ -307,6 +373,14 @@ class PlacementCommands:
             **audit,
             "pinRoles": self._pin_source,
         }
+        moves = self._suggested_moves(raw["tooFar"], raw["links"], {p["ref"]: p for p in parts})
+        if moves:
+            elsewhere = sum(1 for mv in moves if mv.get("nearestIcNow"))
+            if elsewhere:
+                out["message"] += f"; {elsewhere} sit(s) at another IC (see suggestedMoves)"
+            out.update(summarize_items(moves, limit, "suggestedMoves"))
+            out["placeSupportingParts"] = self._place_calls(moves)
+        return out
 
     # ================================================================ decap_coverage
 
@@ -334,6 +408,7 @@ class PlacementCommands:
         except (TypeError, ValueError) as exc:
             return _fail(f"Bad parameter: {exc}")
         uncovered = [r for r in rows if r["distanceMm"] is None or r["distanceMm"] > limit_mm]
+        moves = self._coverage_moves(params, parts, uncovered)
         n_pins = len(rows)
         if params.get("onlyUncovered"):
             rows = uncovered
@@ -344,6 +419,10 @@ class PlacementCommands:
             notes.append(f"{no_cap} with no capacitor on their net")
         if borrowed:
             notes.append(f"{borrowed} whose nearest cap sits nearer another IC")
+        if moves:
+            notes.append(
+                f"{len(moves)} cap(s) meant for these pins sit elsewhere: see suggestedMoves"
+            )
         if uncovered:
             msg = f"{len(uncovered)} supply pin(s) have no same-net capacitor within {limit_mm} mm"
             msg += f" ({'; '.join(notes)})" if notes else ""
@@ -359,12 +438,45 @@ class PlacementCommands:
             "pinRoles": self._pin_source,
         }
         out.update(summarize_items(rows, resolve_limit(params), "pins"))
+        if moves:
+            out.update(summarize_items(moves, resolve_limit(params), "suggestedMoves"))
+            out["placeSupportingParts"] = self._place_calls(moves)
         if self._pin_source == "none":
             out["hint"] = (
                 "No pin types or names on the board pads and no schematic found next to the "
                 "board: supply pins were guessed from power-like net names"
             )
         return out
+
+    def _coverage_moves(
+        self,
+        params: Dict[str, Any],
+        parts: Sequence[Dict[str, Any]],
+        uncovered: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Decaps whose owner IC (assign_owners: schematic numbering, ...) is an uncovered
+        pin's IC but that sit farther than the limit: the pin's missing cap. Each row gets
+        ``intendedCaps``; the moves name the uncovered pin."""
+        if not uncovered:
+            return []
+        raw: Dict[str, Any] = {}
+        ics = sorted({r["ic"] for r in uncovered})
+        self._audit(params, parts, ics, None, kinds=("decoupling",), raw=raw)
+        by_ref = {p["ref"]: p for p in parts}
+        pins: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for r in uncovered:
+            pins.setdefault((r["ic"], r["net"]), []).append(r)
+        moves = []
+        for mv in self._suggested_moves(raw.get("tooFar", []), raw.get("links", {}), by_ref):
+            rows = pins.get((mv["intendedIc"], mv["net"]))
+            if not rows:
+                continue
+            if mv["pin"] not in [r["pin"] for r in rows]:
+                mv["pin"] = rows[0]["pin"]
+            for r in rows:
+                r.setdefault("intendedCaps", []).append(mv["cap"])
+            moves.append(mv)
+        return moves
 
     # ================================================================ find_free_space
 
@@ -958,9 +1070,14 @@ class PlacementCommands:
                 keep = []
                 for r in chosen:
                     lk = links.get(r)
+                    mine = owners.get(r) or {}
                     other = (
                         pg.held_by_other(lk, by_ref, ic_ref, limit_of(lk))
-                        if lk and ic_ref in lk["candidates"]
+                        if lk
+                        and ic_ref in lk["candidates"]
+                        and not (
+                            mine.get("ic") == ic_ref and mine.get("basis") == pg.NUMBERING_BASIS
+                        )
                         else None
                     )
                     if other is None:
@@ -1013,8 +1130,10 @@ class PlacementCommands:
         )
         dry = bool(params.get("dryRun"))
         originals = {}
-        placed, unplaced = [], []
+        placed: List[Dict[str, Any]] = []
+        failed: List[Dict[str, Any]] = []
         offsets = pg.spiral_offsets(step, max_dist)
+        zone_box = g.bbox([pt for poly in area for pt in poly]) if params.get("zone") else None
         for ref in chosen:
             part, link = by_ref[ref], links[ref]
             fp = part["fp"]
@@ -1034,16 +1153,16 @@ class PlacementCommands:
             usage[pin["num"]] = usage.get(pin["num"], 0) + 1
             best = self._best_spot(
                 local, rotations, (pin["x"], pin["y"]), link, ic, offsets, step, idx[target_side],
-                clearance, area, copper,
+                clearance, area, copper, zone_box=zone_box,
             )  # fmt: skip
             if best is None:
-                unplaced.append(
-                    {
-                        "ref": ref,
-                        "reason": f"no spot within {max_dist} mm clear of courtyards"
-                        + (" and other-net copper (avoidCopper)" if copper else ""),
-                    }
-                )
+                fail = self._diagnose_spot(
+                    local, rotations, (pin["x"], pin["y"]), offsets, step, idx[target_side],
+                    clearance, area, copper, zone_box, max_dist,
+                )  # fmt: skip
+                if fail.get("bestRejectedSpot"):
+                    fail["bestRejectedSpot"]["side"] = "bottom" if target_side == "B" else "top"
+                failed.append({"ref": ref, "pin": pin["num"], **fail})
                 self._restore(fp, originals[ref], target_side)
                 del originals[ref]
                 for s, sh in pb.side_shapes(part).items():
@@ -1078,13 +1197,25 @@ class PlacementCommands:
             for ref, orig in originals.items():
                 self._restore(by_ref[ref]["fp"], orig, by_ref[ref]["side"])
         dangling = 0 if dry else self._dangling_ends(self.board, old_pads)
+        message = (
+            f"{'Would place' if dry else 'Placed'} {len(placed)} of {len(chosen)} "
+            f"part(s) around {ic_ref}"
+        )
+        if failed:
+            message += f"; {failed[0]['ref']} not placed: {failed[0]['reason']}"
+            if len(failed) > 1:
+                message += f" (+{len(failed) - 1} more, see failed)"
+        if skipped:
+            message += f"; {len(skipped)} skipped (another IC's part, see skipped)"
+        message += f"; support audit: {audit['tooFarCount']} part(s) too far"
         result = {
             "success": True,
             "dryRun": dry,
-            "message": f"{'Would place' if dry else 'Placed'} {len(placed)} of {len(chosen)} "
-            f"part(s) around {ic_ref}; support audit: {audit['tooFarCount']} part(s) too far",
+            "message": message,
             **summarize_items(placed, reply_limit, "placed"),
-            **summarize_items(unplaced, reply_limit, "unplaced"),
+            **summarize_items(failed, reply_limit, "failed"),
+            # Pre-#47 key, kept for programs that read it: refs and reasons only.
+            "unplaced": [{"ref": f["ref"], "reason": f["reason"]} for f in failed],
             "supportAudit": audit,
             "pinRoles": self._pin_source,
         }
@@ -1148,34 +1279,86 @@ class PlacementCommands:
             "half": [half(p) for p in info["pads"]],
         }
 
+    @staticmethod
+    def _probe(local, rot):
+        """The part at rotation ``rot`` about its origin: (courtyard, pads, copper probe)."""
+        shape0 = local["shape"].rotated(rot)
+        pads0 = [(n, g.rotate(p, rot)) for n, p in local["pads"]]
+        quarter = int(round(rot / 90.0)) % 2 == 1
+        probe = {
+            "ref": local["ref"],
+            "pads": [
+                {"net": n, "bbox": (p[0] - hw, p[1] - hh, p[0] + hw, p[1] + hh)}
+                for (n, p), (hw, hh) in zip(
+                    pads0, [(b, a) if quarter else (a, b) for a, b in local["half"]]
+                )
+            ],
+        }
+        return shape0, pads0, probe
+
+    @staticmethod
+    def _zone_window(shape0, zone_box, step):
+        """Origin ranges that keep the rotated courtyard inside the zone's bbox, and per
+        axis whether the grid has no position in that range (then the candidate is clamped
+        into the range: a zone barely larger than the part may fall between grid points).
+        None when the courtyard does not fit at all."""
+        if zone_box is None:
+            return None, (False, False)
+        sb = shape0.bbox
+        xr = (zone_box[0] - sb[0], zone_box[2] - sb[2])
+        yr = (zone_box[1] - sb[1], zone_box[3] - sb[3])
+        if xr[0] > xr[1] + pg.TOL or yr[0] > yr[1] + pg.TOL:
+            return False, (False, False)
+
+        def off_grid(r):
+            return math.ceil((r[0] - pg.TOL) / step) * step > r[1] + pg.TOL
+
+        return (xr, yr), (off_grid(xr), off_grid(yr))
+
+    def _rotations(self, local, rotations, zone_box, step):
+        """(rot, courtyard, pads, probe, window, fix) per rotation whose courtyard can fit
+        the zone (every rotation without a zone)."""
+        for rot in rotations:
+            shape0, pads0, probe = self._probe(local, rot)
+            window, fix = self._zone_window(shape0, zone_box, step)
+            if window is not False:
+                yield rot, shape0, pads0, probe, window, fix
+
+    @staticmethod
+    def _positions(anchor, offsets, step, window, fix):
+        """Candidate origins (x, y, dx, dy) nearest the anchor first, on the grid; an axis
+        whose zone range holds no grid position is clamped into the range."""
+        ax, ay = pg.snap(anchor[0], step), pg.snap(anchor[1], step)
+        seen = set()
+        for dx, dy in offsets:
+            x, y = round(ax + dx, 6), round(ay + dy, 6)
+            if window and (fix[0] or fix[1]):
+                if fix[0]:
+                    x = round(min(max(x, window[0][0]), window[0][1]), 6)
+                if fix[1]:
+                    y = round(min(max(y, window[1][0]), window[1][1]), 6)
+                if (x, y) in seen:
+                    continue
+                seen.add((x, y))
+                dx, dy = x - ax, y - ay
+            yield x, y, dx, dy
+
     def _best_spot(
         self, local, rotations, anchor, link, ic, offsets, step, idx, clearance, area,
-        copper=None, per_rotation: int = 12,
+        copper=None, per_rotation: int = 12, zone_box=None,
     ):  # fmt: skip
         """Free spots nearest the anchor pin for each rotation; the best scores by the
         distance from the part's pad(s) to the IC pin(s) on the same net."""
         best = None
-        ax, ay = pg.snap(anchor[0], step), pg.snap(anchor[1], step)
         legs = []
         for net in link["nets"]:
             pins = [(p["x"], p["y"]) for p in ic["pads"] if p["net"] == net]
             legs.append((net, pins))
-        for rot in rotations:
-            shape0 = local["shape"].rotated(rot)
-            pads0 = [(n, g.rotate(p, rot)) for n, p in local["pads"]]
-            quarter = int(round(rot / 90.0)) % 2 == 1
-            probe = {
-                "ref": local["ref"],
-                "pads": [
-                    {"net": n, "bbox": (p[0] - hw, p[1] - hh, p[0] + hw, p[1] + hh)}
-                    for (n, p), (hw, hh) in zip(
-                        pads0, [(b, a) if quarter else (a, b) for a, b in local["half"]]
-                    )
-                ],
-            }
+        for rot, shape0, pads0, probe, window, fix in self._rotations(
+            local, rotations, zone_box, step
+        ):
             found = 0
-            for dx, dy in offsets:
-                x, y = round(ax + dx, 6), round(ay + dy, 6)
+            for x, y, dx, dy in self._positions(anchor, offsets, step, window, fix):
                 cand = shape0.translated(x, y)
                 if area and not cand.inside(area):
                     continue
@@ -1201,6 +1384,128 @@ class PlacementCommands:
         if best is None:
             return None
         return best[0][0], best[1], best[2], best[3], best[4]
+
+    def _diagnose_spot(
+        self, local, rotations, anchor, offsets, step, idx, clearance, area, copper,
+        zone_box, max_dist,
+    ) -> Dict[str, Any]:  # fmt: skip
+        """Why ``_best_spot`` found nothing: a reason (``reasonCode`` zoneTooSmall,
+        zoneOutOfReach, outsideZone/outsideBoard, courtyard, copper) and the least-bad
+        rejected candidate (``bestRejectedSpot``: courtyard-clear spot with the fewest
+        copper conflicts, else the spot with the least courtyard overlap)."""
+        ref = local["ref"]
+        sizes = {}
+        for rot in rotations:
+            b = local["shape"].rotated(rot).bbox
+            sizes[rot] = (b[2] - b[0], b[3] - b[1])
+        where = "the zone" if zone_box is not None else "the board outline"
+        if zone_box is not None:
+            zw, zh = zone_box[2] - zone_box[0], zone_box[3] - zone_box[1]
+            fits = [r for r, (w, h) in sizes.items() if w <= zw + pg.TOL and h <= zh + pg.TOL]
+            if not fits:
+                dims = ", ".join(
+                    f"{w:.2f} x {h:.2f} mm at {r:g} deg" for r, (w, h) in sizes.items()
+                )
+                return {
+                    "reasonCode": "zoneTooSmall",
+                    "reason": f"zone {zw:.2f} x {zh:.2f} mm is smaller than the courtyard of "
+                    f"{ref} ({dims}): no rotation fits",
+                    "zoneSizeMm": [_r(zw), _r(zh)],
+                    "courtyardSizeMm": {f"{r:g}": [_r(w), _r(h)] for r, (w, h) in sizes.items()},
+                }
+            px = min(max(anchor[0], zone_box[0]), zone_box[2])
+            py = min(max(anchor[1], zone_box[1]), zone_box[3])
+            gap = math.hypot(px - anchor[0], py - anchor[1])
+            reach = max_dist + max(math.hypot(w, h) / 2 for w, h in sizes.values())
+            if gap > reach:
+                return {
+                    "reasonCode": "zoneOutOfReach",
+                    "reason": f"the zone is {gap:.2f} mm from the pin, beyond maxDistanceMm "
+                    f"({max_dist}): raise maxDistanceMm",
+                    "zoneDistanceMm": _r(gap),
+                }
+        counts = {"outside": 0, "courtyard": 0, "copper": 0}
+        best_cu: Optional[Tuple[Any, Dict[str, Any]]] = None
+        best_ov: Optional[Tuple[Any, Dict[str, Any]]] = None
+        best_out: Optional[Tuple[Any, Dict[str, Any]]] = None
+        cands = (
+            (rot, shape0, probe, pos)
+            for rot, shape0, _pads, probe, window, fix in self._rotations(
+                local, rotations, zone_box, step
+            )
+            for pos in self._positions(anchor, offsets, step, window, fix)
+        )
+        for rot, shape0, probe, (x, y, dx, dy) in cands:
+            cand = shape0.translated(x, y)
+            dist = math.hypot(dx, dy)
+            spot = {"x": _r(x), "y": _r(y), "rotation": rot, "pinDistanceMm": _r(dist)}
+            if area and not cand.inside(area):
+                counts["outside"] += 1
+                box = g.bbox([pt for poly in area for pt in poly])
+                cb = cand.bbox
+                out_mm = max(box[0] - cb[0], box[1] - cb[1], cb[2] - box[2], cb[3] - box[3], 0.0)
+                okey = (out_mm, dist)
+                if best_out is None or okey < best_out[0]:
+                    best_out = (okey, dict(spot, outsideMm=_r(out_mm)))
+                continue
+            hits = idx.hits(cand, clearance)
+            if hits:
+                counts["courtyard"] += 1
+                ov = 0.0
+                for h in hits:
+                    a, b = cand.bbox, idx.shapes[h].bbox
+                    ov += max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(
+                        0.0, min(a[3], b[3]) - max(a[1], b[1])
+                    )
+                key = (len(hits), round(ov, 6), dist)
+                if best_ov is None or key < best_ov[0]:
+                    best_ov = (key, dict(spot, blockedBy=[str(h) for h in hits],
+                                         overlapMm2=_r(ov)))  # fmt: skip
+                continue
+            if copper is not None:
+                ids = copper.conflicts(probe, x, y)
+                if ids:
+                    counts["copper"] += 1
+                    labels = []
+                    for k in sorted(ids):
+                        net, owner, geo, _box = copper.items[k]
+                        kind = {"rect": "pad", "via": "via", "seg": "track"}.get(geo[0], geo[0])
+                        lab = f"{owner} {kind} ({net or 'no net'})" if owner else f"{kind} ({net})"
+                        if lab not in labels:
+                            labels.append(lab)
+                    ckey = (len(ids), dist)
+                    if best_cu is None or ckey < best_cu[0]:
+                        best_cu = (ckey, dict(spot, blockedBy=labels[:6], copperItems=len(ids)))
+        inside = counts["courtyard"] + counts["copper"]
+        if not inside:
+            code = "outsideZone" if zone_box is not None else "outsideBoard"
+            out: Dict[str, Any] = {
+                "reasonCode": code,
+                "reason": f"no position within {max_dist} mm of the pin keeps the courtyard "
+                f"inside {where}",
+            }
+            if best_out:
+                out["bestRejectedSpot"] = best_out[1]
+            return out
+        if best_cu is not None:
+            spot = best_cu[1]
+            out = {
+                "reasonCode": "copper",
+                "reason": f"every courtyard-clear spot inside {where} touches other-net copper "
+                f"(avoidCopper); least: {', '.join(spot['blockedBy'][:3])}",
+                "bestRejectedSpot": spot,
+            }
+        else:
+            spot = best_ov[1] if best_ov else {}
+            out = {
+                "reasonCode": "courtyard",
+                "reason": f"every spot inside {where} within {max_dist} mm collides with a "
+                f"courtyard; least: {', '.join(spot.get('blockedBy', []))} "
+                f"({spot.get('overlapMm2', 0)} mm2 overlap)",
+                "bestRejectedSpot": spot,
+            }
+        out["rejected"] = counts
+        return out
 
     # ================================================================ transform_group
 

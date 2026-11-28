@@ -62,6 +62,9 @@ import {
 } from "./tools/code-mode.js";
 import { OPERATING_MODE_ENV, parseOperatingMode } from "./tools/operating-mode.js";
 import { registerGuiDriverTools } from "./tools/gui-driver.js";
+import { registerWorkerTools } from "./tools/worker.js";
+import type { RestartWorkerOptions, WorkerControl } from "./worker-control.js";
+import { runBoardViewHelper } from "./board-view-helper.js";
 
 // Import resource registration functions
 import { registerProjectResources } from "./resources/project.js";
@@ -132,7 +135,8 @@ const CODE_LAYOUT_INSTRUCTIONS =
   "changes are saved once per program; with save:false, operations that read the board file " +
   "(run_drc, exports, fab_package, autoroute) refuse unless called with saveFirst=True or " +
   "allowStale=True. get_board_2d_view and get_schematic_view return images; open_toolbox " +
-  "exposes a category's tools directly.";
+  "exposes a category's tools directly. Delete board items with kicad.remove_items(uuids=...), " +
+  "never board.Remove; if the worker is broken or wedged, call restart_worker.";
 
 /** MCP `instructions`: what a client should know before it calls anything. */
 export function serverInstructions(deferAfterMs: number, layout: ToolLayout = "classic"): string {
@@ -362,18 +366,43 @@ function findPythonExecutable(scriptPath: string): string {
  */
 /**
  * Crash-loop budget for automatic Python worker restarts: after this many
- * restarts inside the window the worker stays down until the MCP server is
- * restarted by hand (see restartPythonProcess).
+ * restarts inside the window the worker stays down until restart_worker (or a
+ * restart of the MCP server) brings it back (see restartPythonProcess).
  */
 const MAX_RESTARTS_PER_WINDOW = 3;
 const RESTART_WINDOW_MS = 5 * 60_000;
+/** How long the re-open of the board after a restart may take. */
+const REOPEN_TIMEOUT_MS = 120_000;
+/** How long restart_worker waits for a responsive worker to describe its state. */
+const SESSION_STATE_TIMEOUT_MS = 5_000;
+/** Background calls that do not hold the worker (a restart does not lose them). */
+const WORKER_FREE_TOOLS = new Set(["restart_worker"]);
 
-export class KiCADMcpServer {
+/** What a worker restart did (restartPythonProcess). */
+export interface RestartOutcome {
+  pid?: number;
+  /** The board re-opened after the restart, when one was asked for. */
+  reopen?: { boardPath: string; success: boolean; message?: string; brokenAgain?: unknown };
+}
+
+export class KiCADMcpServer implements WorkerControl {
   private server: McpServer;
   private pythonProcess: ChildProcess | null = null;
   private pythonExecutable: string | null = null;
   private pythonEnv: NodeJS.ProcessEnv | null = null;
-  private restartPromise: Promise<void> | null = null;
+  private restartPromise: Promise<RestartOutcome> | null = null;
+  /**
+   * The board file the worker last reported holding (its replies carry
+   * `_workerBoard` whenever that changes: open_project, open_board, a boardPath
+   * switch, close_project, a program's kicad.open_project). A restart re-opens it.
+   */
+  private lastBoard: string | null = null;
+  /** restart_worker holds the queue while it asks the worker about its state. */
+  private holdQueue = false;
+  /** The command the worker is executing for a caller (for restart_worker's report). */
+  private currentCommand: string | null = null;
+  /** The request id of a sendInternal command in flight (its reply never triggers recovery). */
+  private internalRequestId: number | null = null;
   private stopping = false;
   /**
    * True from start() until the first worker is spawned. start() connects the
@@ -555,7 +584,7 @@ export class KiCADMcpServer {
 
     // Register all tools
     registerProjectTools(server, this.callKicadScript.bind(this));
-    registerBoardTools(server, this.callKicadScript.bind(this));
+    registerBoardTools(server, this.callKicadScript.bind(this), this);
     registerBoardEditTools(server, this.callKicadScript.bind(this));
     registerComponentTools(server, this.callKicadScript.bind(this));
     registerRoutingTools(server, this.callKicadScript.bind(this));
@@ -595,6 +624,7 @@ export class KiCADMcpServer {
     registerPartsWorkflowTools(server, this.callKicadScript.bind(this));
     registerSchematicDesignFileTools(server, this.callKicadScript.bind(this));
     registerBoardSetupTools(server, this.callKicadScript.bind(this));
+    registerWorkerTools(server, this);
     // Register all resources
     registerProjectResources(server, this.callKicadScript.bind(this));
     registerBoardResources(server, this.callKicadScript.bind(this));
@@ -961,6 +991,8 @@ export class KiCADMcpServer {
     });
 
     worker.stdout?.on("data", (data: Buffer) => {
+      // A worker that was replaced (restart) may still flush output: not ours to parse.
+      if (this.pythonProcess !== worker) return;
       if (this.readyDetected) {
         this.handlePythonResponse(data);
         return;
@@ -989,37 +1021,77 @@ export class KiCADMcpServer {
     });
   }
 
-  private restartPythonProcess(reason: string): Promise<void> {
+  /**
+   * Replace the worker. Automatic restarts (a crash, a wedged command, a worker
+   * that reports its SWIG state corrupted) count against the crash-loop budget;
+   * a manual one (restart_worker) does not, and clears it: like restarting the
+   * MCP server, it is a deliberate decision, and it must work after the budget
+   * ran out. With `reopenBoard` the new worker opens that board before any
+   * queued call runs.
+   */
+  private restartPythonProcess(
+    reason: string,
+    options: { manual?: boolean; reopenBoard?: string | null } = {},
+  ): Promise<RestartOutcome> {
     if (this.restartPromise) return this.restartPromise;
 
     const oldWorker = this.pythonProcess;
     this.pythonProcess = null;
     oldWorker?.kill();
+    // Callers settle the in-flight request first; never leave one hanging.
+    this.abandonCurrentRequest(new Error(`The KiCad worker was restarted (${reason})`));
 
     // Crash-loop budget. A worker that keeps dying (a broken KiCad install,
     // a board that crashes pcbnew on load) would otherwise be respawned
     // forever, each attempt costing a full pcbnew start-up. Past the budget
     // the worker stays down and every call fails fast with "Python process
-    // for KiCAD scripting is not running" until the MCP server is restarted.
+    // for KiCAD scripting is not running" until restart_worker is called.
     const now = Date.now();
-    this.restartTimes = this.restartTimes.filter((t) => now - t < RESTART_WINDOW_MS);
-    if (this.restartTimes.length >= MAX_RESTARTS_PER_WINDOW) {
-      const error = new Error(
-        `Python process restarted ${MAX_RESTARTS_PER_WINDOW} times in the last ` +
-          `${RESTART_WINDOW_MS / 60_000} minutes (latest reason: ${reason}); not restarting ` +
-          "again. Restart the MCP server to recover.",
-      );
-      logger.error(error.message);
-      this.rejectQueuedRequests(error);
-      return Promise.resolve();
+    if (options.manual) {
+      this.restartTimes = [];
+    } else {
+      this.restartTimes = this.restartTimes.filter((t) => now - t < RESTART_WINDOW_MS);
+      if (this.restartTimes.length >= MAX_RESTARTS_PER_WINDOW) {
+        const error = new Error(
+          `Python process restarted ${MAX_RESTARTS_PER_WINDOW} times in the last ` +
+            `${RESTART_WINDOW_MS / 60_000} minutes (latest reason: ${reason}); not restarting ` +
+            "again automatically. Call restart_worker (or restart the MCP server) to recover.",
+        );
+        logger.error(error.message);
+        this.rejectQueuedRequests(error);
+        return Promise.resolve({});
+      }
+      this.restartTimes.push(now);
     }
-    this.restartTimes.push(now);
 
     logger.warn(`Restarting Python process after ${reason}`);
-    this.restartPromise = (async () => {
+    this.restartPromise = (async (): Promise<RestartOutcome> => {
       this.spawnPythonProcess();
       await this.waitForReady(120_000);
       logger.info("Python process restarted successfully");
+      const outcome: RestartOutcome = { pid: this.pythonProcess?.pid };
+      const board = options.reopenBoard;
+      if (board) {
+        try {
+          const result = await this.sendInternal(
+            "open_project",
+            { filename: board },
+            REOPEN_TIMEOUT_MS,
+          );
+          outcome.reopen = {
+            boardPath: board,
+            success: result?.success !== false && !result?.workerRestartRequired,
+            ...(result?.message ? { message: String(result.message) } : {}),
+            ...(result?.workerRestartRequired ? { brokenAgain: result.workerRestartRequired } : {}),
+          };
+        } catch (error: any) {
+          outcome.reopen = { boardPath: board, success: false, message: error.message };
+        }
+        logger.info(
+          `Re-opened ${board} after the restart: ${outcome.reopen.success ? "ok" : "failed"}`,
+        );
+      }
+      return outcome;
     })()
       .catch((error) => {
         // Single-shot: a replacement that never reports READY is not retried.
@@ -1035,6 +1107,271 @@ export class KiCADMcpServer {
     // Callers that only need recovery should not create unhandled rejections.
     void this.restartPromise.catch(() => undefined);
     return this.restartPromise;
+  }
+
+  /** Settle the request the worker was executing (it will not answer any more). */
+  private abandonCurrentRequest(error: Error): void {
+    const handler = this.currentRequestHandler;
+    this.currentRequestHandler = null;
+    this.currentCommand = null;
+    this.processingRequest = false;
+    this.orphanedRequest = null;
+    this.responseBuffer = "";
+    if (handler) {
+      clearTimeout(handler.timeoutHandle);
+      handler.reject(error);
+    }
+  }
+
+  /**
+   * Send one command to the worker outside the queue (re-open after a restart,
+   * restart_worker's state query). Only while nothing else is in flight.
+   */
+  private sendInternal(command: string, params: any, timeoutMs: number): Promise<any> {
+    return new Promise((resolve, reject) => {
+      const worker = this.pythonProcess;
+      if (!worker?.stdin || !this.readyDetected || this.processingRequest) {
+        reject(new Error("the worker is not running or is busy"));
+        return;
+      }
+      const requestId = this.allocateInternalRequestId();
+      const timeoutHandle = setTimeout(() => {
+        if (this.currentRequestHandler?.requestId !== requestId) return;
+        // Its late answer is discarded by id.
+        this.currentRequestHandler = null;
+        this.processingRequest = false;
+        reject(new Error(`${command} did not answer within ${timeoutMs / 1000} s`));
+        setTimeout(() => this.processNextRequest(), 0);
+      }, timeoutMs);
+      this.processingRequest = true;
+      this.internalRequestId = requestId;
+      this.currentRequestHandler = { requestId, resolve, reject, timeoutHandle };
+      worker.stdin.write(JSON.stringify({ command, params, requestId }) + "\n");
+    });
+  }
+
+  /**
+   * A reply flagged `workerRestartRequired`: the worker found its SWIG state
+   * corrupted and cannot repair it in-process (python/utils/worker_health.py).
+   * Restart it and re-open the board from disk before the next queued call. The
+   * call that got the flag is not repeated; its reply says what happened.
+   */
+  private recoverBrokenWorker(info: any): Record<string, unknown> {
+    const board = (info && typeof info.boardPath === "string" && info.boardPath) || this.lastBoard;
+    if (this.stopping) return { restarting: false, reason: "the MCP server is stopping" };
+    if (this.restartPromise) return { restarting: true, reopen: board ?? null };
+    const now = Date.now();
+    const recent = this.restartTimes.filter((t) => now - t < RESTART_WINDOW_MS).length;
+    if (recent >= MAX_RESTARTS_PER_WINDOW) {
+      void this.restartPythonProcess(`worker reported corrupted SWIG state: ${info?.reason}`);
+      return {
+        restarting: false,
+        reason:
+          `the worker was already restarted ${recent} times in the last ` +
+          `${RESTART_WINDOW_MS / 60_000} minutes, so it was stopped instead; call ` +
+          "restart_worker to start it again",
+      };
+    }
+    void this.restartPythonProcess(`worker reported corrupted SWIG state: ${info?.reason}`, {
+      reopenBoard: board,
+    });
+    return {
+      restarting: true,
+      reopen: board ?? null,
+      message:
+        "The MCP server is restarting the KiCad worker" +
+        (board ? ` and re-opening ${board} from disk` : "") +
+        "; the next call waits for it. This call is not repeated automatically.",
+    };
+  }
+
+  // ---------------------------------------------------------------- WorkerControl
+
+  lastBoardPath(): string | undefined {
+    return this.lastBoard ?? undefined;
+  }
+
+  unavailableReason(): string | undefined {
+    if (this.stopping) return "the MCP server is stopping";
+    if (this.starting || (this.pythonProcess && !this.readyDetected && !this.restartPromise)) {
+      return "the KiCad worker is still starting";
+    }
+    if (this.restartPromise) return "the KiCad worker is restarting";
+    if (!this.pythonProcess) return "the KiCad worker is not running";
+    if (this.orphanedRequest) {
+      const seconds = Math.round((Date.now() - this.orphanedRequest.timedOutAt) / 1000);
+      return (
+        `the KiCad worker is wedged: it is still finishing '${this.orphanedRequest.command}', ` +
+        `which timed out ${seconds} s ago`
+      );
+    }
+    return undefined;
+  }
+
+  renderBoardFile(params: Record<string, unknown>): Promise<any> {
+    const python = this.pythonExecutable ?? findPythonExecutable(this.kicadScriptPath);
+    return runBoardViewHelper({
+      python,
+      helperScript: join(dirname(this.kicadScriptPath), "board_view_helper.py"),
+      env: this.pythonEnv ?? { ...process.env },
+      params,
+    });
+  }
+
+  /** restart_worker: see tools/worker.ts. */
+  async restartWorker(options: RestartWorkerOptions = {}): Promise<Record<string, unknown>> {
+    const reopen = options.reopen !== false;
+    const force = options.force === true;
+    if (!this.pythonExecutable || !this.pythonEnv) {
+      return {
+        success: false,
+        message:
+          "The KiCad worker was never started (the MCP server's start-up failed); restart " +
+          "the MCP server.",
+      };
+    }
+    if (this.stopping) return { success: false, message: "The MCP server is stopping" };
+    if (this.restartPromise) {
+      try {
+        const outcome = await this.restartPromise;
+        return {
+          success: true,
+          message: "A restart of the KiCad worker was already under way; it has finished.",
+          worker: { pid: outcome.pid ?? this.pythonProcess?.pid },
+          ...(outcome.reopen ? { reopened: outcome.reopen } : {}),
+        };
+      } catch (error: any) {
+        return { success: false, message: `The restart under way failed: ${error.message}` };
+      }
+    }
+
+    const warnings: string[] = [];
+    const previous: Record<string, unknown> = { pid: this.pythonProcess?.pid ?? null };
+    let state: any;
+    const orphan = this.orphanedRequest;
+    if (!this.pythonProcess) {
+      previous.state = "down";
+    } else if (!this.readyDetected) {
+      previous.state = "starting";
+    } else if (orphan) {
+      previous.state = "wedged";
+      previous.command = orphan.command;
+      previous.timedOutSecondsAgo = Math.round((Date.now() - orphan.timedOutAt) / 1000);
+    } else if (this.processingRequest) {
+      previous.state = "busy";
+      previous.command = this.currentCommand;
+    } else {
+      previous.state = "idle";
+      this.holdQueue = true;
+      try {
+        state = await this.sendInternal("_session_state", {}, SESSION_STATE_TIMEOUT_MS);
+        if (state?.healthy === false) {
+          previous.state = "broken";
+          previous.reason = state.restartReason;
+        }
+      } catch (error: any) {
+        previous.state = "unresponsive";
+        warnings.push(`The worker did not describe its state (${error.message}).`);
+      }
+    }
+
+    const lost: Array<Record<string, unknown>> = [];
+    for (const job of this.backgroundCalls.list()) {
+      if (job.state === "running" && !WORKER_FREE_TOOLS.has(job.tool)) {
+        lost.push({
+          jobId: job.jobId,
+          kind: "call",
+          tool: job.tool,
+          elapsedSeconds: Math.round((Date.now() - job.startedAt) / 1000),
+        });
+      }
+    }
+    if (Array.isArray(state?.jobs)) lost.push(...state.jobs);
+    if (previous.state === "busy" && !lost.some((j) => j.kind === "call")) {
+      lost.push({ kind: "running call", tool: previous.command ?? "unknown" });
+    }
+    if (lost.length > 0 && !force) {
+      this.holdQueue = false;
+      setTimeout(() => this.processNextRequest(), 0);
+      return {
+        success: false,
+        message:
+          `Not restarted: ${lost.length} job(s) or call(s) in the KiCad worker would be lost ` +
+          "(listed in jobs). Wait for them (job_status) or apply them (job_apply), or pass " +
+          "force: true to restart anyway.",
+        jobs: lost,
+        previousWorker: previous,
+      };
+    }
+
+    const boardPath = reopen
+      ? (typeof state?.boardPath === "string" && state.boardPath) || this.lastBoard
+      : null;
+    const unsaved =
+      state && "unsavedChanges" in state
+        ? state.unsavedChanges
+        : this.pythonProcess
+          ? "unknown"
+          : false;
+    if (previous.state === "wedged" || previous.state === "busy") {
+      warnings.push(
+        `'${String(previous.command)}' was interrupted mid-command; check what it changed ` +
+          "before repeating it.",
+      );
+    }
+    this.abandonCurrentRequest(
+      new Error(
+        "The KiCad worker was restarted by restart_worker while this call ran; it was " +
+          "interrupted. Check the board before repeating it.",
+      ),
+    );
+    this.holdQueue = false;
+    let outcome: RestartOutcome;
+    try {
+      outcome = await this.restartPythonProcess("restart_worker", {
+        manual: true,
+        reopenBoard: boardPath,
+      });
+    } catch (error: any) {
+      return {
+        success: false,
+        message: `The KiCad worker did not come back: ${error.message}`,
+        previousWorker: previous,
+      };
+    }
+
+    const reopened = outcome.reopen;
+    const unsavedText =
+      previous.state === "down"
+        ? "The worker was not running, so this restart lost nothing."
+        : unsaved === true
+          ? "The board had edits in memory that were not saved; they are lost."
+          : unsaved === false
+            ? "No unsaved in-memory edits were lost (every edit had been saved)."
+            : "Whether the board had unsaved in-memory edits is unknown (the worker could not " +
+              "say); any it had are lost.";
+    let message = `Restarted the KiCad worker (pid ${String(previous.pid)} -> ${String(outcome.pid)}).`;
+    if (reopened) {
+      message += reopened.success
+        ? ` Re-opened ${reopened.boardPath} from disk.`
+        : ` Re-opening ${reopened.boardPath} failed: ${reopened.message ?? "unknown error"}.`;
+    } else if (reopen) {
+      message += " No board was open, so none was re-opened.";
+    }
+    message += ` ${unsavedText}`;
+    if (reopened && !reopened.success) {
+      warnings.push("Open the board yourself (open_project) before further board calls.");
+    }
+    return {
+      success: true,
+      message,
+      previousWorker: previous,
+      worker: { pid: outcome.pid ?? null },
+      ...(reopened ? { reopened } : {}),
+      unsavedChanges: unsaved,
+      ...(force && lost.length ? { jobsLost: lost } : {}),
+      ...(warnings.length ? { warnings } : {}),
+    };
   }
 
   private rejectQueuedRequests(error: Error): void {
@@ -1237,6 +1574,14 @@ export class KiCADMcpServer {
         continue;
       }
 
+      // The worker reports the board it holds whenever that changes (#45): kept even
+      // from a late response, which is still this worker's state.
+      if (result && typeof result === "object" && "_workerBoard" in result) {
+        const reported = result._workerBoard?.boardPath;
+        this.lastBoard = typeof reported === "string" && reported ? reported : null;
+        delete result._workerBoard;
+      }
+
       const responseRequestId =
         result && typeof result === "object" ? result._requestId : undefined;
       const handler = this.currentRequestHandler;
@@ -1266,7 +1611,16 @@ export class KiCADMcpServer {
 
       clearTimeout(handler.timeoutHandle);
       this.currentRequestHandler = null;
+      this.currentCommand = null;
       this.processingRequest = false;
+      // A worker that reports its SWIG state corrupted is replaced before the next
+      // call. Not for an internal command: restart_worker's state query and the
+      // re-open after a restart report it to the restart that sent them.
+      const internal = handler.requestId === this.internalRequestId;
+      if (internal) this.internalRequestId = null;
+      if (!internal && result && typeof result === "object" && result.workerRestartRequired) {
+        result.workerRestart = this.recoverBrokenWorker(result.workerRestartRequired);
+      }
       handler.resolve(result);
       setTimeout(() => this.processNextRequest(), 0);
       return;
@@ -1331,6 +1685,7 @@ export class KiCADMcpServer {
       this.requestQueue.length === 0 ||
       this.processingRequest ||
       this.restartPromise ||
+      this.holdQueue ||
       !this.pythonProcess ||
       !this.readyDetected
     ) {
@@ -1372,6 +1727,7 @@ export class KiCADMcpServer {
 
       // Store the current request handler
       this.currentRequestHandler = { requestId: request.requestId, resolve, reject, timeoutHandle };
+      this.currentCommand = request.command;
 
       // Write the request to the Python process
       logger.debug(`Sending request: ${requestStr}`);

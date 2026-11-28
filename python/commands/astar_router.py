@@ -227,6 +227,49 @@ class RouterCommands:
                 continue
         return anchors, ids
 
+    def _pad_reaches_plane(
+        self, ctx: Dict[str, Any], pad: Any, net: str, plane_layer: str
+    ) -> Optional[bool]:
+        """Whether ``pad`` is in the same connectivity island as ``net``'s zone copper on
+        ``plane_layer``, judged on freshly filled zones (MCP_ISSUES #46).
+
+        The net's zones are refilled in memory (``ZONE_FILLER``), the islands taken the way
+        ``why_unconnected`` does (``board_query.find_islands``), and the fills put back
+        afterwards (``finishing_geom.snapshot_fills`` / ``restore_fills``), so the board is
+        unchanged. None when it cannot be decided (the caller keeps its own answer).
+        """
+        from commands.board_query import BoardIndex, LayerNames, connectivity, find_islands
+        from commands.finishing_geom import restore_fills, snapshot_fills
+
+        pcbnew = ctx["pcbnew"]
+        board = self.board
+        zones = [z for z in board.Zones() if not z.GetIsRuleArea() and z.GetNetname() == net]
+        if not zones:
+            return None
+        snap = snapshot_fills(board)
+        try:
+            pcbnew.ZONE_FILLER(board).Fill(zones)
+            conn, error = connectivity(board)
+            if error:
+                return None
+            index = BoardIndex(board)
+            islands, _ = find_islands(conn, index, LayerNames(board), pad.GetNetCode())
+            uid = pad.m_Uuid.AsString()
+            lid = ctx["cu_ids"][plane_layer]
+            for isl in islands:
+                if any(it.m_Uuid.AsString() == uid for it in isl.items if it.GetClass() == "PAD"):
+                    return any(layer == lid for _z, layer, _pts in isl.fragments)
+            return None  # the pad is in no island: cannot tell
+        except Exception as exc:
+            logger.debug(f"plane connectivity check failed: {exc}")
+            return None
+        finally:
+            restore_fills(snap)
+            try:
+                board.BuildConnectivity()
+            except Exception:
+                pass
+
     def _missing_connection(
         self, net: str, prefer: Optional[str] = None, ctx: Optional[Dict[str, Any]] = None
     ) -> Optional[Tuple[Any, Any, float]]:
@@ -1123,18 +1166,28 @@ class RouterCommands:
             if not rings:
                 raise ValueError(f"net {net} has no copper zone on {plane_layer}")
             all_anchors, _ = self._endpoint_group(ctx, ep_a, net, ctx["cu"])
-            for x, y, L in all_anchors:
-                if L == plane_layer and cg.inside_board(x, y, rings):
-                    return {
-                        "success": True,
-                        "alreadyConnected": True,
-                        "message": (
-                            f"{ep_a['label']} already reaches the {net} plane on {plane_layer}"
-                        ),
-                        "net": net,
-                        "from": ep_a["label"],
-                        "to": f"plane {plane_layer}",
-                    }
+            looks_connected = any(
+                L == plane_layer and cg.inside_board(x, y, rings) for x, y, L in all_anchors
+            )
+            if looks_connected and ep_a["kind"] == "pad":
+                # MCP_ISSUES #46: a stale fill can join the pad to the plane on paper; ask
+                # KiCad's connectivity on freshly filled zones of the net before answering
+                verdict = self._pad_reaches_plane(ctx, ep_a["pad"], net, plane_layer)
+                if verdict is False:
+                    looks_connected = False
+                    notes.append(
+                        f"{ep_a['label']} is not connected to the {net} copper on {plane_layer} "
+                        "once the net's zones are refilled (a stale fill joined them)"
+                    )
+            if looks_connected:
+                return {
+                    "success": True,
+                    "alreadyConnected": True,
+                    "message": f"{ep_a['label']} already reaches the {net} plane on {plane_layer}",
+                    "net": net,
+                    "from": ep_a["label"],
+                    "to": f"plane {plane_layer}",
+                }
             goal_fn = self._plane_goals(ctx, net, rings, opts)
             ep_b = {"kind": "plane", "label": f"plane {plane_layer}", "layer": plane_layer}
             b0 = a0
@@ -2206,6 +2259,7 @@ def keep_decision(
     ``before`` / ``after`` are per-net {unconnected, lengthMm} of the affected nets.
     "fewerUnconnected": fewer unconnected connections; on a tie, a shorter total
     length. "shorter": a shorter total length without more unconnected connections.
+    "noNewUnconnected" (dedupe_tracks / widen_tracks): no more unconnected connections.
     """
     before = before or {}
     nets = sorted(set(before) | set(after))
@@ -2220,6 +2274,8 @@ def keep_decision(
     shorter = al < bl - 1e-3
     if mode == "fewerUnconnected":
         keep = au < bu or (au == bu and shorter)
+    elif mode == "noNewUnconnected":
+        keep = au <= bu
     else:
         keep = au <= bu and shorter
     report = {

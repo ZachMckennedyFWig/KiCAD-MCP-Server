@@ -6,6 +6,70 @@ All notable changes to the KiCAD MCP Server project are documented here.
 
 ### New Tools
 
+- `restart_worker {reopen?, force?}` (MCP_ISSUES #45, BC_Player wishlist): restarts the Python
+  KiCad worker from the TypeScript side, so it works when the worker is wedged on a command,
+  broken (corrupted SWIG state) or down after the automatic crash-loop budget ran out. It
+  re-opens the board the worker held from disk (`reopen`, default true; the worker reports its
+  board on every change, including a program's `kicad.open_project`), and says whether
+  in-memory edits were lost (`unsavedChanges`). It refuses, naming them, while worker jobs
+  (autoroute async, background calls, a finished job not yet applied) or a running call would be
+  lost; `force: true` restarts anyway. A manual restart does not count against the crash-loop
+  budget and clears it, so automatic restarts work again afterwards. Always listed: code layout,
+  toolbox mode and readonly mode.
+- `remove_items {uuids, kinds?, includeLocked?, allowMissing?, dryRun?, detail?, limit?}`
+  (MCP_ISSUES #45, wishlist): deletes tracks, arcs, vias, zones (rule areas included), drawings
+  and footprints by uuid or a unique prefix of 4+ characters, through `BOARD.Delete`, so later
+  SWIG calls keep working. All or nothing unless `allowMissing`; ambiguous prefixes are never
+  guessed. Summary-first reply: removed counts by kind, then `notFound`, `ambiguous`,
+  `tooShort`, `wrongKind`, `skippedLocked` with counts. In Code Mode:
+  `kicad.remove_items(uuids=[...])`.
+- **`via_in_pad`: read-only audit of vias inside SMD pads (MCP_ISSUES #48).** DRC passes a
+  same-net via in a pad silently; BC_Player had 93 touching an SMD pad, 72 with the whole drill
+  inside a 0402/0603/SOIC pad, left by Freerouting, fan-out and rip-up passes. Each via is
+  classified against the SMD (and edge-connector) pads on its layers: `drillInside` (the whole
+  drill inside the pad copper) or `touching` (the via's copper overlaps the pad), same-net or
+  other-net (an other-net via in a pad is a short DRC already reports; it is listed, never
+  "fixed"). Exposed/thermal pads are skipped unless `includeExposedPads`: KiCad's heatsink pad
+  property, a pad named `EP`/`PAD`/`TAB`/`THERMAL`..., or a footprint's pad at least 4x its
+  median pad area and half its largest (QFN exposed pad, SOT-223/DPAK tab; two-pad parts never
+  qualify). `refs`, `nets` and `region` (either rectangle spelling) filter; the reply is counts
+  by class, by footprint and by net, then the first `limit` vias with uuid prefix, `REF.PAD`,
+  net and position. One shared detector (`python/utils/via_in_pad.py`) feeds every report below.
+- **`fix_via_in_pad`: move same-net vias out of SMD pads (MCP_ISSUES #48, wishlist
+  `fix_via_in_pad {refs?, nets?, dryRun}`).** One transaction per via, as the BC_Player
+  `tools/fix_via_in_pad.py` script did: the via is taken off the board (kept alive, so a restored
+  via keeps its UUID); if the pad stays connected the via was redundant and stays removed; if
+  removing it splits the net into more than one extra island it goes straight back; otherwise
+  the pad is reconnected with a stub and a via beside it into the plane (`drop_plane_vias`) when
+  the net has a zone on another copper layer, else (or when no spot is found) with
+  `route_connection {from: pad, keepIf: 'fewerUnconnected'}`, accepted within `maxRouteMm`
+  (default 3) and `maxRouteVias` (default 1). When neither reconnects the pad, or the net ends
+  up with more unconnected connections than before, everything written is deleted and the via
+  restored. After a fix, the net's stubs left dangling within 5 mm of the old via (the track
+  that came down to it on the other layer) are trimmed with `cleanup_dangling`'s
+  connectivity-checked logic (`trimStubs: false` keeps them). `drillInside` vias by default
+  (`includeTouching` for the rest); other-net vias, exposed pads, `keepLocked` and `skipNets`
+  are skipped with a reason. `dryRun` reports the plan per via; `maxSeconds` per route search,
+  `maxTotalSeconds` (default 540) for the call, `layersAllowed`, `maxDistanceMm`. Reports
+  fixed (by method: removed / planeVia / route) / restored / skipped per via with reasons,
+  summary first. Zones are not refilled: run `refill_zones` and `run_drc` afterwards.
+- `import_lcsc_symbol {lcsc, library?, projectPath?}` (MCP_WISHLIST 2026-11-28 audit): writes an
+  LCSC part's EasyEDA schematic symbol into a project `.kicad_sym` (default
+  `<project>/LCSC.kicad_sym`, registered in the project's `sym-lib-table` like
+  `import_lcsc_footprint` registers its `.pretty`). Pins keep EasyEDA's numbers, names, electrical
+  types (undefined becomes passive), sides and lengths, shifted onto a 100 mil grid; the body is
+  EasyEDA's rectangle, or a box around the pins and EasyEDA's drawing. Properties: Reference
+  (EasyEDA's prefix mapped to KiCad's, e.g. USBC/CN to J, or `reference`), Value (part
+  number), Footprint (the footprint
+  `import_lcsc_footprint` wrote for the same LCSC number, found by its `LCSC` property, or
+  `footprint`), Datasheet (LCSC page), Description and LCSC. Multi-unit EasyEDA symbols
+  (`subparts`) become one KiCad unit each; a unit without shapes is refused. Pin numbers follow the
+  footprint importer's default pad renaming (stacked `A1`/`B12` pins for a combined `A1B12` pin,
+  one `MP`/`SH` pin for the mounting pins), so symbol and footprint agree; `renamePins: false`
+  keeps EasyEDA's numbers. Same cache, rate limiting and list form as `import_lcsc_footprint`. New
+  libraries get the project's format (KiCad 10 header and fields for a KiCad 10 project). Replaces
+  parsing the cached EasyEDA JSON by hand for a pinout (GS2022CW-G).
+
 - `check_3d_models` (read-only): audits the 3D models of the board's footprints (the loaded board
   by default, or `boardPath`/`projectPath`). Per footprint: no model, a model that resolves to a
   file the way KiCad resolves it (`${KICAD10_3DMODEL_DIR}` and the older `KICADn_3DMODEL_DIR` /
@@ -243,6 +307,98 @@ All notable changes to the KiCAD MCP Server project are documented here.
   - Read-only; available in `readonly` mode.
 
 ### New Features
+
+- **A worker whose SWIG state is corrupted is restarted automatically** (MCP_ISSUES #45). After
+  every command the worker probes the board and the objects it hands back (net list, a
+  footprint and its pads, a track) and the reply text (a bare `SwigPyObject` named in an
+  error). When the process is damaged, the reply carries `workerRestartRequired` (reason,
+  boardPath, unsavedChanges) and a warning that says what happened; the bridge restarts the
+  worker and re-opens the board from disk before the next call. The failing call is not
+  repeated. Before, every later call failed, `open_project` included, until the MCP server was
+  restarted by hand.
+- **`get_board_2d_view` no longer depends on the worker** (wishlist). While the worker is down,
+  starting, restarting, wedged or broken, the board file (`pcbPath`, else the board the worker
+  last held) is rendered by a short-lived hidden helper process (`python/board_view_helper.py`,
+  the worker's own renderer) and the reply says it came from the file on disk. The worker
+  stays the primary path when it is healthy.
+- **`widen_tracks` / `dedupe_tracks` no longer starve neighbouring pins' thermal spokes
+  (MCP_ISSUES #44, wishlist "keepIf: noNewUnconnected ... skipNearFinePitchMm").** Both tools
+  kept clearance to other-net copper, yet on BC_Player U201.19 (GND, LQFP-100, 0.5 mm pitch) lost
+  its F.Cu pour when the +3V3A_MCU segments beside it were widened (or merged 0.2/0.25 mm fragments
+  became one 0.25 mm segment): the fill could no longer fit the thermal spoke. Two guards
+  (`commands/cleanup_guards.py`):
+  - `skipNearFinePitchMm` (default: the project's neck-down `withinMm` for the net class, else
+    1.2 mm; 0 turns it off) and `finePitchMm` (default 0.8 mm): within that distance of a pad of a
+    footprint whose pad pitch is below `finePitchMm`, `widen_tracks` leaves the segment as it is
+    (skipped, reason `nearFinePitch`) and `dedupe_tracks` makes no merged segment wider than the
+    narrowest fragment it covers: there its default `width: "widest"` becomes `"narrowest"`
+    (elsewhere `"widest"` stays the default). Replies count them (`nearFinePitch.keptNarrow`,
+    `counts.keptNarrow`). `dedupe_tracks` also takes `width: "narrowest"` everywhere.
+  - `keepIf: "noNewUnconnected"` (the default unless `dryRun`; `"none"` skips it): the width
+    changes are tried on the board, the copper zones next to them refilled in memory, and every
+    affected net's pad clusters compared with the board before (both on fresh fills, with the
+    routers' `keepIf` measurement). Changes that cut a pad off are reverted, first those within
+    2 mm of a newly unconnected pad, then within 5 mm, then all. The reply's `keepIf` says
+    `{checked, before, after, kept, reverted, newlyUnconnected, revertRadiusMm}`; reverted
+    `widen_tracks` segments are skipped with reason `costsConnection`, reverted `dedupe_tracks`
+    groups are listed under `reverted` and left as they were. On a dry run with `keepIf` the
+    verdict is `wouldKeep` and the board (fills included) is unchanged. The automatic dedupe after
+    `import_ses` / `autoroute` runs without it (the fine-pitch guard applies there too).
+- **`run_drc` counts vias in SMD pads (MCP_ISSUES #48).** When the checked board is the one in
+  memory, `summary.viaInPad` carries the counts (flagged, drillInside, touching, sameNet,
+  otherNet, exposedSkipped) and the message names the count; existing fields are unchanged.
+- **`fab_package` warns about vias in SMD pads (MCP_ISSUES #48).** `counts.viaInPad`,
+  `checks.viaInPad` and a warning (unfilled, they wick solder at reflow; fabs charge for
+  via-in-pad filling) read from the packaged board file. Not a blocker.
+- **`check_standards`: `checks: {no_via_in_pad: true}`** flags vias whose drill lies inside an
+  SMD pad (`{touching: true}` adds touching vias as warnings, `include_exposed`, `severity`).
+- `check_support_proximity` and `decap_coverage` name the misplaced cap that is meant for an IC:
+  `suggestedMoves` lists `{cap, intendedIc, pin, net, currentDistanceMm, nearestIcNow, reason}`
+  and `placeSupportingParts` holds a ready `place_supporting_parts` call (`{ic, refs}`) per IC.
+  `decap_coverage` adds `intendedCaps` to each uncovered supply pin. On BC_Player the audits now
+  say that C534/C535 (U505's +VA decaps) sit at U504 and C419 (U402's VCC cap) at U401, where they
+  used to report only "U505 pin 8: nearest cap 25 mm" (wishlist, 2026-11-28 audit).
+- Support-part ownership uses the schematic numbering where it is unambiguous
+  (`ownerByNumbering`, default true, on the placement tools and `decap_coverage`): per supply net
+  and schematic sheet instance, the one IC numbered in the cap's 1xx block, or the net's caps
+  split at clear gaps into as many runs as there are ICs and matched in order (+VA: C528 C529 |
+  C534 C535 for U504, U505, although C534's number is about as close to U504's). Nets driven by an
+  IC on the sheet (a `power_out`/VOUT pin), strap-only ICs and ambiguous numbering give no
+  evidence. Only this rule may take a cap from the IC it sits at, and only when no other cap of
+  its run is in place there, so a shared bulk cap (C503 at the ferrite bead beside U502 while C504
+  serves U501) stays put (MCP_ISSUES #41). The owner carries `ownerEvidence`; a listed ref the
+  numbering assigns to the IC is no longer skipped by `respectCurrentOwner`.
+- Parts read from the board carry their hierarchical sheet instance (`sheetPath`, from the
+  footprint's symbol path), so two instances of one sheet no longer share caps.
+- `apply_design_file {sheetDir: "sch"}` (also a design-file key) writes the sheet files to a
+  project subfolder and references them from the root as `sch/<name>.kicad_sch`, keeping the
+  project root clean. Re-runs update the files there in place; sheets an earlier run wrote next
+  to the root are moved in (same sheet and symbol UUIDs, old files backed up and removed).
+  Backups keep the folder layout. Verified with kicad-cli: the netlist check passes and ERC finds
+  the same hierarchy and results as the flat layout (wishlist, 2026-11-28 audit).
+- `import_lcsc_footprint` names pads so KiCad symbols can map them (MCP_ISSUES #51). By default
+  combined pads such as USB-C `A1B12`, `B1A12`, `A4B9`, `B4A9` become stacked pads (`A1` + `B12`,
+  same geometry) and mounting/shell pads become `MP` (`SH` on a USB-C receptacle, as KiCad's
+  `USB_C_Receptacle*` symbols use; `mountPadName` overrides). A pad is a mounting pad when
+  EasyEDA's symbol names its pin `EH` (or MP/SH/SHIELD/SHELL...), when it is pad `0`, when its
+  number is above the pin count in the package name (`_4P-` with pads 5/6, `_16P-` with 17/18), or
+  when the highest-numbered pads are the only pins named by their number on an otherwise named
+  symbol and share one size (SKRHABE010 7/8). Checked against 29 cached parts: JST PH/SH, FFC,
+  RK09K, RK10J11, SKRHABE010 and TYPE-C-31-M-12 are renamed, ICs and the rest untouched.
+  `renamePads: false` keeps EasyEDA's numbers. The reply's `pads` lists the mapping and why each
+  pad counted as a mounting pad.
+- `import_lcsc_footprint {symbol: 'Lib:Name'}` renumbers the pads to that KiCad symbol's pins
+  (read with the repo's symbol loader, `extends` included): by unique pin name, else by number,
+  else by position against KiCad's stock footprint of the part (`stockFootprint`, the symbol's
+  Footprint property, or footprints named after the manufacturer part number, filtered by
+  `ki_fp_filters`; rotation in 90 degree steps plus offset within `matchTolerance`, default 0.6
+  mm). 4-pad tactile switches pair onto `Switch:SW_Push` 1/2 by KiCad's KSC6xxJ / TS-1187A
+  footprints, the PJ-320D jack onto `AudioJack4` S/R2/R1/T by `Jack_3.5mm_PJ320D_Horizontal`, the
+  USB-C receptacle onto `USB_C_Receptacle_USB2.0_16P` by number (name differences such as DP1 vs
+  D+ are reported). Pads no method maps, stock pads that are not pins of the symbol and fits in
+  several orientations that pair the pads differently refuse the import with the proposed mapping
+  (`unmappedPads`, `pinsWithoutPad`, `stockCandidates`); `padMap` sets any pad explicitly.
+  Replaces the hand-written `fix_lcsc_footprints.py` rename table.
 
 - `fab_package`: the JLC BOM has one row per LCSC number (designators joined; parts without an LCSC
   number keep the value/footprint grouping). A number split over several rows ("100nF" vs
@@ -884,6 +1040,63 @@ All notable changes to the KiCAD MCP Server project are documented here.
 - A test now fails if TypeScript calls a command Python does not route.
 
 ### Bug Fixes
+
+- **`board.Remove()` in a `kicad_execute` program no longer breaks the worker for the rest of
+  the session** (MCP_ISSUES #45). While a program runs, `Remove` detaches the item with its
+  ownership left in KiCad (KiCad's own `Remove` hands it to Python, which frees it); re-adding
+  works, and the reply warns and points at `kicad.remove_items`. A program whose operation
+  reports a bare SWIG proxy is stopped instead of editing on in a damaged process; its edits are
+  saved first, then the worker is restarted. `kicad.restart_worker()` inside a program explains
+  that it is a server tool.
+- **`widen_tracks` crashed with `OverflowError: cannot convert float infinity to integer`
+  (MCP_ISSUES #43).** A segment with no other-net copper, hole or board edge within reach got an
+  unbounded half-width (`inf`), and rounding it down to `stepMm` raised, killing the whole call
+  (`widen_tracks {nets: ['+3V3'], ...}` on BC_Player). Such a segment now goes to `targetWidth`;
+  a NaN counts as blocked. `.kicad_dru` clearances that overflow to `inf` are ignored.
+- **`route_connection {from: pad, to: {plane}}` answered "already reaches the plane" for a pad in
+  an unstitched pour island (MCP_ISSUES #46).** It trusted the existing zone fills: C534.2, moved
+  into a small F.Cu GND island with no via, still touched the island's stale fill that once
+  reached a stitching via. Before answering `alreadyConnected` it now refills the net's zones in
+  memory and checks KiCad's connectivity the way `why_unconnected` does (the pad's island must
+  hold zone copper on the plane layer); if not, it routes to the plane and places the via (a note
+  says a stale fill joined them). The fills are put back afterwards, so a dry run leaves the
+  board unchanged.
+- **`fab_package` ignored `boardPath` when `projectPath` was also given (MCP_ISSUES #49).** It
+  built the whole package (Gerbers, BOM, CPL, report) from the project's own board, e.g. the
+  unpanelised design instead of `panel/BC_Panel.kicad_pcb`, and still answered
+  `readyToOrder: true`. An explicit `boardPath` now always wins (`resolve_project_files`); the
+  schematic still comes from `schematicPath` or the project, and the reply's message starts with
+  the packaged board's file name. `project_status` and `check_3d_models` already preferred an
+  explicit board.
+- **`fab_package` zipped every file in `outputDir/gerbers/`, stale ones included (MCP_ISSUES
+  #50).** After a panel run, the next run's zip held both boards' Gerbers (32 files) and
+  `counts.gerberFiles` counted them all. Each run now plots into a fresh staging folder, removes
+  from `gerbers/` only the files earlier runs of this tool wrote there (listed in
+  `gerbers/.fab_package_files.json`, plus the board's own `<board>-*` plot files), moves its own
+  files in, and zips and counts only those. Any other file left in `gerbers/` is named in a
+  warning, never deleted or zipped.
+- `place_supporting_parts` said only "Would place 0 of 1" when nothing fit. It now returns
+  `failed: [{ref, pin, reasonCode, reason, bestRejectedSpot}]` and puts the first reason in the
+  message: `zoneTooSmall` (zone and courtyard sizes per rotation), `zoneOutOfReach`,
+  `outsideZone`/`outsideBoard`, `courtyard` (the blocking refs) or `copper` (the other-net items,
+  `avoidCopper`). `bestRejectedSpot` is the least-bad candidate (`x`, `y`, `rotation`, `side`,
+  `blockedBy`, `overlapMm2`, `copperItems` or `outsideMm`). The BC_Player repro (`C534` into a
+  1.75 x 2.1 mm zone at U505) now reports a U505_OA track under every courtyard-clear spot. A zone
+  whose free range falls between grid points is now searched off-grid instead of failing. The
+  `unplaced` key stays (ref and reason only) for programs that read it (MCP_ISSUES #47).
+- `move_components` / `place_relative` name the parts that gained a collision in the message
+  (`C3 overlaps U1`, `leaves the board`, `enters a keepout`), also when `rejectOnCollision` undid
+  the batch.
+- `import_lcsc_footprint` says whether the STEP model was written (MCP_ISSUES #52): every reply
+  carries `model: written | none | failed | notRequested` (`modelError` for a failed download)
+  and the message says it ("no 3D model (EasyEDA has none for this part)"); a list reply counts
+  them in `models` and names the parts without one ("3D models: 3 written, 1 none (C19271988)").
+  C19271988 used to report "Wrote ... (4 pads)" like the parts that got a model.
+- `attach_lcsc_models` reports a part EasyEDA has no 3D model for as skipped with `model: "none"`
+  (counted in `counts.noModel` and named in the message), not as a failure; every result carries
+  `model: written | computed | none | failed`. A footprint `import_lcsc_footprint` wrote whose pads
+  were renumbered (MP/SH, stacked pads, symbol pins) no longer fails the number match: it is
+  matched by position (`match.method: "position"`).
 
 - **Every rectangle parameter takes both spellings (MCP_ISSUES #34).** `run_drc {region}`,
   `unroute`, `cleanup_dangling`, `place_supporting_parts {zone}` and the other region tools took

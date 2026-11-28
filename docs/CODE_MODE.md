@@ -247,6 +247,43 @@ command channel), and `exit()` only ends the program. Code that crashes the
 interpreter itself (a bad SWIG call) takes the worker down; the bridge restarts
 it.
 
+### Deleting board items: `kicad.remove_items`, never `board.Remove` (MCP_ISSUES #45)
+
+In KiCad 10, `board.Remove(item)` hands the item's ownership to Python. When the
+program then drops its reference, Python frees an object KiCad still points at,
+and from then on pcbnew hands back bare `SwigPyObject`s for the rest of the
+process (`'SwigPyObject' object has no attribute 'NetsByName'`, `open_project`
+included). Delete items with
+`kicad.remove_items(uuids=[...])`: tracks, arcs, vias, zones, drawings and
+footprints by uuid or a unique prefix of 4+ characters (the 8-character ids the
+reports print), all or nothing unless `allowMissing=True`, locked items kept
+unless `includeLocked=True`, through `BOARD.Delete`.
+
+While a program runs, `BOARD_ITEM_CONTAINER.Remove` is replaced by a detach that
+leaves ownership in KiCad (`RemoveNative` only), so `board.Remove` no longer
+corrupts the worker: an item that is re-added with `board.Add` works, one that is
+not is leaked rather than freed, and the reply warns and names
+`kicad.remove_items`. Operations the program calls keep KiCad's own `Remove`.
+
+### A broken or wedged worker
+
+After every command the worker probes the board and the objects it hands back
+(`python/utils/worker_health.py`). When it finds its SWIG state corrupted, the
+reply carries `workerRestartRequired {reason, boardPath, unsavedChanges}` and a
+warning; the bridge restarts the worker and re-opens the board from disk before
+the next call. The failing call is not repeated. A program whose operation
+reports a bare proxy is stopped (`WorkerBroken`); its board edits are saved
+first, as at any program end.
+
+`restart_worker` (always listed, also in this layout and in readonly mode)
+restarts the worker by hand when it is wedged, broken or down: it re-opens the
+board (`reopen`, default true), says whether in-memory edits were lost, and
+refuses while worker jobs or a running call would be lost unless `force: true`.
+It is a tool of the MCP server, not an operation: `kicad.restart_worker()` inside
+a program would end the program, so it raises with that explanation. While the
+worker cannot serve calls, `get_board_2d_view` renders the board file (`pcbPath`,
+else the board the worker last held) in a short-lived helper process and says so.
+
 ## Implementation
 
 - `python/commands/code_mode.py`: the catalog (from

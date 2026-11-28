@@ -8,9 +8,54 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { rectBox } from "./rect-schema.js";
 import { logger } from "../logger.js";
+import { isBrokenWorkerReply, type WorkerControl } from "../worker-control.js";
 
 // Command function type for KiCAD script calls
 type CommandFunction = (command: string, params: Record<string, unknown>) => Promise<any>;
+
+/**
+ * get_board_2d_view's reply from the worker, or, when the worker cannot serve it (down,
+ * starting, restarting, wedged, broken), from a helper process that renders the board
+ * FILE (board-view-helper.ts; MCP_ISSUES #45). `note` says when the file was used.
+ */
+async function boardViewResult(
+  params: Record<string, unknown>,
+  fromWorker: () => Promise<any>,
+  worker?: WorkerControl,
+): Promise<{ result: any; note?: string }> {
+  let reason = worker?.unavailableReason();
+  if (!reason) {
+    try {
+      const result = await fromWorker();
+      if (!worker || !isBrokenWorkerReply(result) || result?.success !== false) {
+        return { result };
+      }
+      reason = "the KiCad worker reported its SWIG state corrupted (it is being restarted)";
+    } catch (error: any) {
+      if (!worker) throw error;
+      reason = `the KiCad worker failed (${error?.message ?? error})`;
+    }
+  }
+  const pcbPath = (typeof params.pcbPath === "string" && params.pcbPath) || worker!.lastBoardPath();
+  if (!pcbPath) {
+    return {
+      result: {
+        success: false,
+        message:
+          `Cannot render: ${reason}, and no board file is known. Pass pcbPath to render ` +
+          "a board file without the worker, or call restart_worker.",
+      },
+    };
+  }
+  const result = await worker!.renderBoardFile({ ...params, pcbPath });
+  if (result && typeof result === "object") result.renderedFrom = "file";
+  return {
+    result,
+    note:
+      `Rendered from the board file on disk (${pcbPath}) by a helper process, because ` +
+      `${reason}. Edits that were not saved to that file are not shown.`,
+  };
+}
 
 /**
  * Register board management tools with the MCP server
@@ -18,7 +63,11 @@ type CommandFunction = (command: string, params: Record<string, unknown>) => Pro
  * @param server MCP server instance
  * @param callKicadScript Function to call KiCAD script commands
  */
-export function registerBoardTools(server: McpServer, callKicadScript: CommandFunction): void {
+export function registerBoardTools(
+  server: McpServer,
+  callKicadScript: CommandFunction,
+  worker?: WorkerControl,
+): void {
   logger.info("Registering board management tools");
 
   // ------------------------------------------------------
@@ -666,6 +715,9 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
       "It crops to region {x0,y0,x1,y1} (mm, KiCad board coordinates), draws highlightNets in colour with everything",
       "else grey, labels a mm grid, and returns a view legend: pixel (0,0) = (x0,y0), px = (x-x0)*pxPerMm,",
       "plus highlight colours, ratsnest gap lines and DRC markers in view.",
+      "When the KiCad worker is down, restarting, wedged or broken, the board FILE (pcbPath, else",
+      "the board the worker last held) is rendered by a short-lived helper process instead, and",
+      "the reply says so (unsaved in-memory edits are then not shown).",
     ].join(" "),
     {
       pcbPath: z
@@ -772,7 +824,7 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
       fullResolution,
     }) => {
       logger.debug("Getting 2D board view");
-      const result = await callKicadScript("get_board_2d_view", {
+      const params = {
         pcbPath,
         layers,
         width,
@@ -789,7 +841,31 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
         colors,
         jpegQuality,
         fullResolution,
-      });
+      };
+      const { result, note } = await boardViewResult(
+        params,
+        () =>
+          callKicadScript("get_board_2d_view", {
+            pcbPath,
+            layers,
+            width,
+            height,
+            format,
+            responseMode,
+            region,
+            scale,
+            highlightNets,
+            showRatsnest,
+            showDrcMarkers,
+            grid,
+            maxPx,
+            colors,
+            jpegQuality,
+            fullResolution,
+          }),
+        worker,
+      );
+      const noteContent = note ? [{ type: "text" as const, text: note }] : [];
       // Native (region/highlight) renders carry a legend: pixel mapping,
       // highlight colours, ratsnest gaps, DRC markers.
       const legend =
@@ -809,6 +885,7 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
             content: [
               { type: "text" as const, text: result.message || result.filePath },
               ...legend,
+              ...noteContent,
             ],
           };
         }
@@ -820,7 +897,7 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
             type: "text" as const,
             text: Buffer.from(result.imageData, "base64").toString("utf-8"),
           });
-          return { content: parts };
+          return { content: [...parts, ...noteContent] };
         }
         // inline png/jpg — return as renderable image
         return {
@@ -834,6 +911,7 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
             ...(result.message && !result.view
               ? [{ type: "text" as const, text: String(result.message) }]
               : []),
+            ...noteContent,
           ],
         };
       }
@@ -843,6 +921,7 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
             type: "text" as const,
             text: `Failed to get board view: ${result.message || result.errorDetails || "Unknown error"}`,
           },
+          ...noteContent,
         ],
         isError: true,
       };

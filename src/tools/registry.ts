@@ -234,6 +234,7 @@ export const toolCategories: ToolCategory[] = [
       "add_library_symbol_property",
       "replace_instance_lib_ids",
       "find_duplicate_symbols",
+      "import_lcsc_symbol",
     ],
   },
   {
@@ -315,13 +316,14 @@ export const toolCategories: ToolCategory[] = [
       "set_net_color",
       "add_copper",
       "remove_copper",
+      "remove_items",
       "unroute",
     ],
   },
   {
     name: "board_repair",
     description:
-      "Copper repair after routing: plane vias for leftover plane-net gaps, merging close same-net vias, merging a routed board copy back by region (UUIDs kept), merging duplicate/collinear track fragments, widening tracks where clearance allows, fresh UUIDs for items sharing one, pin escape audit, decoupling-cap orientation check and routed-length detour report",
+      "Copper repair after routing: plane vias for leftover plane-net gaps, merging close same-net vias, merging a routed board copy back by region (UUIDs kept), merging duplicate/collinear track fragments, widening tracks where clearance allows, fresh UUIDs for items sharing one, pin escape audit, decoupling-cap orientation check, routed-length detour report, and finding / moving vias that sit in SMD pads",
     tools: [
       "drop_plane_vias",
       "merge_close_vias",
@@ -332,6 +334,8 @@ export const toolCategories: ToolCategory[] = [
       "escape_audit",
       "check_decap_orientation",
       "detour_report",
+      "via_in_pad",
+      "fix_via_in_pad",
     ],
   },
   {
@@ -563,6 +567,8 @@ export const directToolNames = [
   // UI management
   "get_backend_state",
   "check_kicad_ui",
+  // Worker recovery: must be reachable when everything else is broken (#45)
+  "restart_worker",
 ];
 
 /**

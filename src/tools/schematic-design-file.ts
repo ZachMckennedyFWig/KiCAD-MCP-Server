@@ -27,8 +27,9 @@ The file is JSON, YAML, or a Python file defining DESIGN (same shape) or SHEETS/
 (aliases: ref, lib, fp). nets keys are pin numbers or pin names (a name matches every pin with
 it); null = no-connect flag. Same structure as batch_add_and_connect, per sheet.
 
-Every sheet other than the root is written to <name>.kicad_sch next to the root schematic and
-added to the root as a hierarchical sheet. Parts are shelf-packed (paper size grows as needed),
+Every sheet other than the root is written to <name>.kicad_sch next to the root schematic (or,
+with sheetDir: "sch", to sch/<name>.kicad_sch, referenced from the root as sch/<name>.kicad_sch)
+and added to the root as a hierarchical sheet. Parts are shelf-packed (paper size grows as needed),
 every assigned pin gets a label exactly on its connection point, explicit NCs a no-connect flag,
 and power nets with a power input but no driver a PWR_FLAG. mode='merge' (default) skips parts
 whose reference is already on the sheet; mode='replace' regenerates the listed sheets from the
@@ -44,6 +45,14 @@ end assert_connectivity checks every pin against KiCad's netlist. The reply is c
         .string()
         .optional()
         .describe("Alternative to schematicPath: the .kicad_pro or the project directory"),
+      sheetDir: z
+        .string()
+        .optional()
+        .describe(
+          "Project-relative folder for the sheet files, e.g. 'sch' (default: next to the root " +
+            "schematic). Re-runs update the files there in place; sheets an earlier run wrote " +
+            "elsewhere are moved in (same UUIDs, old files backed up). Also a design-file key",
+        ),
       sheets: z
         .array(z.string())
         .optional()

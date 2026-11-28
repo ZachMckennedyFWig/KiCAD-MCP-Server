@@ -5,8 +5,8 @@
      in this file are preserved, so improving the wording here is safe. -->
 
 **Version:** 2.9.0
-**Tools registered on the server:** 342
-**Tools indexed for keyword discovery:** 342 in 30 categories
+**Tools registered on the server:** 347
+**Tools indexed for keyword discovery:** 347 in 30 categories
 **Last updated:** 2026-11-28
 
 ## How to read this document
@@ -495,7 +495,7 @@ _Source: `src/tools/router.ts`_
 
 ---
 
-## board-edit.ts (13 tools)
+## board-edit.ts (14 tools)
 
 _Source: `src/tools/board-edit.ts`_
 
@@ -503,6 +503,7 @@ _Source: `src/tools/board-edit.ts`_
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
 | `add_copper`              | Add tracks (polylines) and vias in one all-or-nothing batch (MCP_ISSUES E1).                                                                      | `routing`   |
 | `remove_copper`           | Remove tracks/arcs/vias matching a filter (MCP_ISSUES E1).                                                                                        | `routing`   |
+| `remove_items`            | Delete board items by uuid: tracks, arcs, vias, zones (rule areas included), drawings and footprints (MCP_ISSUES #45).                            | `routing`   |
 | `unroute`                 | Remove all tracks and vias of the given nets (MCP_ISSUES E1).                                                                                     | `routing`   |
 | `move_components`         | Move/rotate/flip several footprints with collision feedback (MCP_ISSUES E2).                                                                      | `component` |
 | `place_relative`          | Place a part relative to another part or one of its pads, e.g.                                                                                    | `component` |
@@ -552,13 +553,15 @@ _Source: `src/tools/board-query.ts`_
 
 ---
 
-## board-repair.ts (9 tools)
+## board-repair.ts (11 tools)
 
 _Source: `src/tools/board-repair.ts`_
 
 | Tool                      | Description                                                                                                                                           | Discovery      |
 | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
 | `drop_plane_vias`         | Connect leftover plane-net gaps to their plane: for each pad or track end, search a spiral (up to maxDistanceMm) for a via spot that keeps...         | `board_repair` |
+| `via_in_pad`              | Read-only audit of vias inside SMD pads (MCP_ISSUES #48), which DRC passes silently when the via is on the pad's net: unfilled, they wick solder...   | `board_repair` |
+| `fix_via_in_pad`          | Move same-net vias out of SMD pads (MCP_ISSUES #48), one via at a time, each as a transaction: the via is taken off the board; if the pad stays...    | `board_repair` |
 | `merge_close_vias`        | Collapse same-net via pairs whose drills are closer than hole-to-hole spacing: keep the locked (else better-connected) via, move the other via's...   | `board_repair` |
 | `merge_routes`            | Copy the routing of a region from a routed copy of this board (e.g.                                                                                   | `board_repair` |
 | `dedupe_tracks`           | Merge the debris a Freerouting import leaves: exact duplicate and overlapping collinear track fragments of one net on one layer (e.g.                 | `board_repair` |
@@ -670,19 +673,20 @@ _Source: `src/tools/jobs.ts`_
 
 ---
 
-## parts-workflows.ts (7 tools)
+## parts-workflows.ts (8 tools)
 
 _Source: `src/tools/parts-workflows.ts`_
 
-| Tool                    | Description                | Discovery   |
-| ----------------------- | -------------------------- | ----------- |
-| `assign_lcsc`           | (no description in source) | `jlcpcb`    |
-| `suggest_divider`       | (no description in source) | `jlcpcb`    |
-| `import_lcsc_footprint` | (no description in source) | `footprint` |
-| `check_3d_models`       | (no description in source) | `footprint` |
-| `attach_lcsc_models`    | (no description in source) | `footprint` |
-| `datasheet_find`        | (no description in source) | `jlcpcb`    |
-| `datasheet_page`        | (no description in source) | `jlcpcb`    |
+| Tool                    | Description                | Discovery        |
+| ----------------------- | -------------------------- | ---------------- |
+| `assign_lcsc`           | (no description in source) | `jlcpcb`         |
+| `suggest_divider`       | (no description in source) | `jlcpcb`         |
+| `import_lcsc_footprint` | (no description in source) | `footprint`      |
+| `import_lcsc_symbol`    | (no description in source) | `symbol_library` |
+| `check_3d_models`       | (no description in source) | `footprint`      |
+| `attach_lcsc_models`    | (no description in source) | `footprint`      |
+| `datasheet_find`        | (no description in source) | `jlcpcb`         |
+| `datasheet_page`        | (no description in source) | `jlcpcb`         |
 
 ---
 
@@ -724,6 +728,16 @@ _Source: `src/tools/toolboxes.ts`_
 
 ---
 
+## worker.ts (1 tools)
+
+_Source: `src/tools/worker.ts`_
+
+| Tool             | Description                | Discovery |
+| ---------------- | -------------------------- | --------- |
+| `restart_worker` | (no description in source) | Essential |
+
+---
+
 ## Summary by source file
 
 | Source file                | Section                                | Tools   |
@@ -752,10 +766,10 @@ _Source: `src/tools/toolboxes.ts`_
 | `pcb-import.ts`            | PCB Import                             | 1       |
 | `ui.ts`                    | KiCad UI and Backend                   | 3       |
 | `router.ts`                | Tool Discovery                         | 3       |
-| `board-edit.ts`            | board-edit.ts                          | 13      |
+| `board-edit.ts`            | board-edit.ts                          | 14      |
 | `board-placement.ts`       | board-placement.ts                     | 13      |
 | `board-query.ts`           | board-query.ts                         | 4       |
-| `board-repair.ts`          | board-repair.ts                        | 9       |
+| `board-repair.ts`          | board-repair.ts                        | 11      |
 | `board-setup.ts`           | board-setup.ts                         | 4       |
 | `code-mode.ts`             | code-mode.ts                           | 2       |
 | `digikey-api.ts`           | digikey-api.ts                         | 3       |
@@ -763,15 +777,16 @@ _Source: `src/tools/toolboxes.ts`_
 | `finishing.ts`             | finishing.ts                           | 5       |
 | `gui-driver.ts`            | gui-driver.ts                          | 11      |
 | `jobs.ts`                  | jobs.ts                                | 4       |
-| `parts-workflows.ts`       | parts-workflows.ts                     | 7       |
+| `parts-workflows.ts`       | parts-workflows.ts                     | 8       |
 | `routing-workflows.ts`     | routing-workflows.ts                   | 7       |
 | `schematic-design-file.ts` | schematic-design-file.ts               | 1       |
 | `toolboxes.ts`             | toolboxes.ts                           | 3       |
-| **Total**                  |                                        | **342** |
+| `worker.ts`                | worker.ts                              | 1       |
+| **Total**                  |                                        | **347** |
 
 ## Summary by discovery category
 
-These are the categories `search_tools` searches. They cover 342 of the 342 registered tools.
+These are the categories `search_tools` searches. They cover 347 of the 347 registered tools.
 
 | Category                   | Tools indexed |
 | -------------------------- | ------------- |
@@ -781,13 +796,13 @@ These are the categories `search_tools` searches. They cover 342 of the 342 regi
 | `drc`                      | 19            |
 | `schematic`                | 40            |
 | `library`                  | 9             |
-| `symbol_library`           | 17            |
+| `symbol_library`           | 18            |
 | `symbol_pins`              | 3             |
 | `schematic_hierarchy`      | 7             |
 | `schematic_layout`         | 13            |
 | `schematic_batch`          | 8             |
-| `routing`                  | 20            |
-| `board_repair`             | 9             |
+| `routing`                  | 21            |
+| `board_repair`             | 11            |
 | `inspection`               | 4             |
 | `finishing`                | 5             |
 | `autoroute`                | 4             |
@@ -805,6 +820,6 @@ These are the categories `search_tools` searches. They cover 342 of the 342 regi
 | `gui-driver`               | 11            |
 | `snapshots`                | 5             |
 | `code_mode`                | 2             |
-| **Indexed total**          | **342**       |
+| **Indexed total**          | **347**       |
 | Registered but not indexed | 0             |
-| **Registered total**       | **342**       |
+| **Registered total**       | **347**       |

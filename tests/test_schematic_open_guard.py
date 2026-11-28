@@ -427,6 +427,7 @@ _NOT_SCHEMATIC_WRITERS = {
             "dedupe_tracks",
             "widen_tracks",
             "fix_duplicate_uuids",
+            "fix_via_in_pad",
             # board-placement.ts
             "transform_group",
             "place_supporting_parts",
@@ -461,6 +462,7 @@ _NOT_SCHEMATIC_WRITERS = {
             # board-edit.ts
             "add_copper",
             "remove_copper",
+            "remove_items",
             "unroute",
             "move_components",
             "place_relative",
@@ -504,6 +506,7 @@ _NOT_SCHEMATIC_WRITERS = {
             "delete_symbol",
             "export_symbol",
             "import_symbol",
+            "import_lcsc_symbol",
             "register_symbol_library",
             "rename_symbol",
             "remove_library_table_entry",

@@ -170,6 +170,20 @@ describe("per-tool timeouts (MCP_ISSUES #4 / #5m)", () => {
     );
   });
 
+  it("gives fix_via_in_pad its total budget plus one via search (long-running, so async)", () => {
+    // Default maxTotalSeconds 540 + maxSeconds 15 + overhead.
+    expect(computeCommandTimeout("fix_via_in_pad", {}, env)).toBe(
+      (540 + 15) * 1000 + SCRIPT_OVERHEAD_MS,
+    );
+    expect(
+      computeCommandTimeout("fix_via_in_pad", { maxTotalSeconds: 99999, maxSeconds: 60 }, env),
+    ).toBe((1800 + 60) * 1000 + SCRIPT_OVERHEAD_MS);
+    expect(computeCommandTimeout("fix_via_in_pad", { maxTotalSeconds: 5 }, env)).toBe(
+      LONG_COMMAND_TIMEOUT_MS,
+    );
+    expect(computeCommandTimeout("via_in_pad", {}, env)).toBe(MEDIUM_COMMAND_TIMEOUT_MS);
+  });
+
   it("extends GUI waits by their own seconds parameters", () => {
     // kicad_run_drc waits 15 s + 60 s by default: more than the old 30 s cap.
     expect(computeCommandTimeout("kicad_run_drc", {}, env)).toBeGreaterThanOrEqual(

@@ -167,6 +167,7 @@ def test_parse_length_units():
     assert parse_length_mm("10mil") == pytest.approx(0.254)
     assert parse_length_mm("0.5") == pytest.approx(0.5)
     assert parse_length_mm("abc") is None
+    assert parse_length_mm("9" * 400 + "mm") is None  # overflows to inf
 
 
 # ------------------------------------------------------------------ detour report
@@ -317,6 +318,85 @@ def test_speed_ranks_and_overrides():
     assert classify("USB_DP", None, only)["speed"] == "unknown"
     with pytest.raises(ValueError):
         build_classes({"speedPatterns": {"fast": "x", "low": [1]}})
+
+
+# ------------------------------------------------------------------ widen/dedupe guards
+
+
+def test_allowed_width_survives_an_unbounded_half_width():
+    """MCP_ISSUES #43: max_half_width is inf with nothing in reach; floor(inf) raised."""
+    import math
+
+    from commands.track_cleanup import _allowed_width
+
+    assert _allowed_width(math.inf, 0.3, 0.005) == 0.3
+    assert _allowed_width(float("nan"), 0.3, 0.005) == 0.0
+    assert _allowed_width(-math.inf, 0.3, 0.005) == 0.0
+    assert _allowed_width(0.1234, 0.3, 0.005) == pytest.approx(0.245)
+    assert _allowed_width(1.0, 0.3, 0.005) == 0.3
+
+
+def test_footprint_pitch_and_keep_if_mode():
+    from commands.cleanup_guards import footprint_pitch, keep_if_mode
+
+    lqfp = [(0.5 * i, 0.0) for i in range(5)] + [(0.5, 0.0)]  # a stacked pad is ignored
+    assert footprint_pitch(lqfp) == pytest.approx(0.5)
+    assert footprint_pitch([(0, 0)]) is None
+    assert footprint_pitch([(0, 0), (0, 0)]) is None
+    assert keep_if_mode({}) == "noNewUnconnected"
+    assert keep_if_mode({"dryRun": True}) is None
+    assert keep_if_mode({"dryRun": True, "keepIf": "noNewUnconnected"}) == "noNewUnconnected"
+    assert keep_if_mode({"keepIf": "none"}) is None
+    with pytest.raises(ValueError):
+        keep_if_mode({"keepIf": "fewerUnconnected"})
+
+
+def test_guard_params_are_validated():
+    from commands.cleanup_guards import fine_pitch_guard
+
+    for bad in ({"skipNearFinePitchMm": -1}, {"finePitchMm": "x"}, {"skipNearFinePitchMm": True}):
+        with pytest.raises(ValueError):
+            fine_pitch_guard(None, None, {}, bad, None)
+    # 0 turns the guard off before the board is looked at
+    assert fine_pitch_guard(None, None, {}, {"skipNearFinePitchMm": 0}, None) is None
+    assert fine_pitch_guard(None, None, {}, {"finePitchMm": 0}, None) is None
+
+
+def _clusters(net, groups):
+    where, info = {}, {}
+    for cid, pads in enumerate(groups):
+        for label, pos in pads:
+            where[label] = cid
+            info[label] = (label, pos)
+    return {net: {"where": where, "info": info, "unconnected": max(0, len(groups) - 1)}}
+
+
+def test_newly_unconnected_names_the_pads_that_split_off():
+    from commands.cleanup_guards import newly_unconnected, segments_near
+
+    a, b, c = ("U1.19", (0, 0)), ("C1.2", (5, 0)), ("C2.2", (9, 0))
+    before = _clusters("GND", [[a, b, c]])
+    assert newly_unconnected(before, _clusters("GND", [[a, b, c]])) == []
+    lost = newly_unconnected(before, _clusters("GND", [[b, c], [a]]))
+    assert lost == [("GND", "U1.19", (0, 0))]
+    # a net that was already split and stays so loses nothing new
+    split = _clusters("GND", [[a], [b, c]])
+    assert newly_unconnected(split, _clusters("GND", [[b, c], [a]])) == []
+    changes = [
+        {"group": 0, "a": (0.5, 1), "b": (3, 1)},
+        {"group": 1, "a": (20, 0), "b": (30, 0)},
+    ]
+    assert segments_near(changes, [(0, 0)], 2.0) == {0}
+    assert segments_near(changes, [(0, 0)], 0.5) == set()
+
+
+def test_keep_decision_no_new_unconnected():
+    from commands.astar_router import keep_decision
+
+    m = {"GND": {"unconnected": 1, "lengthMm": 0.0}}
+    worse = {"GND": {"unconnected": 2, "lengthMm": 0.0}}
+    assert keep_decision("noNewUnconnected", m, m)[0] is True
+    assert keep_decision("noNewUnconnected", m, worse)[0] is False
 
 
 # ------------------------------------------------------------------ dedupe after SES import

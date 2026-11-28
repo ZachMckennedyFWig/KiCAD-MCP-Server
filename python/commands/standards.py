@@ -24,6 +24,10 @@ Checks:
 * ``gnd_pad_without_via``   -- ``checks.every_gnd_smd_pad_has_via_within``
 * ``exposed_pad_without_vias`` -- ``checks.exposed_pads_have_via_array``
 * ``decoupling_too_far``    -- ``checks.decoupling_within_mm``
+* ``via_in_pad``            -- ``checks.no_via_in_pad``: a via whose drill lies inside an
+                               SMD pad (``touching: true`` also flags vias whose copper only
+                               overlaps one, as warnings); exposed/thermal pads are exempt
+                               unless ``include_exposed: true`` (``utils.via_in_pad``)
 
 Geometry is read from the board once into plain lists (``utils.poly2d``), so
 the checks never hold SWIG polygon objects (MCP_ISSUES #5r).
@@ -55,6 +59,7 @@ KNOWN_CHECKS = {
     "every_gnd_smd_pad_has_via_within",
     "exposed_pads_have_via_array",
     "decoupling_within_mm",
+    "no_via_in_pad",
 }
 _GROUND_RE = re.compile(r"^(A|D|P|SH|CHASSIS)?GND\w*$|^VSS\w*$|^GND", re.IGNORECASE)
 _SUPPLY_RE = re.compile(r"^\+|VDD|VCC|^VBUS$|^VBAT$|^VIN$|^VIO|^V\d|^\d+V\d*", re.IGNORECASE)
@@ -793,6 +798,44 @@ def check_exposed_pads(snap: Dict[str, Any], spec: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def check_via_in_pad(board: Any, spec: Any) -> List[Dict[str, Any]]:
+    """``checks.no_via_in_pad``: vias inside SMD pads (MCP_ISSUES #48).
+
+    ``true`` flags vias whose drill lies inside an SMD pad; a mapping may set ``touching:
+    true`` (also vias whose copper only overlaps a pad, as warnings), ``include_exposed:
+    true`` (also exposed/thermal pads) and ``severity`` (default ``error``).
+    """
+    from utils import via_in_pad
+
+    if spec is False or spec is None:
+        return []
+    opts = spec if isinstance(spec, dict) else {}
+    touching = bool(opts.get("touching", False))
+    severity = str(opts.get("severity", "error"))
+    scan = via_in_pad.scan_board(board, include_exposed=bool(opts.get("include_exposed", False)))
+    out = []
+    for uuid, rows in via_in_pad.by_via(scan["hits"]).items():
+        cls, same = via_in_pad.via_class(rows)
+        if cls == "touching" and not touching:
+            continue
+        h = rows[0]
+        at = (h["x"], h["y"])
+        label = f"Pad {h['number']} [{h['padNet']}] of {h['ref']}"
+        where = "with its drill inside" if cls == "drillInside" else "touching"
+        other = "" if same else " (another net's pad: a short)"
+        out.append(
+            _violation(
+                "via_in_pad",
+                severity if cls == "drillInside" else "warning",
+                f"Via [{h['net']}] {where} SMD {label}{other}",
+                at,
+                [(f"Via [{h['net']}]", uuid, at), (label, None, at)],
+                uuid,
+            )
+        )
+    return out
+
+
 def _is_ground(net: str) -> bool:
     return bool(_GROUND_RE.search(net.rsplit("/", 1)[-1]))
 
@@ -929,6 +972,8 @@ def evaluate(board: Any, profile: Dict[str, Any], only: Optional[List[str]] = No
                 violations += check_exposed_pads(snap, spec)
             elif name == "decoupling_within_mm":
                 violations += check_decoupling(snap, spec)
+            elif name == "no_via_in_pad":
+                violations += check_via_in_pad(board, spec)
             else:
                 skipped.append(name)
                 continue

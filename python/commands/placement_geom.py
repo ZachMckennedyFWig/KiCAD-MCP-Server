@@ -470,6 +470,13 @@ def is_ic(part: Dict[str, Any], ic_prefixes: Sequence[str] = DEFAULT_IC_PREFIXES
     return part.get("padCount", len(part.get("pads", []))) >= 8 and prefix not in NON_IC_PREFIXES
 
 
+def sheet_key(part: Optional[Dict[str, Any]]) -> str:
+    """The schematic sheet instance of a part: its hierarchical sheet path when the board
+    carries one (two instances of one sheet file differ), else its sheet name/file."""
+    part = part or {}
+    return part.get("sheetPath") or part.get("sheet") or ""
+
+
 def _dist(a: Point, b: Point) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
@@ -505,7 +512,7 @@ def support_links(
         for pad in p["pads"]:
             if pad["net"]:
                 net_owners.setdefault(pad["net"], set()).add(p["ref"])
-    sheet_of = {p["ref"]: p.get("sheet") or "" for p in parts}
+    sheet_of = {p["ref"]: sheet_key(p) for p in parts}
 
     def private(net: str, ref: str, ic: str) -> bool:
         """The net reaches only this part and that IC."""
@@ -632,11 +639,134 @@ def reference_affinity(cap_ref: str, ic: Dict[str, Any], cap_sheet: str) -> Tupl
     """Sort key (lower = more likely the designer's pairing) from the schematic numbering:
     same sheet, same reference block (C125 and U104 are both 1xx), closest number."""
     cn, inum = _ref_number(cap_ref), _ref_number(ic["ref"])
-    same_sheet = 0 if (ic.get("sheet") or "") == (cap_sheet or "") else 1
+    same_sheet = 0 if sheet_key(ic) == (cap_sheet or "") else 1
     if cn is None or inum is None:
         return (same_sheet, 1, float("inf"))
     block = 100 if max(cn, inum) >= 100 else 10
     return (same_sheet, 0 if cn // block == inum // block else 1, abs(cn - inum))
+
+
+# Pins that drive a rail (a regulator output, a switch node): caps on such a net may be
+# the source's output caps, so the numbering of the net's caps proves nothing.
+_SOURCE_PIN_NAME_RE = re.compile(r"^(?:V_?OUT|VO|OUT|LX|SW)\d*$", re.I)
+NUMBERING_BASIS = "numbering"
+
+
+def _is_source_pin(pad: Dict[str, Any]) -> bool:
+    ptype = pad.get("pinType")
+    if ptype == "power_out":
+        return True
+    name = (pad.get("pinName") or "").strip().lstrip("~{").rstrip("}")
+    return ptype in _PIN_TYPE_UNKNOWN and bool(_SOURCE_PIN_NAME_RE.match(name))
+
+
+def _split_by_gaps(nums: Sequence[int], k: int) -> Optional[List[List[int]]]:
+    """Split sorted reference numbers into ``k`` runs at the ``k - 1`` largest gaps, when
+    that split is unambiguous: every cut gap at least 3 and at least twice every other gap
+    (C528 C529 | C534 C535; not C1 C2 C4, not C1..C6 evenly spaced)."""
+    n = len(nums)
+    if k < 2 or n < k:
+        return None
+    gaps = sorted(((nums[i + 1] - nums[i], i) for i in range(n - 1)), key=lambda g: -g[0])
+    cut, rest = gaps[: k - 1], gaps[k - 1 :]
+    low = min(g for g, _ in cut)
+    high = max([g for g, _ in rest] or [1])
+    if low < 3 or low < 2 * high:
+        return None
+    out, start = [], 0
+    for _, i in sorted(cut, key=lambda g: g[1]):
+        out.append(list(nums[start : i + 1]))
+        start = i + 1
+    out.append(list(nums[start:]))
+    return out
+
+
+def _span(refs: Sequence[str]) -> str:
+    return refs[0] if len(refs) == 1 else f"{refs[0]}..{refs[-1]}"
+
+
+def numbering_intent(
+    links: Sequence[Dict[str, Any]], parts_by_ref: Dict[str, Dict[str, Any]]
+) -> Dict[str, Dict[str, Any]]:
+    """Decaps whose IC the schematic numbering names unambiguously: ``{cap: {ic, evidence}}``.
+
+    Per supply net and schematic sheet instance, the shared-rail decaps (one pad on
+    ground, several same-sheet ICs on the net) and the ICs the net supplies are compared
+    by reference number:
+
+    * exactly one of the ICs shares the caps' hundreds block (per-sheet numbering: C125
+      and U104 are 1xx, U201 is not) -> that IC;
+    * otherwise the caps of the block split at clear gaps into as many runs as there
+      are ICs, matched in order (+VA caps C528 C529 | C534 C535 with U504, U505: C534 is
+      U505's although its number is about as close to U504's).
+
+    Nothing is inferred on a net that an IC on the sheet drives (power_out / VOUT pin:
+    the caps may be its output caps), for an IC that only has a strap on the net, or when
+    the numbers are ambiguous. ``run`` lists the caps numbered for the same IC.
+    """
+    groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for link in links:
+        if link["kind"] != "decoupling" or not link.get("sameSheet"):
+            continue
+        if _ref_number(link["ref"]) is None or link["ref"] not in parts_by_ref:
+            continue
+        if len([c for c in link["candidates"] if c in parts_by_ref]) < 2:
+            continue
+        groups.setdefault((link["net"], sheet_key(parts_by_ref[link["ref"]])), []).append(link)
+    out: Dict[str, Dict[str, Any]] = {}
+    for (net, _sheet), group in groups.items():
+        ics = sorted({c for link in group for c in link["candidates"] if c in parts_by_ref})
+        supplied: List[str] = []
+        source = False
+        for ic in ics:
+            pins = [p for p in parts_by_ref[ic]["pads"] if p["net"] == net]
+            if any(_is_source_pin(p) for p in pins):
+                source = True
+                break
+            if pins and min(pin_role_rank(p) for p in pins) < 3:
+                supplied.append(ic)
+        if source or len(supplied) < 2 or any(_ref_number(ic) is None for ic in supplied):
+            continue
+        supplied.sort(key=lambda r: (_ref_number(r) or 0, r))
+        sheet_name = (parts_by_ref[group[0]["ref"]].get("sheet") or "").strip() or "root"
+        caps = sorted((_ref_number(link["ref"]) or 0, link["ref"]) for link in group)
+        by_block: Dict[Optional[int], List[Tuple[int, str]]] = {}
+        for num, ref in caps:
+            by_block.setdefault(num // 100 if num >= 100 else None, []).append((num, ref))
+        for block, members in by_block.items():
+            if block is None:
+                pool = supplied
+            else:
+                pool = [ic for ic in supplied if (_ref_number(ic) or 0) // 100 == block]
+                if len(pool) == 1:
+                    run = [r for _, r in members]
+                    for ref in run:
+                        out[ref] = {
+                            "ic": pool[0],
+                            "run": run,
+                            "evidence": f"of the ICs on {net} on sheet {sheet_name} "
+                            f"({', '.join(supplied)}) only {pool[0]} is numbered {block}xx "
+                            f"like {ref}",
+                        }
+                    continue
+                if not pool:
+                    continue  # numbered apart from every IC on the net: no evidence
+            runs = _split_by_gaps([n for n, _ in members], len(pool))
+            if runs is None:
+                continue
+            ref_of = {n: r for n, r in members}
+            names = [[ref_of[n] for n in run] for run in runs]
+            text = " | ".join(_span(r) for r in names)
+            for ic, run in zip(pool, names):
+                for ref in run:
+                    out[ref] = {
+                        "ic": ic,
+                        "run": run,
+                        "evidence": f"the {net} caps on sheet {sheet_name} are numbered in "
+                        f"{len(pool)} runs ({text}) matching {', '.join(pool)} in order; "
+                        f"{ref} is in {ic}'s run",
+                    }
+    return out
 
 
 def assign_owners(
@@ -646,9 +776,14 @@ def assign_owners(
     max_local_mm: Optional[float] = None,
     respect_current: bool = True,
     owner_radius_mm: Optional[float] = None,
+    by_numbering: bool = True,
 ) -> Dict[str, Dict[str, Any]]:
     """Which candidate IC each support part serves: ``{ref: {ic, basis}}``.
 
+    0. ``numbering`` (``by_numbering``): the schematic numbering names the IC without
+       ambiguity (``numbering_intent``). This is the only rule that may take a cap away
+       from the IC it sits next to (C534 meant for U505 but placed at U504); the owner
+       then carries the ``evidence``;
     1. ``withinLimit``: the nearest IC whose supply pin on the net is already within the
        limit of the part (a cap the designer put next to an IC is that IC's cap, whatever
        its size or sheet; another IC never takes it);
@@ -659,6 +794,18 @@ def assign_owners(
     A part with one candidate is that IC's (``only``).
     """
     max_local_mm = max_local_mm if max_local_mm is not None else 2.0 * max_decap_mm
+    intent = numbering_intent(links, parts_by_ref) if by_numbering else {}
+    by_link = {lk["ref"]: lk for lk in links}
+
+    def run_in_place(known: Dict[str, Any], limit: float) -> bool:
+        """A cap numbered for the same IC already sits within the limit of it."""
+        for r in known["run"]:
+            lk = by_link.get(r)
+            m = measure_link(lk, parts_by_ref, known["ic"]) if lk else None
+            if m is not None and m["distanceMm"] <= limit:
+                return True
+        return False
+
     out: Dict[str, Dict[str, Any]] = {}
     for link in links:
         cands = [c for c in link["candidates"] if c in parts_by_ref]
@@ -675,6 +822,19 @@ def assign_owners(
             if m is not None:
                 dists.append((m["distanceMm"], c))
         dists.sort()
+        known = intent.get(link["ref"])
+        if known and known["ic"] in cands:
+            held = bool(dists) and dists[0][0] <= limit and dists[0][1] != known["ic"]
+            # Taking a cap from the IC it sits at needs the whole run misplaced: when
+            # another cap numbered for the IC is in place, this one is likely shared bulk
+            # (C503 at the ferrite bead next to U502 while C504 serves U501).
+            if not held or not run_in_place(known, limit):
+                out[link["ref"]] = {
+                    "ic": known["ic"],
+                    "basis": NUMBERING_BASIS,
+                    "evidence": known["evidence"],
+                }
+                continue
         if dists and dists[0][0] <= limit:
             out[link["ref"]] = {"ic": dists[0][1], "basis": "withinLimit"}
             continue
@@ -682,7 +842,7 @@ def assign_owners(
             out[link["ref"]] = {"ic": dists[0][1], "basis": "nearest"}
             continue
         part = parts_by_ref.get(link["ref"]) or {}
-        sheet = part.get("sheet") or ""
+        sheet = sheet_key(part)
         best = min(
             cands,
             key=lambda c: (
@@ -770,6 +930,7 @@ def audit_support(
     owners: Optional[Dict[str, Dict[str, Any]]] = None,
     respect_current: bool = True,
     owner_radius_mm: Optional[float] = None,
+    by_numbering: bool = True,
     **link_opts: Any,
 ) -> Dict[str, Any]:
     """Support parts farther than the limit from the IC pin they serve.
@@ -784,8 +945,9 @@ def audit_support(
     max_local_mm = max_local_mm if max_local_mm is not None else 2.0 * max_decap_mm
     if owners is None:
         owners = assign_owners(
-            links, by_ref, max_decap_mm, max_local_mm, respect_current, owner_radius_mm
-        )
+            links, by_ref, max_decap_mm, max_local_mm, respect_current, owner_radius_mm,
+            by_numbering,
+        )  # fmt: skip
     kinds = set(kinds)
     wanted = set(refs) if refs else None
     checked, too_far = [], []
@@ -801,6 +963,8 @@ def audit_support(
             continue
         if owner:
             m["ownerBasis"] = owner["basis"]
+            if owner.get("evidence"):
+                m["ownerEvidence"] = owner["evidence"]
         checked.append(m)
         limit = max_local_mm if link["kind"] == "local" else max_decap_mm
         if m["distanceMm"] > limit:

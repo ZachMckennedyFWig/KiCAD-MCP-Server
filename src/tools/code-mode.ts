@@ -39,6 +39,8 @@ export const CODE_LAYOUT_TOOLS: ReadonlySet<string> = new Set([
   "get_board_2d_view",
   "get_schematic_view",
   "check_kicad_ui",
+  // Restarts a broken or wedged worker, which kicad_execute itself needs (#45).
+  "restart_worker",
 ]);
 
 export interface LayoutSetting {
@@ -88,6 +90,10 @@ const EXECUTE_DESCRIPTION = [
   "With save:false, run_drc, kicad-cli exports, fab_package and autoroute refuse to run on the ",
   "stale file: pass saveFirst=True (save first) or allowStale=True (use the saved file).\n",
   "- async:true (with notifyFile) runs the whole program in the background (see job_status).\n",
+  "- Delete board items with kicad.remove_items(uuids=[...]) (8-character uuid prefixes work), ",
+  "never board.Remove(item): in KiCad 10 it corrupts the worker for the rest of the session ",
+  "(inside a program it only detaches, with a warning). A broken or wedged worker is restarted ",
+  "with the restart_worker tool.\n",
   "Example, route nets and collect failures:\n",
   "failed = {}\n",
   "for net in ['SDA', 'SCL', 'INT']:\n",

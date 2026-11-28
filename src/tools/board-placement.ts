@@ -62,6 +62,12 @@ const supportParams = {
     .describe(
       "Which IC a cap on a rail shared by several ICs serves: true (default) = the IC nearest the cap now (within ownerRadiusMm), as the designer placed it; false = by schematic numbering only (same sheet, same 1xx block, closest number: C125 -> U104). Either way a cap already within the limit of an IC's supply pin is that IC's",
     ),
+  ownerByNumbering: z
+    .boolean()
+    .optional()
+    .describe(
+      "Let unambiguous schematic numbering decide which IC a shared-rail decap serves, before position (default true): per net and sheet instance, the one IC numbered in the cap's 1xx block, or the caps numbered in clear runs matched to the ICs in order (+VA C528 C529 | C534 C535 -> U504, U505). It may take a cap from the IC it sits at only when no other cap of its run is in place there. false = position first, as before",
+    ),
   ownerRadiusMm: z
     .number()
     .optional()
@@ -163,7 +169,7 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
 
   server.tool(
     "place_supporting_parts",
-    "Place passives next to the IC pin they serve (BC_Player tools/place.py + fix_support.py). For each part: find the IC net it serves (decoupling: cap from GND to an IC net; flying: cap across two nets of the IC; local: part on a net only it and the IC share), pick the IC pin on that net -- for a decap a supply pin (pin type power_in from the board pads or the schematic, else a VCC/VDD/VIN/AVDD/VBAT-like pin name), not an address strap tied to the same rail; one decap per supply pin, round-robin, counting caps already in place; or the pin you pass -- then spiral-search outward from the pin for the nearest spot whose courtyard clears every other courtyard on that side, inside zone (or the board outline), trying rotations 0/90/180/270 and keeping the one whose pad lands closest to the pin. refs: 'auto' (default) = the 2-pad support parts this IC owns that are farther than the limit. Owner of a cap on a rail shared by several ICs: the IC whose supply pin it is already within the limit of (never taken away), else the nearest IC (respectCurrentOwner, default), else schematic numbering (C125 -> U104); a list of refs skips parts already within the limit of another IC unless respectCurrentOwner is false. Moved parts leave their old copper behind (reported as danglingTrackEnds: run cleanup_dangling). Ends with a support-proximity audit of the IC (ownership as at call time).",
+    "Place passives next to the IC pin they serve (BC_Player tools/place.py + fix_support.py). For each part: find the IC net it serves (decoupling: cap from GND to an IC net; flying: cap across two nets of the IC; local: part on a net only it and the IC share), pick the IC pin on that net -- for a decap a supply pin (pin type power_in from the board pads or the schematic, else a VCC/VDD/VIN/AVDD/VBAT-like pin name), not an address strap tied to the same rail; one decap per supply pin, round-robin, counting caps already in place; or the pin you pass -- then spiral-search outward from the pin for the nearest spot whose courtyard clears every other courtyard on that side, inside zone (or the board outline), trying rotations 0/90/180/270 and keeping the one whose pad lands closest to the pin. refs: 'auto' (default) = the 2-pad support parts this IC owns that are farther than the limit. Owner of a cap on a rail shared by several ICs: the IC that unambiguous schematic numbering names (ownerByNumbering), else the IC whose supply pin it is already within the limit of (never taken away otherwise), else the nearest IC (respectCurrentOwner, default), else the closest reference number (C125 -> U104); a list of refs skips parts already within the limit of another IC unless respectCurrentOwner is false or the numbering names this IC. Parts that find no spot are listed in failed with a reason (reasonCode zoneTooSmall with both sizes, zoneOutOfReach, outsideZone/outsideBoard, courtyard, copper) and bestRejectedSpot, the least-bad candidate (x, y, rotation, side, blockedBy, overlapMm2 or copperItems or outsideMm); a zone that falls between grid points is searched off-grid. Moved parts leave their old copper behind (reported as danglingTrackEnds: run cleanup_dangling). Ends with a support-proximity audit of the IC (ownership as at call time).",
     {
       ic: z.string().describe("Reference of the IC, e.g. U201"),
       refs: z
@@ -248,7 +254,7 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
 
   server.tool(
     "check_support_proximity",
-    "Audit: decoupling caps, charge-pump/bootstrap (flying) caps and other support parts that are too far from the IC pin they serve. Lists (part, IC, net, pin, distance, ownerBasis) worst first, plus counts per IC. The IC is inferred from the nets (same schematic sheet preferred); on a rail shared by several ICs the owner is the IC whose supply pin the cap is within the limit of, else the nearest IC (respectCurrentOwner), else schematic numbering. Distance is from the part's pad to the owner's nearest supply pin on the same net (power_in or VCC-like pins; for a flying cap, the worse leg). It is per cap: decap_coverage finds IC supply pins with no cap of their own. Runs automatically at the end of place_supporting_parts, resolve_overlaps and transform_group.",
+    "Audit: decoupling caps, charge-pump/bootstrap (flying) caps and other support parts that are too far from the IC pin they serve. Lists (part, IC, net, pin, distance, ownerBasis) worst first, plus counts per IC. The IC is inferred from the nets (same schematic sheet preferred); on a rail shared by several ICs the owner is the IC that unambiguous schematic numbering names (ownerByNumbering, with ownerEvidence), else the IC whose supply pin the cap is within the limit of, else the nearest IC (respectCurrentOwner), else the closest reference number. Distance is from the part's pad to the owner's nearest supply pin on the same net (power_in or VCC-like pins; for a flying cap, the worse leg). It is per cap: decap_coverage finds IC supply pins with no cap of their own. suggestedMoves names each too-far part with intendedIc, pin, net, currentDistanceMm, nearestIcNow (a cap meant for one IC sitting at another) and reason; placeSupportingParts holds ready place_supporting_parts params ({ic, refs}) per IC to apply them. Runs automatically at the end of place_supporting_parts, resolve_overlaps and transform_group.",
     {
       refs: refsParam
         .optional()
@@ -261,7 +267,7 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
 
   server.tool(
     "decap_coverage",
-    "Read-only audit per IC supply pin: the nearest capacitor on the same net (one pad on the net, the other on ground) and its distance, worst first (pins with no cap on their net at all first). Supply pins: pin type power_in (board pads, else the project's schematic), else a VCC/VDD/VIN/AVDD/VBAT-like pin name, else a power-like net name. capNearerTo names another IC whose supply pin is nearer that cap: an IC whose only cap sits in another IC's cluster, which check_support_proximity (per cap) does not flag.",
+    "Read-only audit per IC supply pin: the nearest capacitor on the same net (one pad on the net, the other on ground) and its distance, worst first (pins with no cap on their net at all first). Supply pins: pin type power_in (board pads, else the project's schematic), else a VCC/VDD/VIN/AVDD/VBAT-like pin name, else a power-like net name. capNearerTo names another IC whose supply pin is nearer that cap: an IC whose only cap sits in another IC's cluster, which check_support_proximity (per cap) does not flag. For an uncovered pin, intendedCaps and suggestedMoves name the caps meant for it (owner by schematic numbering, see check_support_proximity) that sit elsewhere, and placeSupportingParts holds ready place_supporting_parts params ({ic, refs}) per IC.",
     {
       refs: refsParam.optional().describe("Only these ICs (default: every IC)"),
       maxDecapDistanceMm: z
@@ -288,6 +294,18 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
         .optional()
         .describe(
           "Read pin types and names from the project's schematic when the pads lack them (default true)",
+        ),
+      respectCurrentOwner: z
+        .boolean()
+        .optional()
+        .describe(
+          "For suggestedMoves: a shared-rail cap without numbering evidence belongs to the IC nearest it now (default true)",
+        ),
+      ownerByNumbering: z
+        .boolean()
+        .optional()
+        .describe(
+          "Let unambiguous schematic numbering decide which IC a shared-rail decap serves, before position (default true): per net and sheet instance, the one IC numbered in the cap's 1xx block, or the caps numbered in clear runs matched to the ICs in order (+VA C528 C529 | C534 C535 -> U504, U505). It may take a cap from the IC it sits at only when no other cap of its run is in place there. false = position first, as before",
         ),
       ...summaryParams,
     },

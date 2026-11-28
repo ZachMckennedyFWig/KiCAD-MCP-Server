@@ -5,6 +5,9 @@ MCP_ISSUES §2.5 E1-E3 (and principles 1, 4, 5):
 * ``add_copper``      -- batch tracks (polylines) and vias, validated first, all or nothing
 * ``remove_copper``   -- remove tracks/arcs/vias by nets, region, lock state, layer, kind
                          or endpoint proximity
+* ``remove_items``    -- delete tracks, arcs, vias, zones, drawings and footprints by uuid
+                         (or a unique prefix): Code Mode's safe replacement for
+                         ``board.Remove`` (MCP_ISSUES #45)
 * ``unroute``         -- remove routing by nets, region, DRC violations (``fromDrc``) or
                          around boxed-in pads (``nearPads``); locked copper kept by default
 * ``move_components`` -- move/rotate/flip several footprints and report courtyard
@@ -70,6 +73,10 @@ RULE_AREA_FORBIDS = {
 }
 _FORBID_ALIASES = {"zones": "pours", "copper_pour": "pours", "fills": "pours", "track": "tracks"}
 _KINDS = ("track", "arc", "via")
+# remove_items: what can be deleted by uuid, and the shortest prefix accepted.
+REMOVE_ITEM_KINDS = ("track", "arc", "via", "zone", "drawing", "footprint")
+_MIN_UUID_PREFIX = 4
+_DETAILS = ("summary", "items", "full")
 
 
 def _fail(message: str, details: Any = None, **extra: Any) -> Dict[str, Any]:
@@ -742,6 +749,207 @@ class BoardEditCommands:
             extra["hint"] = "locked items were kept; set filter.locked to 'any' to include them"
         return self._remove(items, params, "", extra)
 
+    # ================================================================ remove_items
+
+    def _board_items(self) -> List[Tuple[str, Any]]:
+        """Every board-level item remove_items can delete, as (kind, item)."""
+        board = self.board
+
+        def items(name: str, fallback: str) -> List[Any]:
+            fn = getattr(board, name, None) or getattr(board, fallback, None)
+            try:
+                return list(fn()) if callable(fn) else []
+            except Exception:
+                return []
+
+        out: List[Tuple[str, Any]] = []
+        for t in items("Tracks", "GetTracks"):
+            cls = t.GetClass()
+            out.append(({"PCB_VIA": "via", "PCB_ARC": "arc"}.get(cls, "track"), t))
+        out.extend(("zone", z) for z in items("Zones", "GetZones"))
+        out.extend(("drawing", d) for d in items("Drawings", "GetDrawings"))
+        out.extend(("footprint", f) for f in items("Footprints", "GetFootprints"))
+        return out
+
+    def _describe_item(self, kind: str, item: Any) -> Dict[str, Any]:
+        try:
+            if kind in _KINDS:
+                return self._track_info(item)
+            if kind == "zone":
+                return {"kind": "zone", **self._zone_summary(item)}
+            if kind == "footprint":
+                return {
+                    "uuid": _uuid(item),
+                    "kind": "footprint",
+                    "ref": item.GetReference(),
+                    "at": [round(v, 4) for v in _xy(item.GetPosition())],
+                    "locked": bool(item.IsLocked()),
+                }
+            info: Dict[str, Any] = {"uuid": _uuid(item), "kind": "drawing"}
+            info["type"] = item.GetClass()
+            info["layer"] = self._layer_name(item.GetLayer())
+            return info
+        except Exception as exc:  # describing must never block the delete
+            return {"uuid": _uuid(item), "kind": kind, "describeError": str(exc)}
+
+    def remove_items(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Delete board items by uuid: tracks, arcs, vias, zones, drawings, footprints.
+
+        Each entry of ``uuids`` is a full uuid or a unique prefix of at least four
+        characters (the 8-character ids query_region and the copper reports print). An
+        ambiguous prefix is never guessed. Unless ``allowMissing``, nothing is deleted
+        when any entry is unknown or ambiguous; the reply names them. Locked items are
+        kept unless ``includeLocked``. ``kinds`` limits what may be deleted. Deletion goes
+        through ``delete_board_item`` (BOARD.Delete, ownership stays in KiCad), so later
+        SWIG calls in the worker keep working, unlike ``board.Remove`` (#45).
+
+        Summary first: ``removed: {count, byKind}``, ``notFound``/``ambiguous``/
+        ``skippedLocked``/``wrongKind`` cut to ``limit`` (default 10) with their counts;
+        ``detail: "items"`` adds the first ``limit`` removed items, ``"full"`` every item
+        and every list in full.
+        """
+        err = self._no_board()
+        if err:
+            return err
+        raw = params.get("uuids")
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, list) or not raw:
+            return _fail("uuids must be a non-empty list of uuids or uuid prefixes")
+        kinds = params.get("kinds")
+        if isinstance(kinds, str):
+            kinds = [kinds]
+        if kinds is not None:
+            bad = [k for k in kinds if k not in REMOVE_ITEM_KINDS]
+            if bad:
+                return _fail(
+                    f"Unknown kind(s) {bad}", f"kinds may be {', '.join(REMOVE_ITEM_KINDS)}"
+                )
+        detail = params.get("detail") or "summary"
+        if detail not in _DETAILS:
+            return _fail(f"detail must be one of {', '.join(_DETAILS)}")
+        try:
+            limit = max(0, int(params.get("limit", 10)))
+        except (TypeError, ValueError):
+            limit = 10
+        include_locked = bool(params.get("includeLocked"))
+        allow_missing = bool(params.get("allowMissing"))
+        dry = bool(params.get("dryRun"))
+
+        candidates = self._board_items()
+        by_uuid: Dict[str, Tuple[str, Any]] = {}
+        for kind, item in candidates:
+            u = _uuid(item)
+            if u:
+                by_uuid[u.lower()] = (kind, item)
+
+        chosen: Dict[str, Tuple[str, Any]] = {}
+        not_found: List[str] = []
+        too_short: List[str] = []
+        ambiguous: List[Dict[str, Any]] = []
+        wrong_kind: List[Dict[str, Any]] = []
+        locked: List[Dict[str, Any]] = []
+        for entry in raw:
+            key = str(entry).strip().lower()
+            hit = by_uuid.get(key)
+            if hit is None:
+                if len(key) < _MIN_UUID_PREFIX:
+                    too_short.append(str(entry))
+                    continue
+                matches = [u for u in by_uuid if u.startswith(key)]
+                if len(matches) > 1:
+                    ambiguous.append(
+                        {"uuid": str(entry), "matchCount": len(matches), "matches": matches[:5]}
+                    )
+                    continue
+                if not matches:
+                    not_found.append(str(entry))
+                    continue
+                key = matches[0]
+                hit = by_uuid[key]
+            kind, item = hit
+            if key in chosen:
+                continue  # listed twice (or a prefix and its full uuid)
+            if kinds is not None and kind not in kinds:
+                wrong_kind.append({"uuid": key, "kind": kind})
+                continue
+            try:
+                is_locked = bool(item.IsLocked())
+            except Exception:
+                is_locked = False
+            if is_locked and not include_locked:
+                locked.append({"uuid": key, "kind": kind})
+                continue
+            chosen[key] = hit
+
+        def cut(values: List[Any]) -> List[Any]:
+            return values if detail == "full" else values[:limit]
+
+        problems: Dict[str, Any] = {}
+        if not_found:
+            problems["notFound"] = cut(not_found)
+            problems["notFoundCount"] = len(not_found)
+        if too_short:
+            problems["tooShort"] = cut(too_short)
+        if ambiguous:
+            problems["ambiguous"] = cut(ambiguous)
+            problems["ambiguousCount"] = len(ambiguous)
+        if wrong_kind:
+            problems["wrongKind"] = cut(wrong_kind)
+            problems["wrongKindCount"] = len(wrong_kind)
+        if locked:
+            problems["skippedLocked"] = cut(locked)
+            problems["skippedLockedCount"] = len(locked)
+            problems["hint"] = "locked items were kept; pass includeLocked: true to delete them"
+
+        unresolved = len(not_found) + len(too_short) + len(ambiguous)
+        if unresolved and not allow_missing:
+            return _fail(
+                f"Nothing removed: {unresolved} of {len(raw)} uuid(s) did not name exactly "
+                "one board item",
+                "Unknown uuids are listed in notFound, prefixes matching several items in "
+                f"ambiguous (give more characters), prefixes under {_MIN_UUID_PREFIX} "
+                "characters in tooShort. Fix the list, or pass allowMissing: true to delete "
+                "the items that were found.",
+                requested=len(raw),
+                **problems,
+            )
+
+        infos = [self._describe_item(kind, item) for kind, item in chosen.values()]
+        by_kind: Dict[str, int] = {}
+        for info in infos:
+            by_kind[info["kind"]] = by_kind.get(info["kind"], 0) + 1
+        label = ", ".join(f"{n} {k}{'s' if n != 1 else ''}" for k, n in sorted(by_kind.items()))
+        result: Dict[str, Any] = {
+            "success": True,
+            "dryRun": dry,
+            "message": (
+                f"{'Would remove' if dry else 'Removed'} {len(infos)} of {len(raw)} requested "
+                f"item(s)" + (f" ({label})" if label else "")
+            ),
+            "requested": len(raw),
+            "removed": {"count": len(infos), "byKind": by_kind},
+            **problems,
+        }
+        if detail != "summary":
+            result["items"] = cut(infos)
+            result["itemsTruncated"] = len(result["items"]) < len(infos)
+        if dry or not chosen:
+            return self._commit(result, params, changed=False)
+        baseline = self._drc_baseline(params)
+        doomed = [item for _, item in chosen.values()]
+        chosen.clear()
+        by_uuid.clear()
+        candidates.clear()
+        for item in doomed:
+            delete_board_item(self.board, item)
+        doomed.clear()
+        try:
+            self.board.SetModified()
+        except Exception:
+            pass
+        return self._commit(result, params, changed=True, baseline=baseline)
+
     def unroute(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Remove tracks and vias selected by nets, region, DRC violations or pad proximity.
 
@@ -1240,6 +1448,7 @@ class BoardEditCommands:
 
         parts = []
         problems = 0
+        problem_refs: List[str] = []
         for m in moves:
             fp = m["fp"]
             entry: Dict[str, Any] = {
@@ -1270,7 +1479,14 @@ class BoardEditCommands:
                     or (len(a["keepouts"]) > len(b["keepouts"]))
                 )
                 entry["ok"] = not (a["overlaps"] or a.get("outsideBoard") or a["keepouts"])
-                problems += 1 if new_problem else 0
+                if new_problem:
+                    problems += 1
+                    what = [f"overlaps {', '.join(new_ov)}"] if new_ov else []
+                    if a.get("outsideBoard") and not b.get("outsideBoard"):
+                        what.append("leaves the board")
+                    if len(a["keepouts"]) > len(b["keepouts"]):
+                        what.append("enters a keepout")
+                    problem_refs.append(f"{m['ref']} {' and '.join(what)}")
             parts.append(entry)
 
         dry = bool(params.get("dryRun"))
@@ -1283,6 +1499,7 @@ class BoardEditCommands:
             "message": (
                 f"{'Would move' if dry else ('Rejected moving' if reject else 'Moved')} "
                 f"{len(moves)} footprint(s); {problems} gained a collision"
+                + (f" ({'; '.join(problem_refs[:5])})" if problem_refs else "")
             ),
             "parts": parts,
             "collisionsAdded": problems,

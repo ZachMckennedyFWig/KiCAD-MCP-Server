@@ -958,6 +958,8 @@ class DesignRuleCommands:
                     params,
                     board=self.board if board_in_memory else None,
                 )
+                if board_in_memory:
+                    self._add_via_in_pad(response)
                 if not board_in_memory:
                     response["checkedFile"] = board_file
                     notes.append(
@@ -1206,6 +1208,28 @@ class DesignRuleCommands:
                 entries = entries[: self.SUMMARY_DELTA_ITEMS]
                 delta[key + "Truncated"] = True
             delta[key] = [self._compact_delta_entry(v) for v in entries]
+
+    def _add_via_in_pad(self, response: Dict[str, Any]) -> None:
+        """``summary.viaInPad``: vias inside SMD pads of the loaded board (MCP_ISSUES #48).
+
+        DRC passes a same-net via in a pad silently; the count rides along with every run.
+        Read from the board in memory (one pass over vias and pads); a failure only adds a
+        note.
+        """
+        from utils import via_in_pad
+
+        try:
+            vip = via_in_pad.summary(via_in_pad.scan_board(self.board))
+        except Exception as exc:  # never fail a DRC over this count
+            logger.debug(f"via-in-pad count failed: {exc}")
+            return
+        summary = response.get("summary")
+        if isinstance(summary, dict):
+            summary["viaInPad"] = vip
+        if vip.get("flagged"):
+            response[
+                "message"
+            ] += f"; {vip['flagged']} via(s) in SMD pads ({vip['drillInside']} drill inside)"
 
     @staticmethod
     def _compact_delta_entry(v: Dict[str, Any]) -> Dict[str, Any]:

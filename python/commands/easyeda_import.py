@@ -34,6 +34,12 @@ origin inside the pads (JLC's placement centroid) is kept. Every footprint
 carries an ``EasyEDA Footprint`` property so ``fab_package`` knows it is already
 in JLC orientation.
 
+Pad numbers are made mappable by KiCad symbols (MCP_ISSUES #51, see
+``commands.easyeda_pads``): combined ``A1B12`` pads become stacked pads, mounting
+pads ``MP``/``SH``, and ``symbol: 'Lib:Name'`` renumbers to that symbol's pins.
+Every reply says whether a 3D model was written (``model``: written / none /
+failed / notRequested, MCP_ISSUES #52).
+
 Source attribution: the footprints come from the JLCEDA/EasyEDA official
 library (https://lceda.cn/, https://easyeda.com), which asks users to name it
 as the source; every generated footprint carries that in its description.
@@ -1016,9 +1022,16 @@ def _import_many(
         res = _import_one(dict(params, lcsc=raw), fetch, getter)
         registration = registration or res.get("registration")
         item: Dict[str, Any] = {"lcsc": str(raw), "success": bool(res.get("success"))}
-        for key in ("footprint", "path", "source", "message"):
+        for key in ("footprint", "path", "source", "message", "model", "modelError"):
             if res.get(key):
                 item[key] = res[key]
+        if res.get("pads"):
+            pads = res["pads"]
+            item["pads"] = {
+                k: pads[k]
+                for k in ("method", "mapping", "unmappedPads", "pinsWithoutPad", "stockFootprint")
+                if pads.get(k)
+            }
         if res.get("warnings"):
             item["warnings"] = res["warnings"]
         if res.get("model3d"):
@@ -1026,21 +1039,94 @@ def _import_many(
         results.append(item)
     ok = [r for r in results if r["success"]]
     failed = [r for r in results if not r["success"]]
+    models: Dict[str, int] = {}
+    for r in ok:
+        models[r.get("model", "none")] = models.get(r.get("model", "none"), 0) + 1
+    no_model = [r["lcsc"] for r in ok if r.get("model") == "none"]
+    failed_models = [r["lcsc"] for r in ok if r.get("model") == "failed"]
+    model_bits = []
+    if models.get("written"):
+        model_bits.append(f"{models['written']} written")
+    if no_model:
+        model_bits.append(f"{len(no_model)} none ({', '.join(no_model[:6])})")
+    if failed_models:
+        model_bits.append(f"{len(failed_models)} FAILED ({', '.join(failed_models[:6])})")
+    if models.get("notRequested"):
+        model_bits.append(f"{models['notRequested']} not requested")
     out: Dict[str, Any] = {
         "success": bool(ok),
         "message": (
             f"Imported {len(ok)} of {len(results)} part(s)"
             + (f"; {len(failed)} failed (see results)" if failed else "")
+            + (f"; 3D models: {', '.join(model_bits)}" if model_bits else "")
             + f" in {_now() - started:.0f} s"
         ),
         "imported": len(ok),
         "failed": len(failed),
+        "models": models,
         "results": results,
         "attribution": ATTRIBUTION,
     }
     if registration:
         out["registration"] = registration
     return out
+
+
+def _rename_pads(
+    conv: Converter,
+    result: Dict[str, Any],
+    lcsc: str,
+    params: Dict[str, Any],
+    project_dir: Optional[Path],
+) -> Dict[str, Any]:
+    """Pad numbers KiCad symbols can map (MCP_ISSUES #51, see commands.easyeda_pads):
+    replaces ``conv.pads``; ``{report}`` or ``{error, report}``."""
+    from commands import easyeda_pads as ep
+
+    try:
+        tol = float(params.get("matchTolerance", ep.DEFAULT_MATCH_TOLERANCE))
+    except (TypeError, ValueError):
+        return {"error": "matchTolerance must be a number"}
+    try:
+        planned = ep.plan_pads(
+            conv.pads,
+            result,
+            footprint_name(result, lcsc),
+            rename=params.get("renamePads", True) is not False,
+            symbol=params.get("symbol") or None,
+            pad_map=params.get("padMap"),
+            stock_footprint=params.get("stockFootprint") or None,
+            mount_name=params.get("mountPadName") or None,
+            project_dir=project_dir,
+            tolerance=tol,
+        )
+    except ep.PadMapError as exc:
+        return {"error": str(exc)}
+    if planned.get("error"):
+        return {"error": planned["error"], "report": planned.get("report")}
+    conv.pads = planned["pads"]
+    seen: Dict[str, int] = {}
+    for pad in conv.pads:
+        seen[pad["number"]] = seen.get(pad["number"], 0) + 1
+    conv.duplicate_numbers = sorted(n for n, c in seen.items() if c > 1 and n)
+    report = planned.get("report") or {}
+    notes: List[str] = []
+    if report.get("pinsWithoutPad"):
+        notes.append(
+            f"pins of {report.get('symbol')} with no pad: "
+            + ", ".join(report["pinsWithoutPad"][:12])
+        )
+    if report.get("padsNotInSymbol"):
+        notes.append(
+            f"pads that are not pins of {report.get('symbol')} (left unconnected): "
+            + ", ".join(report["padsNotInSymbol"][:12])
+        )
+    if report.get("nameDifferences"):
+        notes.append(
+            f"{len(report['nameDifferences'])} pin name(s) differ between EasyEDA and "
+            f"{report.get('symbol')} (pads.nameDifferences): check it is the right symbol"
+        )
+    return {"report": report, "warnings": notes}
 
 
 def _import_one(
@@ -1058,6 +1144,15 @@ def _import_one(
         conv, origin_info, warnings = convert(data_str)
         if not conv.pads:
             raise EasyEdaError(f"{lcsc}: EasyEDA footprint has no pads")
+        pad_info = _rename_pads(conv, result, lcsc, params, project_dir)
+        if pad_info.get("error"):
+            return {
+                "success": False,
+                "message": pad_info["error"],
+                "footprint": f"{nickname}:{name}",
+                "pads": pad_info.get("report"),
+            }
+        warnings += pad_info.get("warnings") or []
         out_file = pretty / f"{name}.kicad_mod"
         if out_file.exists() and not params.get("overwrite", False):
             return {
@@ -1067,21 +1162,24 @@ def _import_one(
             }
         model_ref = None
         model_info: Optional[Dict[str, Any]] = None
-        if params.get("model3d"):
-            if conv.model is None:
-                warnings.append("EasyEDA has no 3D model for this footprint")
-            else:
-                model_file: Optional[Path] = pretty.with_suffix(".3dshapes") / f"{name}.step"
-                try:
-                    download_step(
-                        conv.model["uuid"], model_file, getter, bool(params.get("refresh"))
-                    )
-                except EasyEdaError as exc:
-                    warnings.append(f"3D model not downloaded: {exc}")
-                    model_file = None
-                if model_file is not None:
-                    model_ref = _model_reference(model_file, project_dir)
-                    model_info = {"path": str(model_file), "reference": model_ref}
+        # 3D model status (MCP_ISSUES #52): written / none / failed / notRequested.
+        model_status = "notRequested" if conv.model is not None else "none"
+        model_error: Optional[str] = None
+        if params.get("model3d") and conv.model is not None:
+            model_file: Optional[Path] = pretty.with_suffix(".3dshapes") / f"{name}.step"
+            try:
+                download_step(conv.model["uuid"], model_file, getter, bool(params.get("refresh")))
+            except (EasyEdaError, OSError) as exc:
+                model_error = str(exc)
+                warnings.append(f"3D model not downloaded: {exc}")
+                model_file = None
+                model_status = "failed"
+            if model_file is not None:
+                model_ref = _model_reference(model_file, project_dir)
+                model_info = {"path": str(model_file), "reference": model_ref}
+                model_status = "written"
+        elif params.get("model3d"):
+            warnings.append("EasyEDA has no 3D model for this part: the footprint has none")
         title = str((result.get("title") or "")).replace('"', "'")
         text, summary = render_footprint(
             conv,
@@ -1126,21 +1224,35 @@ def _import_one(
         except Exception as exc:  # pragma: no cover - defensive
             warnings.append(f"library not registered: {exc}")
 
+    model_text = {
+        "written": "3D model written",
+        "none": "no 3D model (EasyEDA has none for this part)",
+        "failed": f"3D model FAILED ({model_error})",
+        "notRequested": "3D model available (pass model3d=true)",
+    }[model_status]
+    report = pad_info.get("report") or {}
+    renamed = report.get("mapping") or {}
     out: Dict[str, Any] = {
         "success": True,
         "message": (
             f"Wrote {nickname}:{name} ({summary['pads']} pads"
             + (f", {summary['polygonPads']} polygon" if summary["polygonPads"] else "")
             + (f", {summary['slots']} slots" if summary["slots"] else "")
-            + f") from {source}"
+            + f") from {source}; {model_text}"
+            + (f"; {len(renamed)} pad number(s) renamed" if renamed else "")
         ),
         "footprint": f"{nickname}:{name}",
         "path": str(out_file),
         "source": source,
+        "model": model_status,
         "summary": summary,
         "attribution": ATTRIBUTION,
         "origin": origin_info,
     }
+    if model_error:
+        out["modelError"] = model_error
+    if report and (renamed or report.get("symbol") or report.get("method") != "default"):
+        out["pads"] = report
     if model_info:
         out["model3d"] = model_info
     if registration:

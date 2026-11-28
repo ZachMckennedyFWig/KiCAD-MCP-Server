@@ -45,7 +45,10 @@ def resolve_project_files(
     """Find the .kicad_pro, root .kicad_sch and .kicad_pcb of a project.
 
     ``project_path`` may be a .kicad_pro/.kicad_sch/.kicad_pcb file or a
-    directory; otherwise the loaded board's path is used.
+    directory; otherwise ``board_path`` anchors the search. An explicit
+    ``board_path`` is always the board, even when ``project_path`` names a
+    project with a board of its own (a panel of the design, MCP_ISSUES #49):
+    the project and schematic still come from ``project_path``.
     """
     pro = sch = pcb = None
     anchor = project_path or board_path
@@ -78,8 +81,8 @@ def resolve_project_files(
             sch = stem + ".kicad_sch"
         if not pcb and os.path.isfile(stem + ".kicad_pcb"):
             pcb = stem + ".kicad_pcb"
-    if board_path and not pcb:
-        pcb = board_path
+    if board_path:
+        pcb = os.path.abspath(os.path.expanduser(str(board_path)))
     return {"project": pro, "schematic": sch, "board": pcb}
 
 

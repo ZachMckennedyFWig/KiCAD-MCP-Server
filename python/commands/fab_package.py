@@ -4,7 +4,13 @@
 ``jlc_export.py``. In one call it produces, under ``outputDir``:
 
 * ``gerbers/`` -- Gerbers (+ job file), Excellon drill files with separate
-  PTH/NPTH and Gerber X2 drill maps, and ``<board>_gerbers_JLCPCB.zip``;
+  PTH/NPTH and Gerber X2 drill maps, and ``<board>_gerbers_JLCPCB.zip``.
+  Each run plots into a fresh staging folder, removes from ``gerbers/`` the
+  files earlier runs of this tool wrote there (listed in
+  ``gerbers/.fab_package_files.json``, plus the board's own ``<board>-*``
+  plot files), then moves its own files in. The zip and ``counts`` hold only
+  this run's files; anything else left in ``gerbers/`` is named in a warning,
+  never zipped (MCP_ISSUES #50);
 * ``<board>_BOM_JLCPCB.csv`` -- Comment, Designator, Footprint, LCSC Part #;
   one row per LCSC number (JLC's matcher keys on it);
 * ``<board>_CPL_JLCPCB.csv`` -- Designator, Mid X, Mid Y, Layer, Rotation,
@@ -23,6 +29,15 @@ The design files are only read (the project's ``.kicad_mcp.json`` settings are
 the one file written next to them). Exports plot the zone fills saved in the
 board, and DRC checks those same saved fills (no refill), so the report
 describes exactly what is being sent to the fab.
+
+An explicit ``boardPath`` is always the board that is packaged, also when
+``projectPath`` names a project with a board of its own (a panel of the
+design, MCP_ISSUES #49); the schematic still comes from ``schematicPath`` or
+the project. The reply's message starts with the board's file name.
+
+Vias inside SMD pads (``utils.via_in_pad``, MCP_ISSUES #48) are counted
+(``counts.viaInPad``, ``checks.viaInPad``) and warned about; they are not a
+blocker.
 """
 
 from __future__ import annotations
@@ -33,6 +48,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -72,6 +88,8 @@ DEFAULT_ROTATION_TABLE: List[Tuple[str, float]] = [
 ]
 
 _GERBER_EXT = re.compile(r"\.(g[a-z0-9]{1,3}|gbrjob|drl|gbr)$", re.I)
+#: The files the last run wrote into ``gerbers/`` (removed by the next run, #50).
+GERBER_MANIFEST = ".fab_package_files.json"
 _DEFAULT_TIMEOUT = 600
 
 
@@ -954,17 +972,77 @@ def _standard_only_warning(items: List[Dict[str, Any]]) -> str:
     )
 
 
+def _manifest_names(gerber_dir: Path) -> List[str]:
+    try:
+        data = json.loads((gerber_dir / GERBER_MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    names = data.get("files") if isinstance(data, dict) else None
+    return [str(n) for n in names if isinstance(n, str)] if isinstance(names, list) else []
+
+
+def replace_gerbers(stage: Path, gerber_dir: Path, stem: str) -> Tuple[List[Path], List[str]]:
+    """Move this run's plot files from ``stage`` into ``gerber_dir`` (MCP_ISSUES #50).
+
+    Removed first: the files the previous run listed in the manifest, and the board's own
+    ``<stem>-*`` plot files (runs before the manifest existed). Nothing else is deleted.
+    Returns (this run's files in ``gerber_dir``, names of the other files left there).
+    """
+    produced = sorted(p for p in stage.iterdir() if p.is_file())
+    names = {p.name for p in produced}
+    for name in set(_manifest_names(gerber_dir)) | names:
+        old = gerber_dir / Path(name).name
+        if old.is_file():
+            old.unlink()
+    for old in gerber_dir.iterdir():
+        if old.is_file() and old.name.startswith(stem + "-") and _GERBER_EXT.search(old.name):
+            old.unlink()
+    moved = []
+    for p in produced:
+        dest = gerber_dir / p.name
+        os.replace(p, dest)
+        moved.append(dest)
+    manifest = {"board": stem, "files": [p.name for p in moved]}
+    tmp = gerber_dir / (GERBER_MANIFEST + ".tmp")
+    tmp.write_bytes(json.dumps(manifest, indent=1).encode("utf-8"))
+    os.replace(tmp, gerber_dir / GERBER_MANIFEST)
+    foreign = sorted(
+        p.name
+        for p in gerber_dir.iterdir()
+        if p.is_file() and p.name not in names and p.name != GERBER_MANIFEST
+    )
+    return moved, foreign
+
+
+def via_in_pad_check(board: Path) -> Dict[str, Any]:
+    """Vias in SMD pads of the board file (``utils.via_in_pad``): counts plus a warning."""
+    from utils import via_in_pad
+
+    try:
+        res = via_in_pad.summary(via_in_pad.scan_board_file(str(board)))
+    except Exception as exc:  # pcbnew unavailable or the board unreadable: report, go on
+        return {"error": f"via-in-pad check skipped: {exc}"}
+    text = via_in_pad.warning_text(res)
+    if text:
+        res["warning"] = text
+    return res
+
+
 def _resolve_inputs(params: Dict[str, Any]) -> Tuple[Path, Optional[Path], Optional[str]]:
+    """(board, root schematic, .kicad_pro). An explicit ``boardPath`` always wins over the
+    project's own board (#49); the schematic comes from ``schematicPath`` or the project."""
     from commands.project_status import resolve_project_files
 
     board = params.get("boardPath")
     anchor = params.get("projectPath") or board or params.get("schematicPath")
     if not anchor:
         raise ValueError("boardPath or projectPath is required")
-    files = resolve_project_files(str(anchor), board)
+    files = resolve_project_files(str(anchor), str(board) if board else None)
     pcb = files.get("board")
     if not pcb or not os.path.isfile(pcb):
-        raise FileNotFoundError(f"Board not found for {anchor}")
+        raise FileNotFoundError(
+            f"Board not found: {pcb}" if pcb else f"Board not found for {anchor}"
+        )
     sch = params.get("schematicPath") or files.get("schematic")
     root = None
     if sch and os.path.isfile(sch):
@@ -1015,16 +1093,13 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
     stem = board.stem
     warnings: List[str] = []
     files: Dict[str, Any] = {}
-
-    # Stale outputs of an earlier run would otherwise end up in the zip.
-    for old in gerber_dir.iterdir():
-        if old.is_file() and old.name.startswith(stem + "-") and _GERBER_EXT.search(old.name):
-            old.unlink()
+    # This run plots into a fresh folder; gerbers/ gets only its files (#50).
+    stage = Path(tempfile.mkdtemp(prefix=".fab_plot_", dir=str(out)))
 
     try:
         # 1. Gerbers
         board_text = board.read_text(encoding="utf-8", errors="replace")
-        cmd = [cli, "pcb", "export", "gerbers", "--output", str(gerber_dir)]
+        cmd = [cli, "pcb", "export", "gerbers", "--output", str(stage)]
         if opts.get("useBoardPlotParams"):
             cmd.append("--board-plot-params")
         else:
@@ -1051,7 +1126,7 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
                 "export",
                 "drill",
                 "--output",
-                str(gerber_dir) + os.sep,
+                str(stage) + os.sep,
                 "--format",
                 "excellon",
                 "--excellon-units",
@@ -1066,9 +1141,16 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
         )
         if proc.returncode != 0:
             return {"success": False, "message": _cli_error("Drill export", proc)}
-        fab_files = sorted(p for p in gerber_dir.iterdir() if p.is_file())
+        fab_files, foreign = replace_gerbers(stage, gerber_dir, stem)
         files["gerberDir"] = str(gerber_dir)
         files["gerberFiles"] = [p.name for p in fab_files]
+        if foreign:
+            warnings.append(
+                f"{gerber_dir} also holds {len(foreign)} file(s) this run did not plot "
+                f"(not zipped or counted): {', '.join(foreign[:6])}"
+                + (" ..." if len(foreign) > 6 else "")
+                + ". Delete them before sending that folder to a fab."
+            )
         if make_zip:
             zip_path = out / f"{stem}_gerbers_JLCPCB.zip"
             tmp_zip = zip_path.with_name(zip_path.name + ".tmp")
@@ -1163,16 +1245,26 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
                 except Exception as exc:  # pragma: no cover - reported, not fatal
                     checks["connectivity"] = [{"error": str(exc)}]
                 checks["parity"] = parity(root_sch, board, mechanical)
+        # 7. Vias in SMD pads (#48): a warning, not a blocker
+        vip = via_in_pad_check(board)
+        checks["viaInPad"] = vip
+        if vip.get("warning"):
+            warnings.append(vip["warning"])
     except subprocess.TimeoutExpired as exc:
         return {"success": False, "message": f"kicad-cli timed out after {exc.timeout}s"}
     except (RuntimeError, OSError, ET.ParseError) as exc:
         return {"success": False, "message": str(exc)}
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
     blockers = _blockers(plan, checks, fees)
     counts = {
         "gerberFiles": sum(1 for f in files.get("gerberFiles", []) if not f.endswith(".drl")),
         "drillFiles": sum(1 for f in files.get("gerberFiles", []) if f.endswith(".drl")),
     }
+    vip_check = checks.get("viaInPad")
+    if isinstance(vip_check, dict) and "flagged" in vip_check:
+        counts["viaInPad"] = vip_check["flagged"]
     if plan is not None:
         counts.update(
             bomLines=len(plan["groups"]),
@@ -1236,7 +1328,8 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
         t = fees["totals"]
         fee_txt = f"; loading fee ${t['loadingFee']:.2f} ({t['extendedLines']} extended)"
     message = (
-        f"Fab package in {out}: {counts['gerberFiles']} Gerber + {counts['drillFiles']} drill file(s)"
+        f"Fab package for {board.name} in {out}: {counts['gerberFiles']} Gerber + "
+        f"{counts['drillFiles']} drill file(s)"
         + (
             f", BOM {counts['bomLines']} line(s) / {counts['assembledParts']} part(s), "
             f"CPL {counts['cplRows']} row(s), hand-solder {counts['handSolderLines']} line(s)"
@@ -1244,6 +1337,7 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
             else ""
         )
         + fee_txt
+        + (f"; {counts['viaInPad']} via(s) in SMD pads" if counts.get("viaInPad") else "")
         + ("; READY" if not blockers else f"; {len(blockers)} blocker(s)")
         + f" ({time.time() - started:.0f}s)"
     )

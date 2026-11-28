@@ -324,3 +324,128 @@ def test_flat_design_goes_on_the_root_sheet(tmp_path):
     # placed below the existing symbol
     y = float(re.search(r'\(lib_id "Device:R"\) \(at [\d.]+ ([\d.]+)', text).group(1))
     assert y > 50.8
+
+
+# --------------------------------------------------------------------------- sheetDir
+
+
+@pytest.mark.unit
+def test_sheet_dir_normalisation():
+    from commands.design_file import normalize_sheet_dir
+
+    assert normalize_sheet_dir(None) is None and normalize_sheet_dir("") is None
+    assert normalize_sheet_dir(".") is None
+    assert normalize_sheet_dir("sch") == "sch"
+    assert normalize_sheet_dir(r"sch\v2/") == "sch/v2"
+    for bad in ("/abs", "C:/x", r"C:\x", r"\abs", "../out", "sch/../../x"):
+        with pytest.raises(DesignError):
+            normalize_sheet_dir(bad)
+    sheets = normalize_design(dict(DESIGN, sheets=dict(DESIGN["sheets"])), "proj", "sch")
+    assert [s["file"] for s in sheets] == ["sch/power.kicad_sch", "sch/logic.kicad_sch"]
+    custom = normalize_design(
+        {"sheets": [{"name": "a", "file": "A.kicad_sch", "components": []},
+                    {"name": "b", "file": "other/B.kicad_sch", "components": []}]},
+        "proj",
+        "sch",
+    )  # fmt: skip
+    assert [s["file"] for s in custom] == ["sch/A.kicad_sch", "other/B.kicad_sch"]
+
+
+def _sym_uuids(path: Path) -> set:
+    return set(
+        re.findall(r"\(symbol \(lib_id[^\n]*\n[^\n]*\n\s*\(uuid ([0-9a-f-]{36})", path.read_text())
+    )
+
+
+@pytest.mark.unit
+def test_sheet_dir_writes_subfolder_and_reruns_in_place(tmp_path):
+    root, r = _apply(tmp_path, sheetDir="sch")
+    assert r["success"], r
+    assert r["sheetDir"] == "sch"
+    assert sorted(s["file"] for s in r["sheets"]) == ["sch/logic.kicad_sch", "sch/power.kicad_sch"]
+    assert (tmp_path / "sch" / "power.kicad_sch").is_file()
+    assert (
+        not (tmp_path / "power.kicad_sch").exists() and not (tmp_path / "logic.kicad_sch").exists()
+    )
+    root_text = root.read_text(encoding="utf-8")
+    assert '"Sheetfile" "sch/logic.kicad_sch"' in root_text
+    assert "\\" not in re.search(r'"Sheetfile" "([^"]*)"', root_text).group(1)
+    root_uuid = re.search(r"\(uuid ([0-9a-f-]{36})\)", root_text).group(1)
+    logic = tmp_path / "sch" / "logic.kicad_sch"
+    assert f'(path "/{root_uuid}/' in logic.read_text()
+    uuids = _sym_uuids(logic)
+    # re-run: same files updated in place, nothing added to the root
+    again = DesignFileCommands().apply_design_file(
+        {"path": str(tmp_path / "design.json"), "schematicPath": str(root), "assert": False,
+         "sheetDir": "sch"}
+    )  # fmt: skip
+    assert again["success"] and again["sheetsAddedToRoot"] == 0 and again["componentsPlaced"] == 0
+    assert again["skippedExisting"] == r["componentsPlaced"]
+    replaced = DesignFileCommands().apply_design_file(
+        {"path": str(tmp_path / "design.json"), "schematicPath": str(root), "assert": False,
+         "sheetDir": "sch", "mode": "replace"}
+    )  # fmt: skip
+    assert replaced["sheetsAddedToRoot"] == 0 and _sym_uuids(logic) == uuids
+    assert root.read_text(encoding="utf-8").count("(sheet (at") == 2
+    backup = Path(replaced["backupDir"])
+    assert (backup / "sch" / "logic.kicad_sch").is_file()  # relative layout kept
+
+
+@pytest.mark.unit
+def test_sheet_dir_moves_sheets_of_an_earlier_flat_run(tmp_path):
+    root, first = _apply(tmp_path)
+    logic_old = tmp_path / "logic.kicad_sch"
+    uuids = _sym_uuids(logic_old)
+    sheet_uuids = re.findall(
+        r"\(sheet \(at[^\n]*\n[^\n]*\n\s*\(uuid ([0-9a-f-]{36})", root.read_text()
+    )
+    r = DesignFileCommands().apply_design_file(
+        {"path": str(tmp_path / "design.json"), "schematicPath": str(root), "assert": False,
+         "sheetDir": "sch"}
+    )  # fmt: skip
+    assert r["success"], r
+    assert sorted(m["to"] for m in r["movedSheets"]) == [
+        "sch/logic.kicad_sch",
+        "sch/power.kicad_sch",
+    ]
+    assert r["sheetsAddedToRoot"] == 0 and r["componentsPlaced"] == 0
+    assert not logic_old.exists() and not (tmp_path / "power.kicad_sch").exists()
+    logic_new = tmp_path / "sch" / "logic.kicad_sch"
+    assert _sym_uuids(logic_new) == uuids
+    text = root.read_text(encoding="utf-8")
+    assert text.count("(sheet (at") == 2 and '"Sheetfile" "sch/power.kicad_sch"' in text
+    assert re.findall(r"\(sheet \(at[^\n]*\n[^\n]*\n\s*\(uuid ([0-9a-f-]{36})", text) == sheet_uuids
+    assert (Path(r["backupDir"]) / "logic.kicad_sch").is_file()
+
+
+def _hidden_run(args):
+    import subprocess
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(
+        args, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL,
+        creationflags=flags,
+    )  # fmt: skip
+
+
+@needs_cli
+def test_sheet_dir_netlist_and_erc_with_kicad_cli(tmp_path):
+    flat_dir, sub_dir = tmp_path / "flat", tmp_path / "sub"
+    for d in (flat_dir, sub_dir):
+        d.mkdir()
+    _, flat = _apply(flat_dir, **{"assert": True})
+    root, sub = _apply(sub_dir, **{"assert": True, "sheetDir": "sch"})
+    assert sub["connectivity"]["passed"] is True, sub["connectivity"]
+    assert sub["connectivity"]["checkedPins"] == flat["connectivity"]["checkedPins"]
+    cli = resolve_kicad_cli()
+    reports = {}
+    for name, sch in (("flat", flat_dir / "proj.kicad_sch"), ("sub", root)):
+        out = tmp_path / f"{name}.json"
+        _hidden_run([cli, "sch", "erc", "--format", "json", "--output", str(out), str(sch)])
+        data = json.loads(out.read_text(encoding="utf-8"))
+        sheets = data.get("sheets") or []
+        kinds = sorted(v.get("type", "") for s in sheets for v in s.get("violations", []))
+        reports[name] = (sorted(s.get("path", "") for s in sheets), kinds)
+    # same hierarchy (root + 2 sheets) and the same findings as the flat layout
+    assert len(reports["sub"][0]) == 3
+    assert reports["sub"] == reports["flat"]

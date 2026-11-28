@@ -286,3 +286,61 @@ def test_attach_lcsc_models_reports_failures(tmp_path):
     assert item["status"] == "failed" and "not a STEP" in item["error"]
     assert not m3.attach_lcsc_models({})["success"]
     assert math.isfinite(m3.match_pads(_header_pads(), _header_pads())["residual"])
+
+
+# --------------------------------------------------------------------------- #
+# MCP_ISSUES #51/#52: parts without a model, renumbered imported footprints
+# --------------------------------------------------------------------------- #
+
+FIXTURES = Path(__file__).parent / "fixtures" / "easyeda"
+
+
+def _fixture_fetch(lcsc, refresh=False):
+    data = json.loads((FIXTURES / f"{lcsc}.json").read_text(encoding="utf-8"))
+    return ee.validate_payload(data, lcsc), "fixture"
+
+
+def test_attach_lcsc_models_part_without_model_is_skipped_not_failed(tmp_path):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "proj.kicad_pro").write_text("{}", encoding="utf-8")
+    imp = ee.import_lcsc_footprint(
+        {"lcsc": "C19271988", "projectPath": str(proj)}, fetch=_fixture_fetch
+    )
+    assert imp["model"] == "none"
+    res = m3.attach_lcsc_models(
+        {"footprintPath": imp["path"]}, fetch=_fixture_fetch, getter=lambda u: STEP
+    )
+    (item,) = res["results"]
+    assert item["model"] == "none" and item["status"].startswith("skipped: EasyEDA has no")
+    assert res["counts"]["noModel"] == 1 and res["counts"]["failed"] == 0
+    assert "1 with no EasyEDA 3D model: C19271988" in res["message"]
+
+
+def test_attach_lcsc_models_matches_renumbered_import_by_position(tmp_path, monkeypatch):
+    """A switch imported with symbol pins (1-4 -> 1,1,2,2) no longer matches EasyEDA's
+    numbers; its EasyEDA marker lets the pads match by position."""
+    from commands import easyeda_pads as ep
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "proj.kicad_pro").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(ep, "_footprint_index", lambda project_dir: [])
+    imp = ee.import_lcsc_footprint(
+        {
+            "lcsc": "C318884",
+            "projectPath": str(proj),
+            "padMap": {"1": "1", "2": "1", "3": "2", "4": "2"},
+        },
+        fetch=_fixture_fetch,
+    )
+    assert imp["success"], imp
+    res = m3.attach_lcsc_models(
+        {"footprintPath": imp["path"], "projectPath": str(proj)},
+        fetch=_fixture_fetch,
+        getter=lambda u: STEP,
+    )
+    (item,) = res["results"]
+    assert item["status"] == "attached", item
+    assert item["model"] == "written" and item["match"]["method"] == "position"
+    assert item["match"]["theta"] == 0.0

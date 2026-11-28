@@ -37,6 +37,17 @@ reloads) keep running with a warning.
 Safety. The program has the full power of the worker process (pcbnew, the file
 system), like ``run_pcbnew_script``. It is refused unless the server runs in write
 mode (``KICAD_MCP_OPERATING_MODE``).
+
+``board.Remove(item)`` (MCP_ISSUES #45). KiCad's ``BOARD_ITEM_CONTAINER.Remove`` hands
+the item's ownership to Python; once the program drops its reference Python frees an
+object KiCad still points at, and from then on pcbnew hands back bare ``SwigPyObject``s
+for the rest of the process. While a program runs, ``Remove`` is replaced on the class
+(:class:`_RemoveGuard`) by a detach that leaves ownership in C++ (``RemoveNative``), so
+a program that removes items, re-adds them or drops them never corrupts the worker; the
+reply says how many items went through it and points at ``kicad.remove_items``. Commands
+the program calls run with KiCad's own ``Remove``. A nested command whose reply shows a
+bare proxy stops the program (:class:`WorkerBroken`): the worker is restarted after the
+reply (``utils/worker_health.py``).
 """
 
 from __future__ import annotations
@@ -382,6 +393,7 @@ kicad_execute runs a Python program in the KiCad worker:
   board (live pcbnew BOARD), pcbnew, mm(1.5) -> nm, to_mm(nm), footprint("U1"), save()
   print(...) is returned (trimmed); `result = ...` or a final expression is returned as JSON.
   kicad.wait(jobId) waits for a background job; kicad.search("query") finds operations.
+Delete with kicad.remove_items(uuids), not board.Remove (#45); stuck worker: restart_worker.
 Keyword-named params take a trailing underscore (from_). Board edits are saved once at the end
 (save=false keeps them in memory) and before DRC/exports/renders/reloads. With save=false, DRC,
 kicad-cli exports, fab_package and autoroute refuse to run on the stale file: pass saveFirst=True
@@ -562,6 +574,66 @@ class ExecutionTimeout(BaseException):
     swallow it; reported as TimeoutError."""
 
 
+class WorkerBroken(BaseException):
+    """A command the program called showed that the worker's SWIG state is corrupted
+    (MCP_ISSUES #45). A BaseException so the program cannot carry on calling commands
+    in a damaged process; the worker is restarted after the reply."""
+
+
+class _RemoveGuard:
+    """While a program runs, ``BOARD_ITEM_CONTAINER.Remove`` detaches without handing
+    the item to Python (see the module docstring, MCP_ISSUES #45).
+
+    KiCad's own ``Remove`` is ``RemoveNative(item)`` followed by ``item.thisown = 1``; the
+    replacement calls only ``RemoveNative``, so the C++ object stays owned by KiCad (a
+    detached item that is never re-added is leaked, never freed under KiCad's feet).
+    ``board.Add(item)`` still re-adds it. ``pause()`` restores KiCad's behaviour for the
+    commands a program calls (their own transactions detach and re-add on purpose).
+    """
+
+    def __init__(self) -> None:
+        self.cls: Any = None
+        self.original: Any = None
+        self.paused_depth = 0
+        self.count = 0
+
+    def install(self) -> "_RemoveGuard":
+        pcbnew_module = sys.modules.get("pcbnew")
+        cls = getattr(pcbnew_module, "BOARD_ITEM_CONTAINER", None) if pcbnew_module else None
+        if self.cls is not None or not isinstance(cls, type) or "Remove" not in vars(cls):
+            return self  # the pcbnew stub, or a build without the Python-level wrapper
+        original = vars(cls)["Remove"]
+        guard = self
+
+        def Remove(container: Any, item: Any, *args: Any) -> Any:  # noqa: N802 - pcbnew name
+            native = getattr(container, "RemoveNative", None)
+            if guard.paused_depth or not callable(native):
+                return original(container, item, *args)
+            guard.count += 1
+            return native(item, *args)
+
+        Remove.__doc__ = (
+            "Detach item from this container; ownership stays in KiCad (kicad_execute: "
+            "KiCad's Remove hands the item to Python and corrupts the worker, #45). "
+            "Delete items with kicad.remove_items(uuids=[...])."
+        )
+        self.cls = cls
+        self.original = original
+        cls.Remove = Remove
+        return self
+
+    def uninstall(self) -> None:
+        if self.cls is not None:
+            self.cls.Remove = self.original
+            self.cls = None
+
+    def pause(self) -> None:
+        self.paused_depth += 1
+
+    def resume(self) -> None:
+        self.paused_depth = max(0, self.paused_depth - 1)
+
+
 class KicadImage:
     """An image collected for the reply (base64 data + MIME type)."""
 
@@ -680,6 +752,12 @@ class KicadNamespace:
         if name.startswith("__"):
             raise AttributeError(name)
         run: _Run = object.__getattribute__(self, "_run")
+        if name == "restart_worker":
+            raise KicadToolError(
+                name,
+                "is a tool of the MCP server, not a worker operation: restarting the worker "
+                "would end this program. Call the restart_worker tool directly.",
+            )
         tool = run.catalog.get(name)
         if tool is None:
             hint = run.catalog.suggestions(name)
@@ -786,6 +864,7 @@ class _Run:
         self.baseline: Optional[Tuple[int, Optional[str]]] = None  # (id(board), fingerprint)
         self.namespace: Dict[str, Any] = {}
         self.real_save: Callable[[], Dict[str, Any]] = self.iface._auto_save_board
+        self.remove_guard = _RemoveGuard()
 
     # -- deadline ---------------------------------------------------------- #
 
@@ -1033,9 +1112,11 @@ class _Run:
 
         previous = sys.gettrace()
         sys.settrace(None)  # nested commands run untraced (and at full speed)
+        self.remove_guard.pause()  # commands detach and re-add items on purpose
         try:
             result = self.iface.handle_command(name, args)
         finally:
+            self.remove_guard.resume()
             sys.settrace(previous)
 
         self.calls += 1
@@ -1055,6 +1136,13 @@ class _Run:
             self.take_baseline()
         result = _strip_private(result)
         self.collect_images(result, images)
+        broken = self.broken_reason(result)
+        if broken:
+            raise WorkerBroken(
+                f"{name} showed that the KiCad worker's SWIG state is corrupted ({broken}); "
+                "the program was stopped so it does not keep editing in a damaged process. "
+                "The worker is restarted after this reply and the board re-opened from disk"
+            )
         if check and not ok:
             message = str(result.get("message") or "failed")
             details = result.get("errorDetails")
@@ -1062,6 +1150,19 @@ class _Run:
                 message += f" ({str(details).strip().splitlines()[0][:300]})"
             raise KicadToolError(name, message, result)
         return result
+
+    def broken_reason(self, result: Dict[str, Any]) -> Optional[str]:
+        """Why the worker can no longer be used, if a command just showed it."""
+        from utils.worker_health import SWIG_SYMPTOM, restart_reason
+
+        reason = restart_reason(self.iface)
+        if reason:
+            return reason
+        if result.get("success", True) is not False:
+            return None
+        text = " ".join(str(result.get(k) or "") for k in ("message", "errorDetails"))
+        match = SWIG_SYMPTOM.search(text)
+        return match.group(0) if match else None
 
     def wait(self, job_id: str, timeout: float) -> Dict[str, Any]:
         self.check_deadline()
@@ -1199,6 +1300,8 @@ def _uses_board(tree: ast.AST) -> bool:
 def _error_info(exc: BaseException, code_lines: List[str]) -> Dict[str, Any]:
     if isinstance(exc, ExecutionTimeout):
         return {"type": "TimeoutError", "message": str(exc)}
+    if isinstance(exc, WorkerBroken):
+        return {"type": "WorkerBroken", "message": str(exc)}
     if isinstance(exc, SyntaxError) and exc.filename == CODE_FILENAME:
         source = (exc.text or "").rstrip()
         found: Dict[str, Any] = {
@@ -1288,6 +1391,7 @@ class CodeModeCommands:
         snapshot_patch = _SnapshotDedup.install(self.iface)
         previous_trace = sys.gettrace()
         try:
+            run.remove_guard.install()
             self.iface._auto_save_board = run.deferred_save
             try:
                 tree = ast.parse(code, CODE_FILENAME)
@@ -1309,6 +1413,7 @@ class CodeModeCommands:
                         has_value = value is not None
                 finally:
                     sys.settrace(previous_trace)
+                    run.remove_guard.uninstall()
                 if "result" in ns:
                     value = ns["result"]
                     has_value = True
@@ -1336,6 +1441,7 @@ class CodeModeCommands:
                 )
         finally:
             sys.settrace(previous_trace)
+            run.remove_guard.uninstall()
             if had_instance_saver:
                 self.iface._auto_save_board = previous_saver
             else:
@@ -1389,6 +1495,13 @@ class CodeModeCommands:
             reply["stdout"] = _trim(stdout, run.max_chars)
         if run.images:
             reply["images"] = [{"data": i.data, "mimeType": i.mime} for i in run.images]
+        if run.remove_guard.count:
+            run.warnings.append(
+                f"board.Remove() detached {run.remove_guard.count} item(s) with their "
+                "ownership left in KiCad: KiCad's own Remove hands the item to Python, which "
+                "frees it and corrupts the worker (MCP_ISSUES #45). Delete items with "
+                "kicad.remove_items(uuids=[...]) instead."
+            )
         if run.images_dropped:
             run.warnings.append(
                 f"{run.images_dropped} image(s) not returned (maxImages={run.max_images})"

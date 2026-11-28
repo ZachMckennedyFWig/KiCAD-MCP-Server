@@ -185,6 +185,7 @@ export const MEDIUM_COMMANDS = [
   "assign_lcsc",
   "suggest_divider",
   "import_lcsc_footprint",
+  "import_lcsc_symbol",
   "check_3d_models",
   "datasheet_find",
   "datasheet_page",
@@ -202,6 +203,8 @@ export const MEDIUM_COMMANDS = [
   "merge_routes",
   "escape_audit",
   "check_decap_orientation",
+  // via_in_pad: one pass over every via and SMD pad.
+  "via_in_pad",
   // Per-slot clearance searches over several segments and nets.
   "tune_length",
   "job_apply",
@@ -257,6 +260,9 @@ export const SCRIPT_OVERHEAD_MS = 60_000;
 
 /** Default `maxSeconds` of route_connection / route_diff_pair (python/commands/astar_router.py). */
 export const ASTAR_DEFAULT_MAX_SECONDS = 60;
+
+/** Default `maxTotalSeconds` of fix_via_in_pad (python/commands/via_in_pad.py). */
+export const FIX_VIA_IN_PAD_DEFAULT_SECONDS = 540;
 
 /** Default `maxSeconds` of route_nets (python/commands/route_nets.py). */
 export const ROUTE_NETS_DEFAULT_MAX_SECONDS = 120;
@@ -323,7 +329,11 @@ function policyTimeout(command: string, params: unknown, env: Env): number {
 
   // attach_lcsc_models is only here (not in MEDIUM_COMMANDS): without a list it
   // may walk a whole .pretty folder, so it gets the default batch size.
-  if (command === "import_lcsc_footprint" || command === "attach_lcsc_models") {
+  if (
+    command === "import_lcsc_footprint" ||
+    command === "import_lcsc_symbol" ||
+    command === "attach_lcsc_models"
+  ) {
     let parts = 1;
     if (Array.isArray(p.lcsc)) {
       parts = p.lcsc.length;
@@ -378,6 +388,16 @@ function policyTimeout(command: string, params: unknown, env: Env): number {
   if (command === "route_connection" || command === "route_diff_pair") {
     const sec = Math.min(toPositiveNumber(p.maxSeconds) ?? ASTAR_DEFAULT_MAX_SECONDS, 1500);
     return Math.max(sec * 1000 + SCRIPT_OVERHEAD_MS, MEDIUM_COMMAND_TIMEOUT_MS);
+  }
+  if (command === "fix_via_in_pad") {
+    // One transaction per via (route searches of up to maxSeconds each), stopped by the
+    // Python side after maxTotalSeconds (default 540, max 1800); then the auto-save.
+    const sec = Math.min(
+      toPositiveNumber(p.maxTotalSeconds) ?? FIX_VIA_IN_PAD_DEFAULT_SECONDS,
+      1800,
+    );
+    const perVia = Math.min(toPositiveNumber(p.maxSeconds) ?? 15, 300);
+    return Math.max((sec + perVia) * 1000 + SCRIPT_OVERHEAD_MS, LONG_COMMAND_TIMEOUT_MS);
   }
   if (command === "route_nets") {
     // async:true returns a jobId at once; the synchronous search stops at maxSeconds.

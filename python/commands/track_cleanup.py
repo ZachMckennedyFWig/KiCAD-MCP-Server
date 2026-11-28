@@ -15,8 +15,15 @@
     widths of the fragments the segment replaces plus the net-class track width, all at
     least the board's minimum track width. When no candidate keeps clearance the
     narrowest candidate is used and the segment is listed under ``clearanceLimited``
-    (the fragments were already that close). ``"netclass"`` uses the net-class width;
-    a number uses that width (mm). A merged segment is locked when any fragment was.
+    (the fragments were already that close). ``"narrowest"`` uses the narrowest fragment
+    it replaces, ``"netclass"`` the net-class width; a number uses that width (mm). A
+    merged segment is locked when any fragment was.
+
+    Near fine-pitch pads (``skipNearFinePitchMm`` of a pad of a footprint with a pad
+    pitch below ``finePitchMm``; ``commands.cleanup_guards``) no merged segment is wider
+    than the narrowest fragment it covers, whatever the rule: there ``"widest"`` becomes
+    ``"narrowest"`` (MCP_ISSUES #44, a wider merge starved a neighbouring pin's thermal
+    spokes).
 
 ``widen_tracks``
     Widens straight segments of the given nets towards ``targetWidth`` wherever
@@ -26,9 +33,13 @@
     board-edge clearance and track keepouts. Zones are not obstacles (refill afterwards).
     Each segment becomes ``widened`` (target reached), ``limited`` (wider, but clearance
     stopped it short of the target) or ``skipped`` (already wide, blocked, below
-    ``minWidth``, locked, or an arc).
+    ``minWidth``, locked, an arc, or near a fine-pitch pad: ``nearFinePitch``).
 
 Both are dry-runnable and summary-first; they write through the interface's auto-save.
+Both take ``keepIf: "noNewUnconnected"`` (the default unless ``dryRun``; ``"none"`` turns
+it off): the width changes are tried, the zones next to them refilled in memory, and the
+changes that cut a pad off from copper it reached before are reverted
+(``commands.cleanup_guards``).
 """
 
 from __future__ import annotations
@@ -37,6 +48,7 @@ import logging
 import math
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from commands.cleanup_guards import fine_pitch_guard, keep_if_mode, keep_if_no_new_unconnected
 from utils.board_items import delete_board_item
 from utils.clearance_model import ClearanceModel, own_clearance_mm
 from utils.summarize import group_counts, resolve_limit, summarize_items
@@ -395,8 +407,10 @@ def dedupe_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     if not 0 < tol <= 0.05:
         raise ValueError("toleranceMm must be in (0, 0.05]")
     width_rule = params.get("width", "widest")
-    if not (width_rule in ("widest", "netclass") or isinstance(width_rule, (int, float))):
-        raise ValueError("width must be 'widest', 'netclass' or a width in mm")
+    if not (
+        width_rule in ("widest", "narrowest", "netclass") or isinstance(width_rule, (int, float))
+    ):
+        raise ValueError("width must be 'widest', 'narrowest', 'netclass' or a width in mm")
     if isinstance(width_rule, (int, float)) and width_rule <= 0:
         raise ValueError("width must be > 0 mm")
     nets = _net_filter(board, params)
@@ -404,6 +418,7 @@ def dedupe_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     dry = bool(params.get("dryRun", False))
     limit = resolve_limit(params)
     do_vias = params.get("vias", True) is not False
+    keep_mode = keep_if_mode(params)
 
     def mm_pt(v: Any) -> Point:
         return (cg.mm(v.x), cg.mm(v.y))
@@ -447,8 +462,9 @@ def dedupe_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     model: Optional[CopperModel] = None
     min_w = _min_track_width(board)
     rules = None
+    guard: Any = False  # built on first use (False = not yet)
+    kept_narrow: List[Dict[str, Any]] = []
     plans: List[Dict[str, Any]] = []
-    limited: List[Dict[str, Any]] = []
     for (net, layer_id), segs in segs_by.items():
         if len(segs) < 2:
             continue
@@ -468,11 +484,23 @@ def dedupe_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             if rules is None:
                 rules = cg.Rules(board)
+            if guard is False:
+                cu_names = {
+                    lid: board.GetLayerName(lid) for lid in board.GetEnabledLayers().CuStack()
+                }
+                guard = fine_pitch_guard(board, pcbnew, cu_names, params, rules)
             layer = board.GetLayerName(layer_id)
             for pc in pieces:
+                pc["coverSegs"] = [segs[i] for i in pc["covers"]]
                 cover_w = sorted({_r(segs[i]["w"], 6) for i in pc["covers"]}, reverse=True)
-                if isinstance(width_rule, (int, float)):
+                narrowest = min(segs[i]["w"] for i in pc["covers"])
+                near_pad = guard.near(pc["a"], pc["b"], layer, net) if guard else None
+                if near_pad and width_rule in ("widest", "narrowest"):
+                    cands = [narrowest]
+                elif isinstance(width_rule, (int, float)):
                     cands = [float(width_rule)]
+                elif width_rule == "narrowest":
+                    cands = [narrowest]
                 elif width_rule == "netclass":
                     cands = [rules.for_net(net)["track_width"]]
                 else:
@@ -485,7 +513,25 @@ def dedupe_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
                         reverse=True,
                     ) or [max(min_w, max(cover_w))]
                 chosen, fits = cands[-1], False
-                if width_rule == "widest":
+                if near_pad:
+                    chosen, fits = min(cands[0], narrowest), True
+                    unguarded = [float(width_rule)] if isinstance(width_rule, (int, float)) else []
+                    if width_rule == "widest":
+                        unguarded = cover_w + [rules.for_net(net)["track_width"]]
+                    elif width_rule == "netclass":
+                        unguarded = [rules.for_net(net)["track_width"]]
+                    if unguarded and max(unguarded) > narrowest + 1e-6:
+                        kept_narrow.append(
+                            {
+                                "net": net,
+                                "layer": layer,
+                                "start": [_r(c) for c in pc["a"]],
+                                "end": [_r(c) for c in pc["b"]],
+                                "width": _r(chosen),
+                                "nearPad": near_pad,
+                            }
+                        )
+                elif width_rule == "widest":
                     if model is None:
                         model = CopperModel(board, pcbnew)
                     own = max(own_clearance_mm(segs[i]["item"], layer_id) for i in pc["covers"])
@@ -500,16 +546,7 @@ def dedupe_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
                 else:
                     chosen, fits = cands[0], True
                 pc["width"] = chosen
-                if not fits:
-                    limited.append(
-                        {
-                            "net": net,
-                            "layer": layer,
-                            "start": [_r(c) for c in pc["a"]],
-                            "end": [_r(c) for c in pc["b"]],
-                            "width": _r(chosen),
-                        }
-                    )
+                pc["fits"] = fits
             plans.append(
                 {
                     "net": net,
@@ -543,6 +580,45 @@ def dedupe_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
             else:
                 seen[key] = v
 
+    keep_report: Optional[Dict[str, Any]] = None
+    reverted_rows: List[Dict[str, Any]] = []
+    if keep_mode and plans:
+        trial = _dedupe_width_changes(plans)
+        if trial:
+            reverted, keep_report = keep_if_no_new_unconnected(board, pcbnew, trial, not dry)
+            if reverted:
+                reverted_rows = [
+                    {
+                        "net": p["net"],
+                        "layer": p["layer"],
+                        "from": [_r(c) for c in p["pieces"][0]["a"]],
+                        "to": [_r(c) for c in p["pieces"][-1]["b"]],
+                        "widthsBefore": sorted({_r(m["w"]) for m in p["members"]}),
+                    }
+                    for gi, p in enumerate(plans)
+                    if gi in reverted
+                ]
+                plans = [p for gi, p in enumerate(plans) if gi not in reverted]
+        else:
+            keep_report = {
+                "mode": keep_mode,
+                "checked": False,
+                "reason": "no merged segment changes width",
+                "kept": True,
+            }
+
+    limited: List[Dict[str, Any]] = [
+        {
+            "net": p["net"],
+            "layer": p["layer"],
+            "start": [_r(c) for c in pc["a"]],
+            "end": [_r(c) for c in pc["b"]],
+            "width": _r(pc["width"]),
+        }
+        for p in plans
+        for pc in p["pieces"]
+        if not pc["fits"]
+    ]
     rows: List[Dict[str, Any]] = []
     removed = 0
     resized = 0
@@ -578,6 +654,13 @@ def dedupe_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     )
     if dup_vias:
         msg += f"; {'would drop' if dry else 'dropped'} {len(dup_vias)} duplicate via(s)"
+    if kept_narrow:
+        msg += f"; {len(kept_narrow)} kept narrow near fine-pitch pads"
+    if reverted_rows:
+        msg += (
+            f"; {'would revert' if dry else 'reverted'} {len(reverted_rows)} group(s) that "
+            "cost a connection (keepIf noNewUnconnected)"
+        )
     result: Dict[str, Any] = {
         "success": True,
         "dryRun": dry,
@@ -588,11 +671,20 @@ def dedupe_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
             "groupsResized": resized,
             "duplicateVias": len(dup_vias),
             "clearanceLimited": len(limited),
+            "keptNarrow": len(kept_narrow),
         },
         "widthRule": width_rule if not isinstance(width_rule, (int, float)) else _r(width_rule),
         "byNet": group_counts(rows, lambda r: r["net"], top=20),
         **summarize_items(rows, limit, "merged"),
     }
+    if guard:
+        result["nearFinePitch"] = {"keptNarrow": len(kept_narrow), **guard.describe()}
+        if kept_narrow:
+            result.update(summarize_items(kept_narrow, limit, "keptNarrow"))
+    if keep_report is not None:
+        _keep_report_out(result, keep_report, dry)
+        if reverted_rows:
+            result.update(summarize_items(reverted_rows, limit, "reverted"))
     if limited:
         result.update(summarize_items(limited, limit, "clearanceLimited"))
         result["hint"] = (
@@ -600,6 +692,46 @@ def dedupe_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
             "keeps clearance; check them with run_drc"
         )
     return result
+
+
+def _dedupe_width_changes(plans: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The fragment width edits that give the copper of the merged plans (for keepIf).
+
+    A fragment lies in exactly one piece (pieces are cut only where no fragment passes),
+    so giving each fragment its piece's width covers the same copper as the merge does,
+    without deleting anything; the trial is undone by restoring the widths.
+    """
+    out: List[Dict[str, Any]] = []
+    for gi, p in enumerate(plans):
+        for m in p["members"]:
+            widths = [pc["width"] for pc in p["pieces"] if any(c is m for c in pc["coverSegs"])]
+            if not widths:
+                continue
+            new = max(widths)
+            if abs(new - m["w"]) <= 1e-6:
+                continue
+            out.append(
+                {
+                    "item": m["item"],
+                    "a": m["a"],
+                    "b": m["b"],
+                    "layerId": p["layerId"],
+                    "net": p["net"],
+                    "old": m["w"],
+                    "new": new,
+                    "oldNm": int(m["item"].GetWidth()),
+                    "group": gi,
+                }
+            )
+    return out
+
+
+def _keep_report_out(result: Dict[str, Any], report: Dict[str, Any], dry: bool) -> None:
+    """Put a keepIf report into a reply (``wouldKeep`` on a dry run)."""
+    report = dict(report)
+    if dry:
+        report["wouldKeep"] = report.pop("kept", True)
+    result["keepIf"] = report
 
 
 def _apply_dedupe(board: Any, plans: Sequence[Dict[str, Any]], dup_vias) -> None:
@@ -673,12 +805,14 @@ def widen_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         layer_names = [layer_names]
     dry = bool(params.get("dryRun", False))
     limit = resolve_limit(params)
+    keep_mode = keep_if_mode(params)
 
     model = CopperModel(board, pcbnew)
     if layer_names:
         bad = [n for n in layer_names if n not in model.cu_ids]
         if bad:
             raise ValueError(f"unknown copper layer(s) {bad}; board has {list(model.cu_ids)}")
+    guard = fine_pitch_guard(board, pcbnew, model.cu_names, params, model.rules)
     reach = target / 2 + model.max_clearance + 0.2
 
     tracks = []
@@ -702,7 +836,7 @@ def widen_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     widened: List[Dict[str, Any]] = []
     limited: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
-    changes: List[Tuple[Any, float]] = []
+    changes: List[Dict[str, Any]] = []
     for t, a, b, layer in tracks:
         net = t.GetNetname()
         cur = cg.mm(t.GetWidth())
@@ -723,10 +857,13 @@ def widen_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         if cur >= target - 1e-6:
             skipped.append({**row, "reason": "alreadyWide"})
             continue
+        near_pad = guard.near(a, b, layer, net) if guard else None
+        if near_pad:
+            skipped.append({**row, "reason": "nearFinePitch", "nearPad": near_pad})
+            continue
         own = own_clearance_mm(t, t.GetLayer())
         hmax, why = model.max_half_width(a, b, layer, net, own, [_uuid(t)], reach)
-        allowed = min(target, math.floor((2 * hmax + 1e-9) / step) * step)
-        allowed = _r(allowed, 6)
+        allowed = _allowed_width(hmax, target, step)
         if allowed <= cur + 1e-6:
             skipped.append({**row, "reason": "blocked", "limitedBy": why})
             continue
@@ -741,29 +878,64 @@ def widen_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         else:
             row["limitedBy"] = why
             limited.append(row)
-        changes.append((t, allowed))
+        changes.append(
+            {
+                "item": t,
+                "a": a,
+                "b": b,
+                "layerId": t.GetLayer(),
+                "net": net,
+                "old": cur,
+                "new": allowed,
+                "oldNm": int(t.GetWidth()),
+                "group": len(changes),
+                "row": row,
+            }
+        )
         model.replace_track(_uuid(t), a, b, layer, net, allowed / 2, own)
 
+    keep_report: Optional[Dict[str, Any]] = None
+    if keep_mode and changes:
+        reverted, keep_report = keep_if_no_new_unconnected(board, pcbnew, changes, not dry)
+        if reverted:
+            gone = {id(c["row"]) for c in changes if c["group"] in reverted}
+            widened = [r for r in widened if id(r) not in gone]
+            limited = [r for r in limited if id(r) not in gone]
+            for c in changes:
+                if c["group"] in reverted:
+                    row = {k: v for k, v in c["row"].items() if k != "limitedBy"}
+                    skipped.append({**row, "reason": "costsConnection"})
+            changes = [c for c in changes if c["group"] not in reverted]
+
     if not dry:
-        for t, w in changes:
-            t.SetWidth(pcbnew.FromMM(w))
+        for c in changes:
+            c["item"].SetWidth(pcbnew.FromMM(c["new"]))
         if changes:
             try:
                 board.SetModified()
             except Exception:
                 pass
     counts = {"widened": len(widened), "limited": len(limited), "skipped": len(skipped)}
+    reasons = group_counts(skipped, lambda r: r["reason"])
+    message = (
+        f"{'Would widen' if dry else 'Widened'} {len(widened)} segment(s) to "
+        f"{_r(target)} mm, {len(limited)} part-way (clearance-limited); "
+        f"{len(skipped)} skipped"
+    )
+    if reasons.get("nearFinePitch"):
+        message += f" ({reasons['nearFinePitch']} kept narrow near fine-pitch pads)"
+    if reasons.get("costsConnection"):
+        message += (
+            f"; {reasons['costsConnection']} {'would be' if dry else 'were'} reverted because "
+            "they cost a connection (keepIf noNewUnconnected)"
+        )
     result: Dict[str, Any] = {
         "success": True,
         "dryRun": dry,
-        "message": (
-            f"{'Would widen' if dry else 'Widened'} {len(widened)} segment(s) to "
-            f"{_r(target)} mm, {len(limited)} part-way (clearance-limited); "
-            f"{len(skipped)} skipped"
-        ),
+        "message": message,
         "targetWidth": _r(target),
         "counts": counts,
-        "skippedByReason": group_counts(skipped, lambda r: r["reason"]),
+        "skippedByReason": reasons,
         "byNet": {
             n: {
                 "widened": sum(1 for r in widened if r["net"] == n),
@@ -780,6 +952,13 @@ def widen_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         **summarize_items(widened, limit, "widened"),
         **summarize_items(skipped, limit, "skipped"),
     }
+    if guard:
+        result["nearFinePitch"] = {
+            "keptNarrow": reasons.get("nearFinePitch", 0),
+            **guard.describe(),
+        }
+    if keep_report is not None:
+        _keep_report_out(result, keep_report, dry)
     if changes:
         result["hint"] = "refill zones (refill_zones), then run_drc"
     if counts["skipped"] and group_counts(skipped, lambda r: r["reason"]).get("locked"):
@@ -788,3 +967,16 @@ def widen_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         )
     result["_changed"] = bool(changes) and not dry
     return result
+
+
+def _allowed_width(hmax: float, target: float, step: float) -> float:
+    """The width a segment may take: ``2 * hmax`` rounded down to ``step``, at most ``target``.
+
+    ``hmax`` is ``inf`` when no obstacle is within reach (MCP_ISSUES #43: ``math.floor(inf)``
+    raised OverflowError and killed the whole call); NaN counts as blocked.
+    """
+    if math.isnan(hmax):
+        return 0.0
+    if not math.isfinite(hmax):
+        return _r(target, 6) if hmax > 0 else 0.0
+    return _r(min(target, math.floor((2 * hmax + 1e-9) / step) * step), 6)

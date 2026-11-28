@@ -31,7 +31,8 @@
         "get_component_geometry",
         "create_board_from_schematic",
         "get_backend_state",
-        "check_kicad_ui"
+        "check_kicad_ui",
+        "restart_worker"
       ]
     },
     {
@@ -233,7 +234,8 @@
         "update_symbol_from_library",
         "add_library_symbol_property",
         "replace_instance_lib_ids",
-        "find_duplicate_symbols"
+        "find_duplicate_symbols",
+        "import_lcsc_symbol"
       ]
     },
     {
@@ -314,12 +316,13 @@
         "set_net_color",
         "add_copper",
         "remove_copper",
+        "remove_items",
         "unroute"
       ]
     },
     {
       "name": "board_repair",
-      "description": "Copper repair after routing: plane vias for leftover plane-net gaps, merging close same-net vias, merging a routed board copy back by region (UUIDs kept), merging duplicate/collinear track fragments, widening tracks where clearance allows, fresh UUIDs for items sharing one, pin escape audit, decoupling-cap orientation check and routed-length detour report",
+      "description": "Copper repair after routing: plane vias for leftover plane-net gaps, merging close same-net vias, merging a routed board copy back by region (UUIDs kept), merging duplicate/collinear track fragments, widening tracks where clearance allows, fresh UUIDs for items sharing one, pin escape audit, decoupling-cap orientation check, routed-length detour report, and finding / moving vias that sit in SMD pads",
       "tools": [
         "drop_plane_vias",
         "merge_close_vias",
@@ -329,7 +332,9 @@
         "fix_duplicate_uuids",
         "escape_audit",
         "check_decap_orientation",
-        "detour_report"
+        "detour_report",
+        "via_in_pad",
+        "fix_via_in_pad"
       ]
     },
     {

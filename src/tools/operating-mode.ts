@@ -69,6 +69,8 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   "digikey_test_connection",
   "find_duplicate_symbols",
   "get_backend_state",
+  // Restarts the worker and re-opens the board from disk; changes no file.
+  "restart_worker",
   "get_datasheet_url",
   "get_footprint_info",
   "get_jlcpcb_database_stats",
@@ -157,6 +159,8 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   "check_decap_orientation",
   // Routed length vs pad MST per net (board_repair.py -> copper_reports.py).
   "detour_report",
+  // Vias inside SMD pads (via_in_pad.py, MCP_ISSUES #48).
+  "via_in_pad",
   "run_drc",
   // check_standards' addWaiver only appends to the standards profile, never the design.
   "check_standards",

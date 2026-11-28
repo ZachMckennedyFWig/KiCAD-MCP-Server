@@ -340,6 +340,28 @@ def match_pads(
     return out
 
 
+def identity_match(
+    easyeda_pads: Sequence[Dict[str, Any]],
+    kicad_pads: Sequence[Dict[str, Any]],
+    tolerance: float = 0.3,
+) -> Dict[str, Any]:
+    """EasyEDA's pads lie where the footprint's pads are (no rotation, no offset),
+    whatever their numbers: the footprint is the unchanged EasyEDA land pattern."""
+    pts = [(float(p["x"]), float(p["y"])) for p in kicad_pads]
+    ee = [(float(p["x"]), float(p["y"])) for p in easyeda_pads if str(p.get("number") or "")]
+    out: Dict[str, Any] = {"ok": False, "matched": 0, "method": "position"}
+    if len(ee) < 2 or not pts:
+        out["error"] = "too few pads to match by position"
+        return out
+    worst = max(min(math.hypot(x - kx, y - ky) for kx, ky in pts) for x, y in ee)
+    out.update(theta=0.0, tx=0.0, ty=0.0, residual=round(worst, 4), matched=len(ee))
+    if worst > tolerance:
+        out["error"] = f"pads are not where EasyEDA puts them ({worst:.3f} mm off)"
+        return out
+    out["ok"] = True
+    return out
+
+
 def model_transform(
     model: Dict[str, Any], match: Dict[str, Any], smd_only: bool
 ) -> Dict[str, Tuple[float, float, float]]:
@@ -499,6 +521,7 @@ def attach_lcsc_models(
     done = [r for r in results if r["status"] in ("attached", "computed")]
     skipped = [r for r in results if r["status"].startswith("skipped")]
     failed = [r for r in results if r["status"] == "failed"]
+    no_model = [r for r in results if r.get("model") == "none"]
     try:
         limit = max(0, int(params.get("limit") if params.get("limit") is not None else 20))
     except (TypeError, ValueError):
@@ -507,14 +530,22 @@ def attach_lcsc_models(
     out: Dict[str, Any] = {
         "success": bool(done) or not failed,
         "message": (
-            f"{len(results)} footprint(s): {len(done)} {verb}, {len(skipped)} skipped, "
-            f"{len(failed)} failed"
+            f"{len(results)} footprint(s): {len(done)} {verb}, {len(skipped)} skipped"
+            + (
+                f" ({len(no_model)} with no EasyEDA 3D model: "
+                + ", ".join(str(r.get("lcsc")) for r in no_model[:6])
+                + ")"
+                if no_model
+                else ""
+            )
+            + f", {len(failed)} failed"
         ),
         "mode": mode,
         "counts": {
             "footprints": len(results),
             "done": len(done),
             "skipped": len(skipped),
+            "noModel": len(no_model),
             "failed": len(failed),
         },
         "results": (failed + done + skipped)[:limit],
@@ -568,14 +599,28 @@ def _attach_one(
         result, source = fetch(lcsc, refresh=refresh)
         conv, _info, warnings = ee.convert(result["packageDetail"]["dataStr"])
         if conv.model is None:
-            res.update(status="failed", error="EasyEDA has no 3D model for this part")
+            # Not a failure of the tool: there is nothing to attach (MCP_ISSUES #52).
+            res.update(
+                status="skipped: EasyEDA has no 3D model for this part",
+                model="none",
+                source=source,
+            )
             return res
         match = match_pads(conv.pads, fp.get("pads") or [], tol)
+        if not match["ok"] and ee.easyeda_origin(fp):
+            # A footprint import_lcsc_footprint wrote is EasyEDA's land pattern in
+            # EasyEDA's own placement; its pads may have been renumbered (MP/SH,
+            # stacked A1/B12, symbol pin numbers), so match it by position.
+            same = identity_match(conv.pads, fp.get("pads") or [], tol)
+            if same["ok"]:
+                match = same
         res["match"] = {
-            k: match.get(k) for k in ("matched", "theta", "residual") if match.get(k) is not None
+            k: match.get(k)
+            for k in ("matched", "theta", "residual", "method")
+            if match.get(k) is not None
         }
         if not match["ok"]:
-            res.update(status="failed", error=match.get("error"))
+            res.update(status="failed", model="failed", error=match.get("error"))
             return res
         smd_only = not any(p["layer"] == "11" and p["plated"] for p in conv.pads)
         tr = model_transform(conv.model, match, smd_only)
@@ -591,6 +636,7 @@ def _attach_one(
             res["warnings"] = warnings
         if dry:
             res["status"] = "computed"
+            res["model"] = "computed"
             return res
         ee.download_step(conv.model["uuid"], model_file, getter, refresh)
         if mode == "library":
@@ -602,11 +648,13 @@ def _attach_one(
                 fh.write(new_text)
             os.replace(tmp, job["file"])
             res["status"] = "attached"
+            res["model"] = "written"
         else:
             res["status"] = "computed"
+            res["model"] = "computed"
         res["modelFile"] = str(model_file)
     except ee.EasyEdaError as exc:
-        res.update(status="failed", error=str(exc))
+        res.update(status="failed", model="failed", error=str(exc))
     except (OSError, KeyError, TypeError, ValueError) as exc:
-        res.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+        res.update(status="failed", model="failed", error=f"{type(exc).__name__}: {exc}")
     return res

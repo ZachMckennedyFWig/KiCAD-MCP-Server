@@ -20,6 +20,7 @@ with allowed nets, net classes with routing intent, and design checks::
       every_gnd_smd_pad_has_via_within: 1.3
       exposed_pads_have_via_array: true
       decoupling_within_mm: 3
+      no_via_in_pad: true          # or { touching: true, include_exposed: false }
     waivers:
       - { rule: decoupling_too_far, ref: U3, pin: "7", reason: "VBAT pin, bulk cap on the cell" }
       - { rule: "gnd_pad_without_via", ref: "J*", reason: "connector shield, stitched by the case" }

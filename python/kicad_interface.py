@@ -262,6 +262,8 @@ from utils.kicad_cli import kicad_cli_not_found_message, resolve_kicad_cli
 from utils.kicad_process import KiCADProcessManager, check_and_launch_kicad
 from utils.platform_helper import PlatformHelper
 from utils.project_settings_guard import preserve_project_settings
+from utils.worker_health import WorkerHealth
+from utils.worker_health import request_restart as request_worker_restart
 
 from utils import interactive_schematic
 
@@ -417,6 +419,7 @@ try:
     from commands.board_edit import BoardEditCommands
     from commands.board_query import BoardQueryCommands
     from commands.board_repair import board_repair_routes
+    from commands.via_in_pad import via_in_pad_routes
     from commands.bom_tools import apply_property_map
     from commands.component import ComponentCommands
     from commands.component_groups import group_components
@@ -750,6 +753,7 @@ class KiCADInterface(SchematicHandlersMixin):
             # (MCP_ISSUES E1-E3, C2, C3, §2.9)
             "add_copper": self.board_edit_commands.add_copper,
             "remove_copper": self.board_edit_commands.remove_copper,
+            "remove_items": self.board_edit_commands.remove_items,
             "unroute": self.board_edit_commands.unroute,
             "move_components": self.board_edit_commands.move_components,
             "place_relative": self.board_edit_commands.place_relative,
@@ -928,6 +932,8 @@ class KiCADInterface(SchematicHandlersMixin):
             "launch_kicad_ui": self._handle_launch_kicad_ui,
             # Internal warm-up (pays wxApp init cost during startup)
             "_warmup": self._handle_warmup,
+            # Internal: what restart_worker needs to know (board, unsaved edits, jobs).
+            "_session_state": self._handle_session_state,
             # IPC-specific commands (real-time operations)
             "get_backend_info": self._handle_get_backend_info,
             "ipc_add_track": self._handle_ipc_add_track,
@@ -980,6 +986,9 @@ class KiCADInterface(SchematicHandlersMixin):
                 save_board=self._auto_save_board,
                 run_drc=self.design_rule_commands.run_drc,
             ),
+            # Vias in SMD pads (commands/via_in_pad.py, MCP_ISSUES #48): the via_in_pad
+            # audit and fix_via_in_pad (board-mutating). Live board via the provider.
+            **via_in_pad_routes(lambda: self.board),
             # Placement, DRC exclusions and panels (commands/placement_routes.py)
             **placement_routes(lambda: self.board),
             # Eagle import commands
@@ -1522,7 +1531,11 @@ class KiCADInterface(SchematicHandlersMixin):
                                 self.session_backend = None
                                 self.session_board_path = None
                                 # Surface the truth — never claim success when
-                                # the board is unusable.
+                                # the board is unusable. The process cannot repair
+                                # it: the bridge restarts the worker (#45).
+                                request_worker_restart(
+                                    self, f"{command} loaded a dehydrated board proxy"
+                                )
                                 return {
                                     "success": False,
                                     "message": (
@@ -1533,8 +1546,8 @@ class KiCADInterface(SchematicHandlersMixin):
                                         "pcbnew.LoadBoard returned a BOARD whose "
                                         "method dispatch is missing (raw SwigPyObject). "
                                         "This indicates SWIG state corruption in the "
-                                        "current Python process — restart the MCP "
-                                        "server to recover."
+                                        "current Python process. The MCP server restarts "
+                                        "the worker (restart_worker does it by hand)."
                                     ),
                                     "_backend": "swig",
                                     "_realtime": False,
@@ -1682,6 +1695,7 @@ class KiCADInterface(SchematicHandlersMixin):
         # run or no-op, and _autoSaveStatus when they saved for a DRC delta.
         "add_copper",
         "remove_copper",
+        "remove_items",
         "unroute",
         "move_components",
         "place_relative",
@@ -1711,6 +1725,8 @@ class KiCADInterface(SchematicHandlersMixin):
         "resolve_overlaps",
         # restore_region: move_components + merge_routes from a reference board
         "restore_region",
+        # fix_via_in_pad (commands/via_in_pad.py); dryRun / _skipAutoSave when unchanged
+        "fix_via_in_pad",
     }
 
     # Commands that write a .kicad_sch file. They are refused while the target
@@ -2261,8 +2277,9 @@ class KiCADInterface(SchematicHandlersMixin):
             else:
                 logger.error(
                     "Board dehydration after auto-save is unrecoverable — "
-                    "subsequent commands will fail until MCP restart"
+                    "asking the bridge to restart the worker"
                 )
+                request_worker_restart(self, "the board was dehydrated after a save")
 
         return {"saved": True, "boardPath": board_path, "backup": backup_path}
 
@@ -2362,7 +2379,8 @@ class KiCADInterface(SchematicHandlersMixin):
         try:
             from commands.track_cleanup import dedupe_tracks
 
-            report = dedupe_tracks(self.board, {"limit": 0})
+            # no keepIf refill here: the import is followed by refill_zones / run_drc anyway
+            report = dedupe_tracks(self.board, {"limit": 0, "keepIf": "none"})
         except Exception as exc:
             logger.warning(f"dedupe_tracks after {command} failed: {exc}")
             result.setdefault("warnings", []).append(
@@ -2588,8 +2606,9 @@ class KiCADInterface(SchematicHandlersMixin):
         if not self._is_board_healthy(board):
             logger.error(
                 "Board still dehydrated after pcbnew reload; SWIG state is "
-                "unrecoverable in this process — restart the MCP server"
+                "unrecoverable in this process — asking the bridge to restart the worker"
             )
+            request_worker_restart(self, f"LoadBoard({path!r}) keeps returning dehydrated proxies")
             return None
 
         logger.info("Recovered from SWIG dehydration via pcbnew reload")
@@ -7063,6 +7082,11 @@ print("ok")
     # =========================================================================
     # Legacy IPC command handlers (explicit ipc_* commands)
 
+    def _handle_session_state(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Board, unsaved edits, health and jobs, for the bridge's restart_worker."""
+        health = getattr(self, "worker_health", None) or WorkerHealth()
+        return health.session_state(self)
+
     def _handle_warmup(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Force full pcbnew/wxApp initialisation.
 
@@ -7644,6 +7668,9 @@ def main() -> None:
 
     logger.info("Starting KiCAD interface...")
     interface = KiCADInterface()
+    # After each command: is the SWIG state still usable, and which board is open (#45)?
+    health = WorkerHealth()
+    interface.worker_health = health
     # Signal to the TypeScript server that the stdin loop is live.
     _write_response(_response_fd, {"type": "ready"})
 
@@ -7806,6 +7833,7 @@ def main() -> None:
                     else:
                         # Handle command
                         response = interface.handle_command(command, params)
+                        response = health.after_command(interface, command, response)
 
                 # Send response via the clean fd (immune to pcbnew stdout noise)
                 response = _attach_internal_request_id(response, internal_request_id)

@@ -407,6 +407,89 @@ def test_decap_coverage_lists_supply_pins(pcbnew, tmp_path):
     assert res["uncoveredCount"] == 0
 
 
+def test_place_supporting_parts_zone_failure_reasons(pcbnew, tmp_path):
+    """MCP_ISSUES #47: a zone that yields nothing says why, with the least-bad spot."""
+    board, _ = _build(pcbnew, tmp_path)
+    r = _routes(board)
+    base = {"ic": "U1", "refs": ["C1"], "pin": "8", "dryRun": True}
+    tiny = r["place_supporting_parts"](
+        dict(base, zone={"x1": 20, "y1": 20, "x2": 20.8, "y2": 20.5})
+    )
+    assert tiny["success"] and tiny["placedCount"] == 0
+    f = tiny["failed"][0]
+    assert f["ref"] == "C1" and f["reasonCode"] == "zoneTooSmall"
+    assert f["zoneSizeMm"] == [0.8, 0.5] and f["courtyardSizeMm"]["0"][0] > 2
+    assert "C1 not placed" in tiny["message"] and "smaller than the courtyard" in tiny["message"]
+    # a zone inside U1's courtyard: every spot collides with U1
+    under = r["place_supporting_parts"](
+        dict(base, zone={"x1": 13, "y1": 13.5, "x2": 17, "y2": 16.5})
+    )
+    f = under["failed"][0]
+    assert f["reasonCode"] == "courtyard" and f["bestRejectedSpot"]["blockedBy"] == ["U1"]
+    assert f["bestRejectedSpot"]["side"] == "top" and f["bestRejectedSpot"]["overlapMm2"] > 0
+    assert _pos(board, "C1") == (40, 25)
+
+
+def _numbered_rail(pcbnew, tmp_path):
+    """U1 (15, 15) and U2 (35, 15) share +3V3 (pin 8, power_in). C1/C2 are numbered for
+    U1 and sit there; C7/C8 are numbered for U2 but were dropped next to U1 as well."""
+    from utils.footprint_swap import load_library_footprint
+
+    board = pcbnew.BOARD()
+    _outline(pcbnew, board, 0, 0, 50, 30)
+    nets = {}
+    for n in ("+3V3", "GND", "OUT"):
+        nets[n] = pcbnew.NETINFO_ITEM(board, n)
+        board.Add(nets[n])
+    for ref, x in (("U1", 15), ("U2", 35)):
+        ic = load_library_footprint(_lib("Package_SO"), "SOIC-8_3.9x4.9mm_P1.27mm")
+        ic.SetReference(ref)
+        ic.SetPosition(_v(pcbnew, x, 15))
+        board.Add(ic)
+        for pad in ic.Pads():
+            num = pad.GetNumber()
+            pad.SetNet(nets[{"8": "+3V3", "4": "GND"}.get(num, "OUT")])
+            if num == "8":
+                pad.SetPinType("power_in")
+                pad.SetPinFunction("VCC")
+    for ref, x, y in (("C1", 18.5, 11), ("C2", 21, 11), ("C7", 18.5, 8.5), ("C8", 21, 8.5)):
+        c = load_library_footprint(_lib("Capacitor_SMD"), "C_0603_1608Metric")
+        c.SetReference(ref)
+        c.SetPosition(_v(pcbnew, x, y))
+        board.Add(c)
+        for pad in c.Pads():
+            pad.SetNet(nets["+3V3" if pad.GetNumber() == "1" else "GND"])
+    path = tmp_path / "rail.kicad_pcb"
+    pcbnew.SaveBoard(str(path), board)
+    return pcbnew.LoadBoard(str(path))
+
+
+def test_audits_name_cap_meant_for_another_ic(pcbnew, tmp_path):
+    """Wishlist: C7/C8 belong to U2 by numbering but sit at U1; both audits say so and
+    hand back a ready place_supporting_parts call."""
+    board = _numbered_rail(pcbnew, tmp_path)
+    r = _routes(board)
+    audit = r["check_support_proximity"]({})
+    moves = {m["cap"]: m for m in audit["suggestedMoves"]}
+    assert set(moves) == {"C7", "C8"}
+    assert moves["C7"]["intendedIc"] == "U2" and moves["C7"]["pin"] == "8"
+    assert moves["C7"]["nearestIcNow"] == "U1" and "numbering" in moves["C7"]["reason"]
+    assert audit["placeSupportingParts"] == [{"ic": "U2", "refs": ["C7", "C8"]}]
+    cov = r["decap_coverage"]({"onlyUncovered": True})
+    rows = {(p["ic"], p["pin"]): p for p in cov["pins"]}
+    assert set(rows) == {("U2", "8")} and rows[("U2", "8")]["intendedCaps"] == ["C7", "C8"]
+    assert {m["cap"] for m in cov["suggestedMoves"]} == {"C7", "C8"}
+    assert "suggestedMoves" in cov["message"]
+    # the suggested call works as is
+    res = r["place_supporting_parts"](dict(audit["placeSupportingParts"][0], dryRun=True))
+    assert [p["ref"] for p in res["placed"]] == ["C7", "C8"] and not res.get("skipped")
+    assert all(p["padToPinMm"] < 4 for p in res["placed"])
+    # position-first ownership (the old behaviour) hands them to U1, where they sit
+    old = r["check_support_proximity"]({"ownerByNumbering": False})
+    assert {m["ic"] for m in old["tooFar"]} == {"U1"}
+    assert not any(m.get("nearestIcNow") for m in old["suggestedMoves"])
+
+
 # ------------------------------------------------------------------ panels: existing panel
 
 

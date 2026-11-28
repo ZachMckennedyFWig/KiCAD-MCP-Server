@@ -3,9 +3,11 @@
  * close same-net via pairs, merging routed board copies back with their UUIDs, merging
  * duplicate / collinear track fragments, widening tracks where clearance allows, fresh
  * UUIDs for items that share one, and read-only audits (escape audit, decoupling-cap
- * orientation, routed length vs pad MST).
+ * orientation, routed length vs pad MST), and vias in SMD pads (via_in_pad audit,
+ * fix_via_in_pad).
  * Python side: python/commands/board_repair.py, merge_routes.py, pin_audit.py,
- * track_cleanup.py, copper_reports.py, python/utils/uuid_audit.py.
+ * track_cleanup.py, copper_reports.py, via_in_pad.py, python/utils/uuid_audit.py,
+ * via_in_pad.py.
  *
  * Units are mm, board coordinates. Mutating tools validate first, accept dryRun, and
  * leave the board unchanged on failure; replies are summary-first (counts plus the first
@@ -27,6 +29,30 @@ const region = z
 const listing = {
   limit: z.number().int().min(0).optional().describe("Max items per list (default 10)"),
   detail: z.enum(["summary", "full"]).optional().describe("full: list every item"),
+};
+
+// dedupe_tracks / widen_tracks: thermal-spoke guards (MCP_ISSUES #44)
+const cleanupGuards = {
+  skipNearFinePitchMm: z
+    .number()
+    .min(0)
+    .optional()
+    .describe(
+      "No widening within this distance of a fine-pitch pad (default: the project's neck-down " +
+        "withinMm for the net class, else 1.2 mm; 0 = off)",
+    ),
+  finePitchMm: z
+    .number()
+    .min(0)
+    .optional()
+    .describe("A footprint is fine-pitch below this pad pitch (default 0.8 mm)"),
+  keepIf: z
+    .enum(["noNewUnconnected", "none"])
+    .optional()
+    .describe(
+      "noNewUnconnected (default unless dryRun): refill nearby zones, revert changes that " +
+        "disconnect a pad; none: skip the check",
+    ),
 };
 
 const mutation = {
@@ -88,6 +114,107 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
       ...mutation,
     },
     async (args) => formatKicadResult(await callKicadScript("drop_plane_vias", args)),
+  );
+
+  const viaInPadFilters = {
+    refs: z
+      .array(z.string())
+      .optional()
+      .describe("Only pads of these footprints (references or globs, e.g. ['U*', 'C12'])"),
+    nets: z.array(z.string()).optional().describe("Only vias of these nets (names/globs)"),
+    region: rectBox.optional().describe(`Only vias inside this box ${RECT_SPELLINGS}`),
+    includeExposedPads: z
+      .boolean()
+      .optional()
+      .describe(
+        "Also exposed/thermal pads (default false: a heatsink-property pad, one named EP/PAD/TAB..., " +
+          "or a footprint's pad >= 4x its median pad area, where thermal vias are intended)",
+      ),
+  };
+
+  server.tool(
+    "via_in_pad",
+    "Read-only audit of vias inside SMD pads (MCP_ISSUES #48), which DRC passes silently when " +
+      "the via is on the pad's net: unfilled, they wick solder away from the joint at reflow, " +
+      "and fabs charge for via-in-pad filling. Each via is classified against the SMD pads on " +
+      "its layers: drillInside (the whole drill inside the pad copper) or touching (the via's " +
+      "copper overlaps the pad); sameNet vs otherNet (an other-net via in a pad is a short DRC " +
+      "already reports). Exposed/thermal pads are skipped unless includeExposedPads. Returns " +
+      "{counts: {viasScanned, flagged, drillInside, touching, sameNet, otherNet, exposedSkipped}, " +
+      "byFootprint, byNet, items[]: {via (uuid prefix), pad 'REF.PAD', net, class, at, drill, " +
+      "footprint, padNet? (other net), alsoOverlaps?}}. run_drc's summary carries the same " +
+      "counts (summary.viaInPad); fix_via_in_pad moves them.",
+    {
+      ...viaInPadFilters,
+      ...listing,
+    },
+    async (args) => formatKicadResult(await callKicadScript("via_in_pad", args)),
+  );
+
+  server.tool(
+    "fix_via_in_pad",
+    "Move same-net vias out of SMD pads (MCP_ISSUES #48), one via at a time, each as a " +
+      "transaction: the via is taken off the board; if the pad stays connected it stays removed " +
+      "(redundant); otherwise the pad is reconnected: plane nets (a zone of the net on another " +
+      "copper layer) get a stub + via beside the pad (drop_plane_vias), else, or when no spot " +
+      "is found, route_connection {from: pad, keepIf: 'fewerUnconnected'} (A* router; no via " +
+      "lands in an SMD pad) within maxRouteMm / maxRouteVias. When neither reconnects the pad, " +
+      "or the net ends up with more unconnected connections, everything written is deleted and " +
+      "the via restored with its UUID. A via joining several islands is restored untouched. " +
+      "After a fix, stubs of the net left dangling within 5 mm of the old via are trimmed " +
+      "(cleanup_dangling, connectivity-checked; trimStubs: false keeps them). drillInside vias " +
+      "by default (includeTouching for the rest); other-net vias (shorts), exposed pads, " +
+      "keepLocked and skipNets are skipped with a reason. Zones are not refilled: run " +
+      "refill_zones and run_drc afterwards. Returns {counts: {flagged, fixed, restored, skipped, " +
+      "planned?}, fixedBy (removed/planeVia/route), skippedBy, fixed[], restored[] (with " +
+      "reasons), skipped[], planned[] (dryRun), unconnected {before, after}, stubsTrimmed}.",
+    {
+      ...viaInPadFilters,
+      includeTouching: z
+        .boolean()
+        .optional()
+        .describe("Also vias whose copper only touches a pad (default false: drill inside only)"),
+      keepLocked: z.boolean().optional().describe("Skip locked vias (default false: fix them too)"),
+      skipNets: z
+        .array(z.string())
+        .optional()
+        .describe("Never touch vias of these nets (names/globs), e.g. high-speed pairs"),
+      maxRouteMm: z
+        .number()
+        .optional()
+        .describe("Longest acceptable reconnection route in mm (default 3)"),
+      maxRouteVias: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("Most vias a reconnection route may use (default 1)"),
+      maxSeconds: z
+        .number()
+        .optional()
+        .describe("Route search time limit per via in seconds (default 15)"),
+      maxTotalSeconds: z
+        .number()
+        .optional()
+        .describe(
+          "Stop starting new vias after this many seconds (default 540); re-run for the rest",
+        ),
+      maxDistanceMm: z
+        .number()
+        .optional()
+        .describe("Plane nets: search radius for the new via from the pad centre (default 1.5)"),
+      layersAllowed: z
+        .array(z.string())
+        .optional()
+        .describe("Layers the reconnection route may use (default: the outer layers)"),
+      trimStubs: z
+        .boolean()
+        .optional()
+        .describe("Trim the net's stubs left dangling near a removed via (default true)"),
+      dryRun: z.boolean().optional().describe("Report the plan per via; change nothing"),
+      ...listing,
+    },
+    async (args) => formatKicadResult(await callKicadScript("fix_via_in_pad", args)),
   );
 
   server.tool(
@@ -157,24 +284,30 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
       "joins it; arcs are not changed. Width rule (width): 'widest' (default) = the widest of " +
       "the replaced fragments' widths and the net-class width (each at least the board minimum " +
       "track width) that keeps clearance to other-net copper (per-pair clearance incl. " +
-      ".kicad_dru rules), else the narrowest (listed as clearanceLimited); 'netclass'; or a " +
-      "width in mm. A merged segment is locked if any fragment was. Runs automatically after " +
-      "import_ses / autoroute / an autoroute job_apply (dedupeTracks: false there skips it). " +
-      "Returns {counts: {groups, segmentsRemoved, groupsResized, duplicateVias, " +
-      "clearanceLimited}, byNet, merged[]: {net, layer, fragments, segments, widthsBefore, " +
-      "widthsAfter, from, to}}.",
+      ".kicad_dru rules), else the narrowest (listed as clearanceLimited); 'narrowest'; " +
+      "'netclass'; or a width in mm. Within skipNearFinePitchMm of a fine-pitch pad no merged " +
+      "segment is wider than the narrowest fragment it covers (keptNarrow). A merged segment is " +
+      "locked if any fragment was. keepIf 'noNewUnconnected' (default unless dryRun) refills " +
+      "the zones next to width changes in memory and reverts the groups that cut a pad off. " +
+      "Runs automatically (without keepIf) after import_ses / autoroute / an autoroute " +
+      "job_apply (dedupeTracks: false there skips it). Returns {counts: {groups, " +
+      "segmentsRemoved, groupsResized, duplicateVias, clearanceLimited, keptNarrow}, byNet, " +
+      "merged[]: {net, layer, fragments, segments, widthsBefore, widthsAfter, from, to}, " +
+      "nearFinePitch?, keepIf?: {checked, before, after, kept, reverted, newlyUnconnected?}, " +
+      "reverted[]?}.",
     {
       nets: z.array(z.string()).optional().describe("Only these nets (names/globs)"),
       region: region.optional().describe("Only fragment groups with an end inside this window"),
       width: z
-        .union([z.enum(["widest", "netclass"]), z.number().positive()])
+        .union([z.enum(["widest", "narrowest", "netclass"]), z.number().positive()])
         .optional()
-        .describe("Width of merged segments: 'widest' (default), 'netclass' or mm"),
+        .describe("Width of merged segments: 'widest' (default), 'narrowest', 'netclass' or mm"),
       vias: z.boolean().optional().describe("Also drop duplicate vias (default true)"),
       toleranceMm: z
         .number()
         .optional()
         .describe("Collinearity / overlap tolerance (default 0.001 mm)"),
+      ...cleanupGuards,
       ...listing,
       ...mutation,
     },
@@ -190,8 +323,13 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
       "clearance and track keepouts; zones are not obstacles (refill afterwards). Widths are " +
       "rounded down to stepMm. Each segment ends widened (target reached), limited (wider, but " +
       "short of the target; limitedBy names the nearest obstacle) or skipped (alreadyWide, " +
-      "blocked, belowMinWidth, locked, arc). Returns {counts: {widened, limited, skipped}, " +
-      "skippedByReason, byNet, limited[], widened[], skipped[]}.",
+      "blocked, belowMinWidth, locked, arc, nearFinePitch: within skipNearFinePitchMm of a " +
+      "fine-pitch pad, costsConnection: reverted by keepIf). keepIf 'noNewUnconnected' " +
+      "(default unless dryRun) refills the zones next to the widened segments in memory and " +
+      "reverts those that cut a pad off from its pour (e.g. a starved thermal spoke). Returns " +
+      "{counts: {widened, limited, skipped}, skippedByReason, byNet, limited[], widened[], " +
+      "skipped[], nearFinePitch?, keepIf?: {checked, before, after, kept, reverted, " +
+      "newlyUnconnected?}}.",
     {
       nets: z.array(z.string()).min(1).describe("Nets to widen (names/globs)"),
       targetWidth: z.number().positive().describe("Wanted width in mm"),
@@ -204,6 +342,7 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
       region: region.optional().describe("Only segments with an end inside this window"),
       includeLocked: z.boolean().optional().describe("Also widen locked segments (default false)"),
       stepMm: z.number().positive().optional().describe("Width rounding step (default 0.005)"),
+      ...cleanupGuards,
       ...listing,
       ...mutation,
     },

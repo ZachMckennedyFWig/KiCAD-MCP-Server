@@ -133,6 +133,19 @@ def sheet_of(fp: Any) -> str:
     return ""
 
 
+def sheet_path_of(fp: Any) -> str:
+    """The hierarchical sheet instance of a footprint's symbol: its board path
+    (``/sheet-uuid/.../symbol-uuid``) without the symbol; "" on the root sheet or for a
+    footprint placed by hand (no path)."""
+    try:
+        path = fp.GetPath().AsString()
+    except Exception:
+        return ""
+    if not isinstance(path, str) or "/" not in path.strip("/"):
+        return ""
+    return path.rstrip("/").rsplit("/", 1)[0]
+
+
 def part_info(fp: Any, with_shape: bool = True) -> Dict[str, Any]:
     x, y = xy(fp.GetPosition())
     pads = [pad_info(p) for p in fp.Pads()]
@@ -140,6 +153,7 @@ def part_info(fp: Any, with_shape: bool = True) -> Dict[str, Any]:
         "ref": fp.GetReference(),
         "value": fp.GetValue() if hasattr(fp, "GetValue") else "",
         "sheet": sheet_of(fp),
+        "sheetPath": sheet_path_of(fp),
         "side": "B" if is_back(fp) else "F",
         "x": x,
         "y": y,

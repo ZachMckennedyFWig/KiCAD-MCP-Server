@@ -242,6 +242,175 @@ def test_widen_tracks_uses_each_neighbours_clearance(pcbnew, tmp_path):
     assert res["counts"]["widened"] == 1 and res["counts"]["limited"] == 1
 
 
+def test_widen_a_segment_with_no_neighbours(pcbnew, tmp_path):
+    """MCP_ISSUES #43: nothing within reach made max_half_width inf and math.floor raise
+    OverflowError, which killed the whole call."""
+    b, path = _new_board(pcbnew, tmp_path, ["SIG"])
+    _track(pcbnew, b, "SIG", (15, 15), (25, 15), width=0.2)
+    board = _reload(pcbnew, b, path)
+    res = _repair(board).widen_tracks({"nets": ["SIG"], "targetWidth": 0.3, "minWidth": 0.2})
+    assert res["success"], res
+    assert res["counts"]["widened"] == 1, res
+    assert pcbnew.ToMM(_tracks(board, "SIG")[0].GetWidth()) == pytest.approx(0.3)
+
+
+def _fine_pitch_part(pcbnew, b, ref="U1", at=(20, 25)):
+    """Four 0.25 x 1.0 mm pads at 0.5 mm pitch (other nets), centred on ``at``."""
+    pads = [(str(i + 1), f"P{i + 1}", -0.75 + 0.5 * i, 0, 0.25, 1.0) for i in range(4)]
+    return _smd_part(pcbnew, b, ref, at, pads)
+
+
+def test_widen_keeps_segments_near_fine_pitch_pads_narrow(pcbnew, tmp_path):
+    """MCP_ISSUES #44: no widening within skipNearFinePitchMm (default 1.2 mm, or the
+    project's neck-down withinMm) of a pad of a footprint with a pad pitch < finePitchMm."""
+    from utils import mcp_project_settings
+
+    b, path = _new_board(pcbnew, tmp_path, ["SIG", "P1", "P2", "P3", "P4"])
+    _fine_pitch_part(pcbnew, b)
+    _track(pcbnew, b, "SIG", (18, 26.5), (22, 26.5), width=0.2)  # 1.0 mm below the pads
+    _track(pcbnew, b, "SIG", (5, 10), (15, 10), width=0.2)  # far away
+    board = _reload(pcbnew, b, path)
+
+    req = {"nets": ["SIG"], "targetWidth": 0.3, "dryRun": True}
+    res = _repair(board).widen_tracks(req)
+    assert res["success"], res
+    assert res["counts"]["widened"] == 1 and res["skippedByReason"] == {"nearFinePitch": 1}
+    assert res["nearFinePitch"]["keptNarrow"] == 1
+    assert res["nearFinePitch"]["finePitchFootprints"] == 1
+    assert res["skipped"][0]["nearPad"].startswith("U1.")
+    # turned off, a smaller distance, or a pitch threshold below 0.5 mm: widened
+    for extra in ({"skipNearFinePitchMm": 0}, {"skipNearFinePitchMm": 0.5}, {"finePitchMm": 0.4}):
+        res = _repair(board).widen_tracks({**req, **extra})
+        assert res["counts"]["widened"] == 2, (extra, res)
+    # the project's neck-down distance is the default
+    mcp_project_settings.update(str(path), "neckDown", {"Default": {"width": 0.1, "withinMm": 0.8}})
+    res = _repair(board).widen_tracks(req)
+    assert res["counts"]["widened"] == 2, res
+    assert res["nearFinePitch"]["withinMmByClass"] == {"Default": 0.8}
+
+
+def test_dedupe_merges_narrowest_near_fine_pitch_pads(pcbnew, tmp_path):
+    b, path = _new_board(pcbnew, tmp_path, ["SIG", "P1", "P2", "P3", "P4"])
+    _fine_pitch_part(pcbnew, b)
+    for w in (0.2, 0.25):  # near U1
+        _track(pcbnew, b, "SIG", (18, 26.5), (22, 26.5), width=w)
+        _track(pcbnew, b, "SIG", (5, 10), (15, 10), width=w)  # far away
+    board = _reload(pcbnew, b, path)
+    res = _repair(board).dedupe_tracks({})
+    assert res["success"], res
+    assert res["counts"]["groups"] == 2 and res["counts"]["keptNarrow"] == 1, res
+    assert res["keptNarrow"][0]["nearPad"].startswith("U1.")
+    widths = {
+        round(pcbnew.ToMM(t.GetStart().y), 1): round(pcbnew.ToMM(t.GetWidth()), 3)
+        for t in _tracks(board, "SIG")
+    }
+    assert widths == {26.5: 0.2, 10.0: 0.25}
+
+
+def _neck_board(pcbnew, tmp_path, debris=False):
+    """Two GND pads joined only by a 2 mm wide neck of an F.Cu GND pour, with a SIG
+    track along each side of the neck and one far away. Widening the two neck tracks to
+    1.6 mm leaves too little room for the fill: the pour splits and J1.1 / J2.1 part."""
+    b, path = _new_board(pcbnew, tmp_path, ["GND", "SIG"])
+    _smd_part(pcbnew, b, "J1", (9, 6), [("1", "GND", 0, 0, 1, 1)])
+    _smd_part(pcbnew, b, "J2", (17, 6), [("1", "GND", 0, 0, 1, 1)])
+    z = pcbnew.ZONE(b)
+    z.SetLayer(pcbnew.F_Cu)
+    z.SetNet(b.FindNet("GND"))
+    z.SetPadConnection(pcbnew.ZONE_CONNECTION_FULL)
+    poly = z.Outline()
+    poly.NewOutline()
+    for x, y in [
+        (2, 2),
+        (10, 2),
+        (10, 5),
+        (16, 5),
+        (16, 2),
+        (24, 2),
+        (24, 10),
+        (16, 10),
+        (16, 7),
+        (10, 7),
+        (10, 10),
+        (2, 10),
+    ]:
+        poly.Append(pcbnew.FromMM(x), pcbnew.FromMM(y))
+    b.Add(z)
+    if debris:  # a short 1.6 mm fragment over each end of a 0.2 mm track
+        _track(pcbnew, b, "SIG", (10.2, 7.35), (15.8, 7.35), width=0.2)
+        _track(pcbnew, b, "SIG", (10.2, 7.35), (10.5, 7.35), width=1.6)
+        _track(pcbnew, b, "SIG", (10.2, 4.65), (15.8, 4.65), width=0.2)
+        _track(pcbnew, b, "SIG", (15.5, 4.65), (15.8, 4.65), width=1.6)
+    else:
+        _track(pcbnew, b, "SIG", (10.2, 7.35), (15.8, 7.35), width=0.2)
+        _track(pcbnew, b, "SIG", (10.2, 4.65), (15.8, 4.65), width=0.2)
+    _track(pcbnew, b, "SIG", (5, 20), (15, 20), width=0.2)
+    board = _reload(pcbnew, b, path)
+    pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+    return board
+
+
+def _gnd_split(pcbnew, board):
+    from commands.astar_router import RouterCommands
+
+    pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+    board.BuildConnectivity()
+    return RouterCommands(board)._net_metrics(["GND"])["GND"]["unconnected"]
+
+
+def _sig_widths(pcbnew, board):
+    return sorted(round(pcbnew.ToMM(t.GetWidth()), 3) for t in _tracks(board, "SIG"))
+
+
+def test_widen_keep_if_reverts_the_segments_that_cost_a_connection(pcbnew, tmp_path):
+    req = {"nets": ["SIG"], "targetWidth": 1.6}
+    # without the check the pour splits
+    board = _neck_board(pcbnew, tmp_path)
+    assert _gnd_split(pcbnew, board) == 0
+    res = _repair(board).widen_tracks({**req, "keepIf": "none"})
+    assert res["counts"]["widened"] == 3 and "keepIf" not in res, res
+    assert _gnd_split(pcbnew, board) == 1
+
+    # dry run with keepIf: the verdict, nothing changed
+    board = _neck_board(pcbnew, tmp_path)
+    dry = _repair(board).widen_tracks({**req, "dryRun": True, "keepIf": "noNewUnconnected"})
+    assert dry["keepIf"]["wouldKeep"] is True and dry["keepIf"]["reverted"] == 2, dry
+    assert dry["counts"]["widened"] == 1 and dry["skippedByReason"]["costsConnection"] == 2
+    assert _sig_widths(pcbnew, board) == [0.2, 0.2, 0.2]
+
+    # default (not a dry run): the neck tracks are reverted, the far one is kept
+    res = _repair(board).widen_tracks(req)
+    assert res["success"], res
+    rep = res["keepIf"]
+    assert rep["checked"] and rep["kept"] and rep["reverted"] == 2, rep
+    assert rep["revertRadiusMm"] == 2.0 and not rep.get("revertedAll")
+    assert rep["before"] == 0 and rep["after"] == 0
+    assert rep["newlyUnconnected"][0].split(" ")[0] in ("J1.1", "J2.1")
+    assert res["counts"]["widened"] == 1
+    assert res["skippedByReason"]["costsConnection"] == 2
+    assert _sig_widths(pcbnew, board) == [0.2, 0.2, 1.6]
+    assert _gnd_split(pcbnew, board) == 0
+
+
+def test_dedupe_keep_if_reverts_a_widening_merge(pcbnew, tmp_path):
+    board = _neck_board(pcbnew, tmp_path, debris=True)
+    assert _gnd_split(pcbnew, board) == 0
+    dry = _repair(board).dedupe_tracks({"dryRun": True})
+    assert dry["counts"]["groups"] == 2 and "keepIf" not in dry, dry
+    res = _repair(board).dedupe_tracks({})
+    assert res["success"], res
+    assert res["counts"]["groups"] == 0 and res["keepIf"]["reverted"] == 2, res
+    assert res["keepIf"]["kept"] is False and len(res["reverted"]) == 2
+    assert len(_tracks(board, "SIG")) == 5  # untouched
+    assert _gnd_split(pcbnew, board) == 0
+    # the narrowest width merges without costing anything
+    res = _repair(board).dedupe_tracks({"width": "narrowest"})
+    assert res["counts"]["groups"] == 2, res
+    assert res["keepIf"]["checked"] is True and res["keepIf"]["reverted"] == 0
+    assert _sig_widths(pcbnew, board) == [0.2, 0.2, 0.2]
+    assert _gnd_split(pcbnew, board) == 0
+
+
 def test_widen_requires_nets_and_target(pcbnew, tmp_path):
     b, path = _new_board(pcbnew, tmp_path, ["SIG"])
     board = _reload(pcbnew, b, path)

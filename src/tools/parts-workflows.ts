@@ -138,7 +138,9 @@ Each suggestion: rTop, rBottom, ratio, errorPct, rTotal, vout and worst-case vou
     "import_lcsc_footprint",
     `Fetch an LCSC part's EasyEDA footprint (the land pattern JLCPCB places against) and write it as a KiCad .kicad_mod into a footprint library, registering the library in the project's fp-lib-table if needed.
 Converts rect/oval/round pads, polygon pads (as KiCad custom pads), SMD top/bottom, plated and non-plated holes, slots, pad rotation, silkscreen/fab/document lines, circles, arcs and polygons, and adds a courtyard. EasyEDA's repeated pad numbers ('1' and '1\`') become one KiCad pad number. Optional STEP 3D model. A package whose EasyEDA origin is far from its pads is re-centred on the pad bounding box (pads, graphics and model together; reply.origin says so). Every footprint gets an 'EasyEDA Footprint' property, so fab_package knows it is already in JLC orientation.
-API answers are cached (cache/easyeda); requests are rate limited to 6 per minute: further requests WAIT for a free slot (up to maxWaitSeconds each) instead of failing. lcsc may be a list: the parts are imported one after another with that pacing and reported per part ({imported, failed, results:[{lcsc, success, footprint, message}]}). A 403 pauses requests.
+Pad numbers KiCad symbols can map (default renamePads:true): combined USB-C pads such as 'A1B12' become stacked pads A1 + B12 (same geometry); mounting/shell pads (EasyEDA symbol pin 'EH', pad 0, pads above the package's pin count) become 'MP' ('SH' on a USB-C receptacle). symbol:'Lib:Name' renumbers the pads to that KiCad symbol's pins: by unique pin name, else by number, else by position against KiCad's stock footprint of the part (stockFootprint, the symbol's Footprint, or a footprint named after the part number); unmappable pads or an ambiguous fit refuse the import with the proposed mapping (padMap fixes any pad). reply.pads: {method, mapping, mountPads, unmappedPads, pinsWithoutPad, stockFootprint}.
+Every reply says whether a 3D model was written: model 'written' | 'none' (EasyEDA has no model) | 'failed' (+modelError) | 'notRequested'; a list reply counts them in models{}.
+API answers are cached (cache/easyeda); requests are rate limited to 6 per minute: further requests WAIT for a free slot (up to maxWaitSeconds each) instead of failing. lcsc may be a list: the parts are imported one after another with that pacing and reported per part ({imported, failed, models, results:[{lcsc, success, footprint, model, message}]}). A 403 pauses requests.
 Footprints come from the JLCEDA/EasyEDA official library; the footprint description names that source. Check the result against the datasheet before ordering.`,
     {
       lcsc: z
@@ -176,9 +178,109 @@ Footprints come from the JLCEDA/EasyEDA official library; the footprint descript
         .describe("Register the library in fp-lib-table (default true when projectPath is given)"),
       scope: z.enum(["project", "global"]).optional().describe("Library table to register in"),
       courtyardMargin: z.number().optional().describe("Courtyard margin in mm (default 0.25)"),
+      renamePads: z
+        .boolean()
+        .optional()
+        .describe(
+          "Split combined pads (A1B12 -> A1 + B12) and name mounting pads MP/SH (default true); false keeps EasyEDA's numbers",
+        ),
+      mountPadName: z
+        .string()
+        .optional()
+        .describe("Number for mounting/shell pads (default MP; SH on a USB-C receptacle)"),
+      symbol: z
+        .string()
+        .optional()
+        .describe(
+          "KiCad symbol 'Lib:Name' whose pin numbers the pads get, e.g. 'Connector:USB_C_Receptacle_USB2.0_16P' or 'Switch:SW_Push'",
+        ),
+      stockFootprint: z
+        .string()
+        .optional()
+        .describe(
+          "KiCad footprint 'Lib:Name' (or .kicad_mod path) to match the pads against by position when symbol is given",
+        ),
+      padMap: z
+        .record(z.string(), z.union([z.string(), z.array(z.string())]))
+        .optional()
+        .describe(
+          "Explicit renumbering {EasyEDA pad number: new number or list of stacked numbers}, applied before anything else",
+        ),
+      matchTolerance: z
+        .number()
+        .min(0)
+        .optional()
+        .describe(
+          "Largest pad-centre mismatch for the stock-footprint position match, mm (default 0.6)",
+        ),
     },
     async (args: Record<string, unknown>) => {
       const result = await callKicadScript("import_lcsc_footprint", args);
+      return formatKicadResult(result);
+    },
+  );
+
+  server.tool(
+    "import_lcsc_symbol",
+    `Fetch an LCSC part's EasyEDA schematic symbol and write it into a project .kicad_sym (default <project>/LCSC.kicad_sym, nickname LCSC), registering the library in the project's sym-lib-table if needed. Pins keep EasyEDA's numbers, names, electrical types (undefined -> passive) and sides, on a 100 mil grid; the body is EasyEDA's rectangle (or a box around the pins). Properties: Reference (EasyEDA prefix), Value (part number), Footprint (the footprint import_lcsc_footprint wrote for the same LCSC part, if any), Datasheet (LCSC page), Description, LCSC. Multi-unit EasyEDA symbols become one KiCad unit each.
+Pin numbers follow import_lcsc_footprint's default pad renaming so symbol and footprint agree: combined 'A1B12' pins become stacked A1/B12 pins, mounting/shell pins one MP (SH on USB-C) pin; renamePins:false keeps EasyEDA's numbers.
+Same cache, 6-per-minute pacing and list form as import_lcsc_footprint ({imported, failed, results:[{lcsc, success, symbol, footprint, pins, message}]}).`,
+    {
+      lcsc: z
+        .union([z.string(), z.array(z.string()).min(1)])
+        .describe("LCSC part number, e.g. 'C165948', or a list of them"),
+      library: z
+        .string()
+        .optional()
+        .describe(
+          "Target .kicad_sym (absolute or project-relative path) or a nickname from the project's sym-lib-table (default <project>/LCSC.kicad_sym, nickname LCSC)",
+        ),
+      projectPath: z
+        .string()
+        .optional()
+        .describe(".kicad_pro or project directory (for the default library and registration)"),
+      name: z.string().optional().describe("Symbol name (default: the manufacturer part number)"),
+      reference: z
+        .string()
+        .optional()
+        .describe("Reference prefix (default EasyEDA's, e.g. U, J, SW)"),
+      footprint: z
+        .string()
+        .optional()
+        .describe(
+          "Footprint property 'Lib:Name' (default: the footprint imported for this LCSC part in footprintLibrary)",
+        ),
+      footprintLibrary: z
+        .string()
+        .optional()
+        .describe(
+          "Footprint library searched for the part's imported footprint (default <project>/LCSC.pretty)",
+        ),
+      renamePins: z
+        .boolean()
+        .optional()
+        .describe(
+          "Rename pins like import_lcsc_footprint renames pads (default true); false keeps EasyEDA's numbers",
+        ),
+      mountPadName: z
+        .string()
+        .optional()
+        .describe("Number for the mounting/shell pin (default MP; SH on a USB-C receptacle)"),
+      overwrite: z.boolean().optional().describe("Replace an existing symbol of the same name"),
+      refresh: z.boolean().optional().describe("Ignore the cache and fetch again"),
+      register: z
+        .boolean()
+        .optional()
+        .describe("Register the library in sym-lib-table (default true when projectPath is given)"),
+      scope: z.enum(["project", "global"]).optional().describe("Library table to register in"),
+      maxWaitSeconds: z
+        .number()
+        .min(0)
+        .optional()
+        .describe("Longest wait for a free EasyEDA request slot, seconds (default 65)"),
+    },
+    async (args: Record<string, unknown>) => {
+      const result = await callKicadScript("import_lcsc_symbol", args);
       return formatKicadResult(result);
     },
   );
@@ -208,7 +310,8 @@ Summary first: {counts{footprints, ok, missing, unresolved, none, hidden}, missi
     "attach_lcsc_models",
     `Attach EasyEDA's STEP model to footprints by their LCSC number. The model is placed by matching the EasyEDA land pattern's pads to the KiCad footprint's pads BY NUMBER (rotation in 90 deg steps + offset; numbers break symmetric outlines such as a 2x8 header that matches itself rotated 180 deg); a fit worse than tolerance, too few common pad numbers or an ambiguous fit is reported, not guessed.
 Library mode (footprintPath: a .kicad_mod or a .pretty folder): downloads the STEP into <library>.3dshapes (or modelDir) and writes the model into each footprint file; the LCSC number comes from the footprint's LCSC property, lcsc (one file) or lcsc {footprintName: 'C123'}. Board mode (boardPath + refs): computes offset/rotate for placed footprints and downloads the STEP into <project>/LCSC.3dshapes, without editing the board (apply with add_component_3d_model). onlyMissing (default true) skips footprints whose model already resolves. EasyEDA requests are cached and paced like import_lcsc_footprint. Check the result in the 3D viewer.
-Returns {counts{footprints, done, skipped, failed}, results:[{footprint|ref, lcsc, status, match{matched, theta, residual}, offset, rotate, model, error?}]}.`,
+A part EasyEDA has no 3D model for is skipped (model:'none', counted in counts.noModel and named in the message), not failed. A footprint import_lcsc_footprint wrote whose pads were renumbered (MP/SH, stacked A1/B12, symbol pins) is matched by position when its numbers do not match (match.method 'position').
+Returns {counts{footprints, done, skipped, noModel, failed}, results:[{footprint|ref, lcsc, status, model: written|computed|none|failed, match{matched, theta, residual, method?}, offset, rotate, modelFile, error?}]}.`,
     {
       footprintPath: z
         .string()

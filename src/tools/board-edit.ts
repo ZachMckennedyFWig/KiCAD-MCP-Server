@@ -167,6 +167,51 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
   );
 
   server.tool(
+    "remove_items",
+    "Delete board items by uuid: tracks, arcs, vias, zones (rule areas included), drawings and " +
+      "footprints (MCP_ISSUES #45). Each entry is a full uuid or a unique prefix of 4+ characters " +
+      "(the 8-character ids query_region and the copper reports print); an ambiguous prefix is " +
+      "never guessed. Unless allowMissing, nothing is deleted when any entry is unknown or " +
+      "ambiguous. Locked items are kept unless includeLocked. Items go through BOARD.Delete, so " +
+      "the worker stays healthy; in Code Mode use kicad.remove_items(uuids=[...]) instead of " +
+      "pcbnew's board.Remove(), which corrupts the worker in KiCad 10. Summary-first: {success, " +
+      "message, requested, removed: {count, byKind}, notFound?, ambiguous?, tooShort?, " +
+      "wrongKind?, skippedLocked? (each cut to `limit`, with counts), items? (detail items|full), " +
+      "drc?}.",
+    {
+      uuids: z
+        .array(z.string())
+        .min(1)
+        .describe("Item uuids or unique prefixes (4+ characters, e.g. the 8-character short ids)"),
+      kinds: z
+        .array(z.enum(["track", "arc", "via", "zone", "drawing", "footprint"]))
+        .optional()
+        .describe("Only delete items of these kinds; others are reported in wrongKind"),
+      includeLocked: z
+        .boolean()
+        .optional()
+        .describe("Delete locked items too (default false: they are kept and listed)"),
+      allowMissing: z
+        .boolean()
+        .optional()
+        .describe(
+          "Delete what was found even if some entries are unknown or ambiguous (default false: " +
+            "nothing is deleted then)",
+        ),
+      detail: z
+        .enum(["summary", "items", "full"])
+        .optional()
+        .describe(
+          "summary (default): counts and the first `limit` problems; items: also the first " +
+            "`limit` removed items; full: every item and problem",
+        ),
+      limit: z.number().int().min(0).optional().describe("Entries listed per list (default 10)"),
+      ...mutationParams,
+    },
+    async (args) => formatKicadResult(await callKicadScript("remove_items", args)),
+  );
+
+  server.tool(
     "unroute",
     "Rip up routing (MCP_ISSUES E1, MCP_WISHLIST rip-up by region/DRC/pads). Select with any of: " +
       "nets (names/globs); region (box or polygon, regionMode inside|touch; layers narrows any " +
@@ -465,7 +510,7 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
       "rules looser than the fab), region intrusion (allowed_nets/forbidden_nets, forbid_regions), " +
       "plane-split crossings for no_plane_split_crossing classes (from the zones on the plane " +
       "layers), class width and preferred layer, GND SMD pads without a nearby via, exposed pads " +
-      "without vias, decoupling distance. Compact like run_drc: counts, first `limit` items, and a " +
+      "without vias, decoupling distance, vias in SMD pads (checks: {no_via_in_pad: true}). Compact like run_drc: counts, first `limit` items, and a " +
       "delta against the previous check. run_drc appends the same summary when a profile exists. " +
       "Reviewed findings can be waived in the profile (waivers: [{rule, ref?, pin?, net?, reason}]; " +
       "rule/ref are globs): they are reported under `waived` (count, byRule, items with the reason, " +
@@ -484,7 +529,7 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
         .array(z.string())
         .optional()
         .describe(
-          "Run only these: fab, regions, netclasses, or a checks: key such as decoupling_within_mm",
+          "Run only these: fab, regions, netclasses, or a checks: key such as decoupling_within_mm or no_via_in_pad",
         ),
       record: z
         .boolean()
