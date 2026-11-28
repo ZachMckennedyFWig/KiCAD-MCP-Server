@@ -29,6 +29,8 @@ import math
 import os
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from commands import merge_routes as merge_mod
+from commands import pin_audit as audit_mod
 from utils import copper_geometry as cg
 from utils import poly2d as g
 from utils.board_items import delete_board_item
@@ -411,11 +413,11 @@ class RepairCommands:
 
         return BoardEditCommands(self.board, save_board=self.save_board, run_drc=self.run_drc)
 
-    def _guard(self, name: str, fn: Callable[[Dict[str, Any]], Dict[str, Any]], params):
+    def _guard(self, name: str, run: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
         if not self.board:
             return _fail("No board is loaded", "Load or create a board first")
         try:
-            return fn(params or {})
+            return run()
         except ValueError as exc:
             return _fail(f"Invalid {name} request; the board is unchanged", str(exc))
         except Exception as exc:
@@ -425,26 +427,21 @@ class RepairCommands:
     # ------------------------------------------------------------ public tools
 
     def drop_plane_vias(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        return self._guard("drop_plane_vias", self._drop_plane_vias, params)
+        return self._guard("drop_plane_vias", lambda: self._drop_plane_vias(params or {}))
 
     def merge_close_vias(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        return self._guard("merge_close_vias", self._merge_close_vias, params)
+        return self._guard("merge_close_vias", lambda: self._merge_close_vias(params or {}))
 
     def merge_routes(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        from commands.merge_routes import merge_routes
-
-        return self._guard("merge_routes", lambda p: merge_routes(self, p), params)
+        return self._guard("merge_routes", lambda: merge_mod.merge_routes(self, params or {}))
 
     def escape_audit(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        from commands.pin_audit import escape_audit
-
-        return self._guard("escape_audit", lambda p: escape_audit(self.board, p), params)
+        return self._guard("escape_audit", lambda: audit_mod.escape_audit(self.board, params or {}))
 
     def check_decap_orientation(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        from commands.pin_audit import check_decap_orientation
-
         return self._guard(
-            "check_decap_orientation", lambda p: check_decap_orientation(self.board, p), params
+            "check_decap_orientation",
+            lambda: audit_mod.check_decap_orientation(self.board, params or {}),
         )
 
     # ------------------------------------------------------------ drop_plane_vias

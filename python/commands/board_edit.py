@@ -40,6 +40,7 @@ import os
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pcbnew
+from commands import board_repair as br
 from utils import check_summary
 from utils import poly2d as g
 from utils.board_items import delete_board_item
@@ -761,8 +762,6 @@ class BoardEditCommands:
         err = self._no_board()
         if err:
             return err
-        from commands import board_repair as br
-
         nets = params.get("nets") or ([params["net"]] if params.get("net") else None)
         if isinstance(nets, str):
             nets = [nets]

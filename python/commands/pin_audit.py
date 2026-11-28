@@ -26,13 +26,6 @@ import re
 from collections import Counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from commands.board_repair import (
-    board_holes,
-    expand_nets,
-    pad_copper_layer,
-    pad_label,
-    zone_regions,
-)
 from utils import copper_geometry as cg
 from utils.summarize import group_counts, resolve_limit, summarize_items
 
@@ -114,6 +107,15 @@ def _describe(s: cg.Shape) -> str:
 
 def escape_audit(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     import pcbnew
+
+    # Imported here: commands.board_repair imports this module.
+    from commands.board_repair import (
+        board_holes,
+        expand_nets,
+        pad_copper_layer,
+        pad_label,
+        zone_regions,
+    )
 
     refs = params.get("refs")
     if isinstance(refs, str):
@@ -370,6 +372,8 @@ def escape_audit(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
 
 def check_decap_orientation(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     import pcbnew
+
+    from commands.board_repair import pad_label
 
     refs = params.get("refs")
     if isinstance(refs, str):
