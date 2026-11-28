@@ -195,7 +195,10 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
         .enum(["inside", "touch"])
         .optional()
         .describe("inside (default): wholly inside the region; touch: any part"),
-      layers: z.array(z.string()).optional().describe("Only these copper layers (vias spanning them)"),
+      layers: z
+        .array(z.string())
+        .optional()
+        .describe("Only these copper layers (vias spanning them)"),
       fromDrc: z
         .union([z.boolean(), z.array(z.string())])
         .optional()
@@ -205,7 +208,9 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
       drcReport: z
         .string()
         .optional()
-        .describe("Use this kicad-cli DRC JSON (or run_drc violations file) instead of running DRC"),
+        .describe(
+          "Use this kicad-cli DRC JSON (or run_drc violations file) instead of running DRC",
+        ),
       includeWarnings: z
         .boolean()
         .optional()
@@ -213,8 +218,13 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
       nearPads: z
         .array(z.string())
         .optional()
-        .describe("Boxed-in pins 'REF.PAD', e.g. ['U101.7']: remove OTHER nets' copper around them"),
-      radius: z.number().optional().describe("nearPads radius in mm from the pad centre to the copper edge (default 0.5)"),
+        .describe(
+          "Boxed-in pins 'REF.PAD', e.g. ['U101.7']: remove OTHER nets' copper around them",
+        ),
+      radius: z
+        .number()
+        .optional()
+        .describe("nearPads radius in mm from the pad centre to the copper edge (default 0.5)"),
       keepLocked: z.boolean().optional().describe("Keep locked copper (default true)"),
       includeLocked: z.boolean().optional().describe("Older spelling of keepLocked=false"),
       keepNets: z.array(z.string()).optional().describe("Nets (names/globs) never removed"),

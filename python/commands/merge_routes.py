@@ -64,8 +64,20 @@ def _zone_inside(z: Any, poly: g.Polygon) -> bool:
 
 
 def _copy(pcbnew: Any, item: Any) -> Any:
-    ctor = getattr(pcbnew, item.GetClass() if item.GetClass() != "ZONE" else "ZONE")
-    dup = ctor(item)
+    """A board-less duplicate of ``item`` with the same geometry, flags and UUID.
+
+    ``Duplicate`` is used rather than the SWIG constructors: ``pcbnew.PCB_TRACK(track)``
+    resolves to ``PCB_TRACK(BOARD_ITEM* parent)`` and returns an empty track at (0, 0).
+    ``Duplicate`` assigns a fresh UUID, so the original one is set back afterwards.
+    """
+    try:
+        dup = item.Duplicate(False)  # KiCad 10 zones: Duplicate(addToParentGroup)
+    except TypeError:
+        dup = item.Duplicate()
+    if type(dup).__name__ in ("BOARD_ITEM", "EDA_ITEM"):
+        cast = getattr(pcbnew, f"Cast_to_{item.GetClass()}", None)
+        if cast is not None:
+            dup = cast(dup)
     try:
         dup.SetParentGroup(None)  # never carry a group pointer into another board
     except Exception:
@@ -264,10 +276,7 @@ def merge_routes(cmd: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         dup = _copy(pcbnew, item)
         if net is not None:
             dup.SetNet(net)
-        if fresh:
-            dup.ResetUuid()
-        else:
-            # The PCB_VIA copy constructor does not carry the UUID over (KiCad 10).
+        if not fresh:
             dup.SetUuid(pcbnew.KIID(_uuid(item)))
         built.append(dup)
     baseline = dest_edit._drc_baseline(params)

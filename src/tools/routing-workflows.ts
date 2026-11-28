@@ -145,7 +145,9 @@ export function registerRoutingWorkflowTools(server: McpServer, callKicadScript:
               ]),
             )
             .optional()
-            .describe("Boxes {x1,y1,x2,y2} or polygons [[x,y],...] (mm): no pad fanned out, no via placed inside"),
+            .describe(
+              "Boxes {x1,y1,x2,y2} or polygons [[x,y],...] (mm): no pad fanned out, no via placed inside",
+            ),
         })
         .optional()
         .describe(

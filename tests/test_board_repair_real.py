@@ -174,7 +174,9 @@ def _pad(board, ref, num):
 
 def test_drop_plane_vias_front_and_back(pcbnew, board):
     n_before = len(board.GetTracks())
-    dry = _repair(board).drop_plane_vias({"nets": ["GND"], "items": ["R1.2", "R2.2"], "dryRun": True})
+    dry = _repair(board).drop_plane_vias(
+        {"nets": ["GND"], "items": ["R1.2", "R2.2"], "dryRun": True}
+    )
     assert dry["success"] and dry["closedCount"] == 2, dry
     assert len(board.GetTracks()) == n_before
 
@@ -228,7 +230,9 @@ def test_merge_close_vias(pcbnew, board):
     assert res["mergedCount"] == 1 and len(board.GetTracks()) == 5
     res = _repair(board).merge_close_vias({"nets": ["GND"]})
     assert res["success"] and res["mergedCount"] == 1, res
-    gnd_vias = [v for v in board.GetTracks() if v.GetClass() == "PCB_VIA" and v.GetNetname() == "GND"]
+    gnd_vias = [
+        v for v in board.GetTracks() if v.GetClass() == "PCB_VIA" and v.GetNetname() == "GND"
+    ]
     assert [_uuid(v) for v in gnd_vias] == [_uuid(a)]  # the locked via stays
     assert _xy(pcbnew, t.GetEnd()) == pytest.approx((5, 30))  # its end moved onto it
     assert _repair(board).merge_close_vias({"nets": ["GND"]})["mergedCount"] == 0
@@ -271,6 +275,15 @@ def test_merge_routes_keeps_uuids(pcbnew, board, tmp_path):
     assert res["added"]["uuidsKept"] == 2
     uuids = {_uuid(t) for t in board.GetTracks()}
     assert want <= uuids
+    by_uuid = {_uuid(t): t for t in board.GetTracks()}
+    copied = by_uuid[_uuid(new_t)]
+    assert copied.GetNetname() == "B" and copied.IsLocked() is False
+    assert _xy(pcbnew, copied.GetStart()) == pytest.approx((20, 4))
+    assert _xy(pcbnew, copied.GetEnd()) == pytest.approx((26, 4))
+    assert pcbnew.ToMM(copied.GetWidth()) == pytest.approx(0.2)
+    cv = by_uuid[_uuid(new_v)]
+    assert _xy(pcbnew, cv.GetPosition()) == pytest.approx((26, 4))
+    assert pcbnew.ToMM(cv.GetDrillValue()) == pytest.approx(0.3)
     assert _uuid(keep_out) in uuids and _uuid(locked_in) in uuids
     assert _uuid(old_in) not in uuids
     pcbnew.SaveBoard(board.GetFileName(), board)
@@ -429,3 +442,26 @@ def test_delete_trace_accepts_a_unique_uuid_prefix(pcbnew, board):
     res = rc.delete_trace({"traceUuid": _uuid(t)[:8]})
     assert res["success"] and res["uuid"] == _uuid(t)
     assert all(_uuid(x) != res["uuid"] for x in board.GetTracks())
+
+
+def test_merge_routes_copies_zones_inside_the_region(pcbnew, board, tmp_path):
+    src = pcbnew.LoadBoard(board.GetFileName())
+    z = pcbnew.ZONE(src)
+    z.SetLayer(pcbnew.F_Cu)
+    z.SetNet(src.FindNet("A"))
+    for x, y in [(16, 2), (22, 2), (22, 6), (16, 6)]:
+        z.AppendCorner(_v(pcbnew, x, y), -1)
+    src.Add(z)
+    zu = _uuid(z)
+    src_path = tmp_path / "zones.kicad_pcb"
+    pcbnew.SaveBoard(str(src_path), src)
+    region = {"x1": 15, "y1": 1, "x2": 30, "y2": 9}
+    res = _repair(board).merge_routes(
+        {"fromBoard": str(src_path), "region": region, "includeZones": True}
+    )
+    assert res["success"] and res["zones"] == {"removed": 0, "added": 1}, res
+    zones = {_uuid(x): x for x in board.Zones()}
+    assert zu in zones and zones[zu].GetNetname() == "A"
+    assert zones[zu].Outline().COutline(0).PointCount() == 4
+    # the In1 plane is not inside the region and stays
+    assert len(zones) == 2

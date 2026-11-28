@@ -378,6 +378,8 @@ def check_decap_orientation(board: Any, params: Dict[str, Any]) -> Dict[str, Any
     cap_prefixes = [str(p) for p in (params.get("capPrefixes") or ["C"])]
     max_d = float(params.get("maxDistanceMm", 4.0))
     tol = float(params.get("toleranceMm", 0.05))
+    min_align = float(params.get("minAlignment", 0.5))
+    all_pairs = bool(params.get("allPairs", False))
     min_pins = int(params.get("minPins", 4))
     include_ok = bool(params.get("includeOk", False))
     limit = resolve_limit(params)
@@ -418,6 +420,8 @@ def check_decap_orientation(board: Any, params: Dict[str, Any]) -> Dict[str, Any
                 na, nb = a.GetNetname(), b.GetNetname()
                 if na == nb or "unconnected-" in na.lower() or "unconnected-" in nb.lower():
                     continue
+                if not all_pairs and not (is_power_net(na) or is_power_net(nb)):
+                    continue  # decoupling serves a supply/ground pin pair
                 pa, pb = centres[i], centres[j]
                 if math.hypot(pa[0] - pb[0], pa[1] - pb[1]) > 1.6 * pitch + 1e-6:
                     continue
@@ -433,6 +437,13 @@ def check_decap_orientation(board: Any, params: Dict[str, Any]) -> Dict[str, Any
                     ca, cb = info["pos"][na], info["pos"][nb]
                     straight = math.dist(ca, pa) + math.dist(cb, pb)
                     crossed = math.dist(ca, pb) + math.dist(cb, pa)
+                    # Alignment of the cap's A->B pad axis with the pins' A->B axis: -1 is
+                    # a cap lying along the pin row the wrong way round; near 0 the cap is
+                    # across the row and its orientation hardly matters.
+                    va = (cb[0] - ca[0], cb[1] - ca[1])
+                    vp = (pb[0] - pa[0], pb[1] - pa[1])
+                    norm = math.hypot(*va) * math.hypot(*vp)
+                    align = (va[0] * vp[0] + va[1] * vp[1]) / norm if norm else 0.0
                     best[cref] = {
                         "_d": d,
                         "cap": cref,
@@ -445,7 +456,8 @@ def check_decap_orientation(board: Any, params: Dict[str, Any]) -> Dict[str, Any
                         "distanceMm": round(d, 3),
                         "straightMm": round(straight, 3),
                         "crossedMm": round(crossed, 3),
-                        "swapped": straight > crossed + tol,
+                        "alignment": round(align, 2),
+                        "swapped": straight > crossed + tol and align <= -min_align,
                     }
 
     rows = sorted(best.values(), key=lambda r: (not r["swapped"], r["cap"]))

@@ -369,10 +369,9 @@ def end_connections(board: Any, net: str, x: float, y: float, skip: Any = None) 
             if p.GetNetname() != net:
                 continue
             bb = p.GetBoundingBox()
-            if (
-                cg.mm(bb.GetLeft()) <= x <= cg.mm(bb.GetRight())
-                and cg.mm(bb.GetTop()) <= y <= cg.mm(bb.GetBottom())
-            ):
+            if cg.mm(bb.GetLeft()) <= x <= cg.mm(bb.GetRight()) and cg.mm(
+                bb.GetTop()
+            ) <= y <= cg.mm(bb.GetBottom()):
                 n += 1
     return n
 
@@ -682,6 +681,7 @@ class RepairCommands:
             vr = vsize / 2
             found = None
             reasons: Dict[str, int] = {}
+            outer: Dict[str, int] = {}  # rejections in the outer half of the search
             for ax, ay in anchor_pts:
                 k = 0
                 while True:
@@ -697,13 +697,18 @@ class RepairCommands:
                             why = "stubClearance"
                     if why:
                         reasons[why] = reasons.get(why, 0) + 1
+                        if r >= rmax / 2:
+                            outer[why] = outer.get(why, 0) + 1
                         continue
                     found = (r, ax, ay, vx, vy)
                     break
                 if found:
                     break
             if not found:
-                main = max(reasons.items(), key=lambda kv: kv[1])[0] if reasons else "noSite"
+                # Near the anchor every spot is "in the pad"; what blocks the outer ring
+                # is the useful answer.
+                tally = outer or reasons
+                main = max(tally.items(), key=lambda kv: kv[1])[0] if tally else "noSite"
                 entry.update(status="unclosed", reason=main, rejected=reasons)
                 continue
             r, ax, ay, vx, vy = found

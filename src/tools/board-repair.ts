@@ -128,7 +128,10 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
         .describe("inside (default): items wholly inside; touch: any part (both boards)"),
       nets: z.array(z.string()).optional().describe("Only these nets (names/globs)"),
       layers: z.array(z.string()).optional().describe("Only these copper layers"),
-      kinds: z.array(z.enum(["track", "arc", "via"])).optional().describe("Default: all"),
+      kinds: z
+        .array(z.enum(["track", "arc", "via"]))
+        .optional()
+        .describe("Default: all"),
       includeZones: z
         .boolean()
         .optional()
@@ -152,7 +155,10 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
       "list the nets/items blocking them (e.g. 'U103.6 boxed by BST_EN, SYS_SW'). Returns " +
       "{counts: {parts, pins, ok, boxed}, boxed[], blockingNets, byEscape}.",
     {
-      refs: z.array(z.string()).optional().describe("Only these parts (audited whatever their pitch)"),
+      refs: z
+        .array(z.string())
+        .optional()
+        .describe("Only these parts (audited whatever their pitch)"),
       nets: z
         .array(z.string())
         .optional()
@@ -177,20 +183,37 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
 
   server.tool(
     "check_decap_orientation",
-    "Read-only: for each pair of adjacent IC pins on two nets that a nearby 2-pin capacitor " +
-      "connects (VDD/VSS pairs and the like), flag caps whose pads are swapped relative to the " +
-      "pins, so each pin's link must cross the other's exit. Fix: rotate the cap 180 degrees. " +
+    "Read-only: for each pair of adjacent IC pins (one on a supply/ground net) that a nearby " +
+      "2-pin capacitor connects, flag caps lying along the pin row with their pads swapped " +
+      "relative to the pins, so each pin's link must cross the other's exit (the C203 case). " +
+      "Fix: rotate the cap 180 degrees. " +
       "Returns {counts: {checked, swapped}, swapped[]: {cap, ic, pins, capPads, straightMm, " +
       "crossedMm, fix}}.",
     {
-      refs: z.array(z.string()).optional().describe("Only these ICs (default: parts with >= minPins pads)"),
-      capPrefixes: z.array(z.string()).optional().describe('Capacitor reference prefixes (default ["C"])'),
+      refs: z
+        .array(z.string())
+        .optional()
+        .describe("Only these ICs (default: parts with >= minPins pads)"),
+      capPrefixes: z
+        .array(z.string())
+        .optional()
+        .describe('Capacitor reference prefixes (default ["C"])'),
       maxDistanceMm: z
         .number()
         .optional()
         .describe("Cap centre to the pin pair's midpoint (default 4)"),
       minPins: z.number().int().optional().describe("Smallest IC pad count checked (default 4)"),
       toleranceMm: z.number().optional().describe("Swap margin in mm (default 0.05)"),
+      minAlignment: z
+        .number()
+        .optional()
+        .describe(
+          "How anti-parallel the cap's pad axis must be to the pins' axis, 0..1 (default 0.5); caps lying across the pin row are not flagged",
+        ),
+      allPairs: z
+        .boolean()
+        .optional()
+        .describe("Also pin pairs without a supply/ground net (e.g. op-amp feedback caps)"),
       includeOk: z.boolean().optional().describe("Also list correctly oriented caps"),
       ...listing,
     },
