@@ -9,6 +9,8 @@ pcbnew rewrites). Keys in use:
   ``router.neck_width_um``; the A* router: near pads).
 - ``drcExclusions``: ``[{"type": ..., "refs": [...], "reason": ...}]``, accepted DRC findings.
 - ``mechanical``: placement constraints (intentional overhangs, edge distances).
+- ``netTags``: ``{"<net or net class>": ["switching" | "keepShort", ...]}``, read by the A* router's
+  length sanity check.
 
 All functions are best-effort: a missing or unreadable file reads as empty settings.
 """
@@ -62,3 +64,19 @@ def neck_down(any_project_file: str) -> Dict[str, Dict[str, float]]:
     """``{"<net class>": {"width", "clearance", "withinMm"}}`` (mm)."""
     value = load(any_project_file).get("neckDown", {})
     return value if isinstance(value, dict) else {}
+
+
+def net_tags(any_project_file: str) -> Dict[str, list]:
+    """``{"<net or net class>": ["switching", "keepShort", ...]}`` (key ``netTags``).
+
+    Read by ``route_connection`` for its length sanity check: ``keepShort`` refuses routes longer
+    than 2x the straight distance, ``switching`` refuses beyond 1.5x and warns about vias.
+    """
+    value = load(any_project_file).get("netTags", {})
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(k): [str(t) for t in v] if isinstance(v, list) else [str(v)]
+        for k, v in value.items()
+        if v
+    }

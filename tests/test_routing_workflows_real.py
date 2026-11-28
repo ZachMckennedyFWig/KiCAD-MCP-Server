@@ -215,7 +215,13 @@ def test_route_connection_avoid_region_and_missing_connection_mode(pcbnew, tmp_p
     board, _ = _build(pcbnew, tmp_path, gnd_zone=False)
     region = {"x1": 15, "y1": 10, "x2": 25, "y2": 20}
     res = RouterCommands(board).route_connection(
-        {"net": "SIG", "avoidRegions": [region], "layersAllowed": ["F.Cu"], "dryRun": True}
+        {
+            "net": "SIG",
+            "avoidRegions": [region],
+            "layersAllowed": ["F.Cu"],
+            "dryRun": True,
+            "detail": "full",
+        }
     )
     assert res["success"] is True, res
     assert {res["from"], res["to"]} == {"R1.2", "R2.1"}  # picked the missing connection

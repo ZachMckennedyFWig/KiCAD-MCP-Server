@@ -1637,6 +1637,9 @@ class KiCADInterface(SchematicHandlersMixin):
         "fanout_to_planes",
         "route_connection",
         "route_bus",
+        # route_nets / route_diff_pair (A* workstream); dry runs and async starts skip the save.
+        "route_nets",
+        "route_diff_pair",
         # tune_length returns dryRun / _skipAutoSave when it wrote nothing.
         "tune_length",
     }

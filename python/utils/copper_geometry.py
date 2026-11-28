@@ -320,6 +320,19 @@ class Rules:
         self._cache[net] = rules
         return rules
 
+    def class_of(self, net: str) -> str:
+        """Name of the project net class that applies to ``net`` ("Default" if none)."""
+        names = self.assignments.get(net) or []
+        if not names:
+            for pattern, cls in self.patterns:
+                if fnmatch.fnmatchcase(net, pattern):
+                    names = [cls]
+                    break
+        for name in names:
+            if name in self.classes:
+                return name
+        return "Default"
+
     def clearance(self, net_a: str, net_b: str) -> float:
         return max(self.for_net(net_a)["clearance"], self.for_net(net_b)["clearance"])
 
