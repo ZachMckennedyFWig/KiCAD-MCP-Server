@@ -141,6 +141,10 @@ NODE_PATH="$(command -v node || true)"
 
 [[ -f "$DIST_JS" ]] || fail "Missing build artifact: $DIST_JS. Run 'npm install && npm run build' first."
 
+# Freerouting (autorouter): installs or updates ~/.kicad-mcp/freerouting.jar to the recommended
+# build. Not fatal: the MCP also installs it on first use.
+"$NODE_PATH" "$REPO_ROOT/scripts/install-freerouting.mjs"   || echo "WARN: Freerouting was not installed; run 'npm run freerouting:install' later."
+
 # Read before find_pcbnew_python reuses KICAD_PYTHON for its result.
 KICAD_PYTHON_OVERRIDE="${KICAD_PYTHON:-}"
 

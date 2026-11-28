@@ -6945,6 +6945,14 @@ print("ok")
             ver = pcbnew.GetBuildVersion()
             elapsed = time.monotonic() - start
             logger.info(f"Warm-up complete: pcbnew {ver} ({elapsed:.1f}s)")
+            # Existing installs pick up the recommended Freerouting build by themselves
+            # (background thread; KICAD_MCP_FREEROUTING_AUTO_UPDATE=0 turns it off).
+            try:
+                from utils.freerouting_install import ensure_installed_in_background
+
+                ensure_installed_in_background()
+            except Exception as exc:  # never fail the warm-up for this
+                logger.warning(f"Freerouting update check failed: {exc}")
             return {"success": True, "version": ver, "elapsed_s": round(elapsed, 1)}
         except Exception as exc:
             elapsed = time.monotonic() - start

@@ -40,6 +40,8 @@ _hide_console_windows()
 # IPC switch connects to it and tests run against the live session instead of
 # the stubs. Tests that exercise IPC patch kicad_interface.KICAD_BACKEND.
 os.environ.setdefault("KICAD_BACKEND", "swig")
+# Tests never download the Freerouting JAR.
+os.environ.setdefault("KICAD_MCP_FREEROUTING_AUTO_UPDATE", "0")
 
 # ---------------------------------------------------------------------------
 # pcbnew stub — kicad_interface.py accesses pcbnew.__file__ and

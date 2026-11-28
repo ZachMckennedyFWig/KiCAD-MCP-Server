@@ -1,0 +1,9 @@
+{
+  "_comment": "The Freerouting build the MCP installs and keeps up to date (python/utils/freerouting_install.py, scripts/install-freerouting.mjs). Bump version, url and sha256 together when a new build is released.",
+  "version": "2.6.1-fast.1",
+  "url": "https://github.com/ZachMckennedyFWig/freerouting/releases/download/v2.6.1-fast.1/freerouting-2.6.1-fast.1.jar",
+  "sha256": "df703426edd369f77c3eb8a670a8194fef6130a9b1975130622004dade654a65",
+  "sizeBytes": 66243600,
+  "javaRequired": 25,
+  "notes": "Freerouting 2.6 tuned for headless runs: faster start-up and routing engine, optimizer that applies every improvement of a pass, stop file (-Dfreerouting.stop_file) and clearance violation list in --router.result_json."
+}

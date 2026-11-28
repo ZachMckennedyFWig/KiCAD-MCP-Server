@@ -64,6 +64,7 @@ ORCHESTRATION_KEYS = (
     "async",
     "nets",
     "lockExisting",
+    "region",
     "stripRuleAreas",
     "forbidRegionsForNets",
     "passes",
@@ -248,6 +249,65 @@ def lock_existing_wiring(dsn: str) -> Tuple[str, int]:
     section = dsn[s:e]
     new, n = re.subn(r"\(type\s+(?:route|protect|normal)\)", "(type fix)", section)
     return dsn[:s] + new + dsn[e:], n
+
+
+_WIRE_COORDS_RE = re.compile(
+    r"\((?:path|polyline_path)\s+" + r'(?:"[^"]*"|[^\s()]+)' + r"\s+[-\d.eE]+\s+([-\d.eE\s]+)\)"
+)
+_VIA_COORDS_RE = re.compile(r"\(via\s+" + r'(?:"[^"]*"|[^\s()]+)' + r"\s+([-\d.eE]+)\s+([-\d.eE]+)")
+
+
+def lock_wiring_outside(dsn: str, polygon_mm: Sequence[Tuple[float, float]]) -> Tuple[str, int]:
+    """Fix (lock) every existing wire and via that has a point outside ``polygon_mm`` (board mm,
+    KiCad frame); wiring wholly inside stays movable. DSN coordinates are um with y up."""
+    blk = _find_block(dsn, "wiring")
+    if not blk:
+        return dsn, 0
+
+    def outside(x_um: float, y_um: float) -> bool:
+        return not point_in_polygon(x_um / 1000.0, -y_um / 1000.0, polygon_mm)
+
+    edits: List[Tuple[int, int, str]] = []
+    for s_, e_ in _children(dsn, *blk):
+        expr = dsn[s_:e_]
+        pts: List[Tuple[float, float]] = []
+        m = _WIRE_COORDS_RE.search(expr)
+        if m:
+            nums = [float(v) for v in m.group(1).split()]
+            pts = list(zip(nums[0::2], nums[1::2]))
+        else:
+            m = _VIA_COORDS_RE.search(expr)
+            if m:
+                pts = [(float(m.group(1)), float(m.group(2)))]
+        if pts and any(outside(x, y) for x, y in pts):
+            new, n = re.subn(r"\(type\s+(?:route|protect|normal)\)", "(type fix)", expr)
+            if n:
+                edits.append((s_, e_, new))
+            elif "(type" not in expr:
+                edits.append((s_, e_, expr[:-1].rstrip() + " (type fix))"))
+    return _splice(dsn, edits), len(edits)
+
+
+def region_outside_strips(
+    region: Sequence[Tuple[float, float]], board_box: Tuple[float, float, float, float]
+) -> List[List[Tuple[float, float]]]:
+    """Rectangles (board mm) covering the board box outside the region's bounding box: hard
+    keepouts that keep a region-limited autoroute inside the region."""
+    xs = [p[0] for p in region]
+    ys = [p[1] for p in region]
+    rx1, ry1, rx2, ry2 = min(xs), min(ys), max(xs), max(ys)
+    bx1, by1, bx2, by2 = board_box
+    bx1, by1, bx2, by2 = bx1 - 1, by1 - 1, bx2 + 1, by2 + 1
+    strips = []
+    for x1, y1, x2, y2 in (
+        (bx1, by1, bx2, ry1),  # above (KiCad y down)
+        (bx1, ry2, bx2, by2),  # below
+        (bx1, ry1, rx1, ry2),  # left
+        (rx2, ry1, bx2, ry2),  # right
+    ):
+        if x2 - x1 > 1e-6 and y2 - y1 > 1e-6:
+            strips.append([(x1, y1), (x2, y1), (x2, y2), (x1, y2)])
+    return strips
 
 
 def restrict_to_nets(dsn: str, nets: Iterable[str]) -> Tuple[str, Dict[str, Any]]:
@@ -826,6 +886,9 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
     )
     if cfg["lockExisting"]:
         dsn, dsn_report["lockedWiring"] = lock_existing_wiring(dsn)
+    region = cfg.get("region")
+    if region and cfg.get("lockOutside", True) and not cfg["lockExisting"]:
+        dsn, dsn_report["lockedWiringOutsideRegion"] = lock_wiring_outside(dsn, region)
     nets = cfg.get("nets")
     if nets:
         dsn, dsn_report["netFilter"] = restrict_to_nets(dsn, nets)
@@ -851,8 +914,27 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
             hard_regions.append(reg)
         else:
             soft_regions.append(reg)
+    if region and cfg.get("boardBoxMm"):
+        strips = region_outside_strips(region, cfg["boardBoxMm"])
+        for poly in strips:
+            hard_regions.append(
+                {"index": "region", "polygon": poly, "layers": copper_layers, "nets": []}
+            )
+        dsn_report["regionKeepouts"] = len(strips)
     if hard_regions:
         dsn, dsn_report["forbidKeepoutsAdded"] = add_region_keepouts(dsn, hard_regions)
+    rules_path = None
+    if cfg.get("signalLayers") or cfg.get("layerTraceCosts"):
+        from commands.freerouting import _signal_layer_rules
+
+        rules_text, restricted = _signal_layer_rules(
+            dsn, cfg.get("signalLayers") or [], cfg.get("layerTraceCosts") or {}, design_name=stem
+        )
+        if rules_text:
+            rules_path = os.path.join(stage, stem + ".rules")
+            with open(rules_path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(rules_text)
+            dsn_report["restrictedLayers"] = restricted
     with open(dsn_path, "w", encoding="utf-8", newline="") as fh:
         fh.write(dsn)
     result["dsn"] = dsn_report
@@ -889,6 +971,8 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
     schedule = cfg["passSchedule"]
     attempt_results = []
     best = None
+    best_result_json = None
+    keep_best_on_cancel = False
     best_tail: List[str] = []
     stop_reason = None
     # Freerouting routes on one thread, so best-of-N attempts run side by side
@@ -913,6 +997,9 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
             os.remove(a_ses)
         except FileNotFoundError:
             pass
+        stop_file = os.path.join(stage, f"STOP-{idx + 1}")
+        result_json = os.path.splitext(a_ses)[0] + ".result.json"
+        user_data = os.path.join(stage, f"fr-userdata-{idx + 1}")
         cmd = _build_freerouting_cmd(
             cfg["jar"],
             dsn_path,
@@ -920,8 +1007,15 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
             mp,
             cfg["useDocker"],
             single_thread=attempts > 1,
+            rules_path=rules_path,
             design_files=kicad_rule_files,
+            job_timeout=cfg.get("jobTimeout"),
+            router_args=cfg.get("routerArgs"),
+            stop_file=stop_file,
+            result_json=result_json,
+            user_data_dir=user_data,
         )
+        fast = "-Dfreerouting.stop_file=" in " ".join(cmd)
         tracker = FreeroutingProgress(ctx, mp, idx + 1, attempts, group=group)
         rule_lines: List[str] = []
 
@@ -931,14 +1025,18 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
                 rule_lines.append(line)
 
         ctx.log(f"--- Freerouting attempt {idx + 1}/{attempts} (max passes {mp}) ---")
+        env = dict(os.environ)
+        env["FREEROUTING__USER_DATA_PATH"] = user_data
         res = run_process(
             ctx,
             cmd,
             cwd=stage,
+            env=env,
             timeout=cfg["timeout"],
             stall_timeout=cfg.get("stallTimeout"),
             on_line=_on_line,
             log_prefix=f"[{idx + 1}] " if group is not None else "",
+            stop_file=stop_file if fast else None,
         )
         if group is not None:
             group.update(idx + 1, 1.0, f"Freerouting attempt {idx + 1}/{attempts} finished")
@@ -949,6 +1047,7 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
             "res": res,
             "tracker": tracker,
             "rule_lines": rule_lines,
+            "resultJson": result_json,
         }
 
     if parallel > 1:
@@ -974,12 +1073,22 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
                 "stopReason": res["reason"],
                 **tracker.summary(),
             }
-            if res["reason"] == "cancelled":
+            stopped_with_result = res.get("stoppedGracefully") and os.path.isfile(out["ses"])
+            if stopped_with_result:
+                # Stopped on request (cancel, timeout, stall) and still wrote the best board it
+                # had: keep it like a finished run.
+                entry["stoppedEarly"] = res["reason"]
+                if res["reason"] == "cancelled":
+                    stop_reason = "cancelled"
+                    keep_best_on_cancel = True
+            elif res["reason"] == "cancelled":
                 entry["ok"] = False
                 attempt_results.append(entry)
                 stop_reason = "cancelled"
                 break
-            if res["reason"] in ("timeout", "stalled") or res["returncode"] != 0:
+            if not stopped_with_result and (
+                res["reason"] in ("timeout", "stalled") or res["returncode"] != 0
+            ):
                 entry["ok"] = False
                 if res["reason"] == "stalled":
                     entry["error"] = (
@@ -1015,6 +1124,9 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
             if best is None or rank > best[0]:
                 best = (rank, idx, ses_text)
                 best_tail = list(res["tail"])
+                best_result_json = out.get("resultJson")
+            if keep_best_on_cancel:
+                break
     finally:
         if executor is not None:
             executor.shutdown(wait=True)
@@ -1045,7 +1157,25 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
         result["warnings"] = warnings
         return result
     result["freerouting"]["bestAttempt"] = best[1] + 1
-    ctx.check_cancelled()
+    from commands.freerouting import freerouting_violation_summary
+
+    if best_result_json:
+        violations = freerouting_violation_summary(best_result_json)
+        if violations:
+            result["freerouting"]["violations"] = violations
+    if keep_best_on_cancel:
+        ctx.resume_after_cancel()
+        warnings.append(
+            "Cancelled: Freerouting stopped early and its best result so far is evaluated and "
+            "can be applied with job_apply"
+        )
+
+    def check_cancelled() -> None:
+        # After a cancel that kept a result, finish evaluating it instead of aborting.
+        if not keep_best_on_cancel:
+            ctx.check_cancelled()
+
+    check_cancelled()
 
     # 5. SES post-processing -------------------------------------------------
     ctx.progress(0.86, "preparing SES import")
@@ -1111,7 +1241,7 @@ def autoroute_job(ctx: JobContext, cfg: Dict[str, Any]) -> Dict[str, Any]:
     }
     if remapped:
         result["import"]["netsRemapped"] = sorted(set(remapped))
-    ctx.check_cancelled()
+    check_cancelled()
 
     # 7. evaluate ---------------------------------------------------------------
     if cfg["evaluate"]:

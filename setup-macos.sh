@@ -143,6 +143,10 @@ NODE_PATH="$(command -v node || true)"
 
 [[ -f "$DIST_JS" ]] || fail "Missing build artifact: $DIST_JS. Run 'npm install && npm run build' first."
 
+# Freerouting (autorouter): installs or updates ~/.kicad-mcp/freerouting.jar to the recommended
+# build. Not fatal: the MCP also installs it on first use.
+"$NODE_PATH" "$REPO_ROOT/scripts/install-freerouting.mjs"   || echo "WARN: Freerouting was not installed; run 'npm run freerouting:install' later."
+
 # --use-uv: build .venv from KiCad's Python. uv venvs have no pip, so the
 # dependencies come from uv.lock through 'uv sync'.
 if [[ $USE_UV -eq 1 ]]; then

@@ -406,6 +406,22 @@ if (-not $SkipBuild -and $script:Results.NodeFound) {
     }
 }
 
+Write-Step "Step 7b: Installing Freerouting (autorouter)"
+
+if ($script:Results.NodeFound) {
+    Push-Location $ProjectRoot
+    try {
+        node scripts/install-freerouting.mjs
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning-Custom "Freerouting was not installed; the MCP installs it on first use (or run: npm run freerouting:install)"
+        }
+    } finally {
+        Pop-Location
+    }
+} else {
+    Write-Warning-Custom "Skipping Freerouting install (Node.js not found)"
+}
+
 Write-Step "Step 8: Generating Configuration"
 
 if ($kicad -and $script:Results.ProjectBuilt) {

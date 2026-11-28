@@ -99,6 +99,8 @@ class Job:
         self.applied: Optional[Dict[str, Any]] = None
         self.cancel_event = threading.Event()
         self.processes: List[subprocess.Popen] = []
+        # ids of processes that stop by themselves when asked (not killed on cancel)
+        self.soft_stop_processes: set = set()
         self.lock = threading.RLock()
         self.thread: Optional[threading.Thread] = None
 
@@ -173,6 +175,12 @@ class JobContext:
         if self.cancelled:
             raise JobCancelled()
 
+    def resume_after_cancel(self) -> None:
+        """Clears a cancel request the job has handled by stopping early with a usable result
+        (e.g. Freerouting's best board so far): the remaining steps then run normally and the
+        job can succeed. A later cancel request stops it again."""
+        self._job.cancel_event.clear()
+
     def log(self, line: str) -> None:
         with self._job.lock:
             self._job.log.append(str(line).rstrip("\r\n"))
@@ -195,14 +203,19 @@ class JobContext:
     def stalled_for(self) -> float:
         return self._job.seconds_since_progress()
 
-    def register_process(self, proc: subprocess.Popen) -> None:
+    def register_process(self, proc: subprocess.Popen, soft_stop: bool = False) -> None:
+        """``soft_stop``: the process stops by itself when asked (see ``run_process(stop_file)``),
+        so cancelling the job must not kill it (it would lose the result it is about to write)."""
         with self._job.lock:
             self._job.processes.append(proc)
+            if soft_stop:
+                self._job.soft_stop_processes.add(id(proc))
 
     def unregister_process(self, proc: subprocess.Popen) -> None:
         with self._job.lock:
             if proc in self._job.processes:
                 self._job.processes.remove(proc)
+            self._job.soft_stop_processes.discard(id(proc))
 
 
 class JobManager:
@@ -345,7 +358,7 @@ class JobManager:
 
 def _kill_all(job: Job) -> None:
     with job.lock:
-        procs = list(job.processes)
+        procs = [p for p in job.processes if id(p) not in job.soft_stop_processes]
     for proc in procs:
         if proc.poll() is None:
             try:
@@ -370,8 +383,15 @@ def run_process(
     stall_timeout: Optional[float] = None,
     on_line: Optional[Callable[[str], None]] = None,
     log_prefix: str = "",
+    stop_file: Optional[str] = None,
+    stop_grace: float = 90.0,
 ) -> Dict[str, Any]:
     """Run ``cmd``, streaming its merged stdout/stderr into the job log.
+
+    ``stop_file``: a process that stops gracefully when this file appears (Freerouting's
+    ``-Dfreerouting.stop_file``). On cancel, timeout or stall the file is created first and the
+    process gets ``stop_grace`` seconds to finish and write its result before it is killed;
+    cancelling the job does not kill it directly.
 
     ``on_line(line)`` sees every output line and is where a caller decides what
     counts as progress (``ctx.progress``). The process is killed when the job
@@ -397,7 +417,7 @@ def run_process(
         bufsize=1,
         creationflags=creationflags,
     )
-    ctx.register_process(proc)
+    ctx.register_process(proc, soft_stop=bool(stop_file))
     tail: Deque[str] = collections.deque(maxlen=60)
 
     def reader() -> None:
@@ -431,6 +451,15 @@ def run_process(
         elif stall_timeout and ctx.stalled_for() > float(stall_timeout):
             reason = "stalled"
         if reason != "exited":
+            if stop_file:
+                try:
+                    with open(stop_file, "w", encoding="utf-8") as fh:
+                        fh.write(reason)
+                    ctx.log(f"{log_prefix}stop requested ({reason}); waiting for the result")
+                    proc.wait(timeout=stop_grace)
+                    break
+                except Exception:
+                    pass  # did not stop in time: killed below
             try:
                 proc.kill()
             except Exception:
@@ -444,11 +473,13 @@ def run_process(
     ctx.unregister_process(proc)
     if reason == "exited" and ctx.cancelled:
         reason = "cancelled"  # JobManager.cancel killed it before the loop noticed
+    graceful = bool(stop_file) and reason != "exited" and os.path.isfile(stop_file)
     return {
         "returncode": proc.returncode,
         "reason": reason,
         "elapsed": round(time.time() - start, 1),
         "tail": list(tail),
+        "stoppedGracefully": graceful and proc.returncode is not None,
     }
 
 

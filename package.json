@@ -6,6 +6,8 @@
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
+    "freerouting:install": "node scripts/install-freerouting.mjs",
+    "freerouting:check": "node scripts/install-freerouting.mjs --check",
     "build:watch": "tsc --watch",
     "start": "node dist/index.js",
     "dev": "npm run build:watch & nodemon dist/index.js",

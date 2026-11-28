@@ -19,7 +19,7 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
   // unrouted count to zero.
   server.tool(
     "autoroute",
-    "Run Freerouting autorouter on the current PCB. Exports to Specctra DSN, runs Freerouting CLI, and imports the routed SES result. Requires freerouting.jar and the Java version it was built for (21+; Freerouting 2.4.x needs 25), or Docker/Podman (see check_freerouting). Set `attempts` > 1 to run best-of-N: Freerouting is invoked multiple times with varied `--max-passes`, each result is scored by (nets_routed * 1000 + segments, +50000 bonus when every `targetNets` entry routed), and the winning SES is imported. Single-attempt behaviour is unchanged when `attempts` is omitted. Orchestrated mode (any of async, nets, lockExisting, stripRuleAreas, forbidRegionsForNets, passes, stallTimeout, importMode, evaluate, lockRouted): the in-memory board is staged to a temp copy, the DSN is exported from that disk copy and rewritten (pour-only keepouts stripped, subset/locking), Freerouting's log is streamed (stall detection), the SES is imported into a copy, zones are refilled and KiCad DRC evaluates it; the board file is replaced only if accepted (importMode) and unchanged since the start. Returns {pipeline:'orchestrated', freerouting:{attempts:[{unroutedReportedByFreerouting, stopReason,...}]}, kicad:{before:{unconnected, unconnectedByNet, drcErrors}, after:{...}}, drcDelta:{newCount, resolvedCount, new, resolved}, decision:{import, reason}, applied, logTail, dsn:{ruleAreas, netFilter, lockedWiring}} or, with async, {jobId}.",
+    "Run Freerouting autorouter on the current PCB. Exports to Specctra DSN, runs Freerouting CLI, and imports the routed SES result. Requires freerouting.jar and the Java version it was built for (21+; Freerouting 2.4.x needs 25), or Docker/Podman (see check_freerouting). Set `attempts` > 1 to run best-of-N: Freerouting is invoked multiple times with varied `--max-passes`, each result is scored by (nets_routed * 1000 + segments, +50000 bonus when every `targetNets` entry routed), and the winning SES is imported. Single-attempt behaviour is unchanged when `attempts` is omitted. Orchestrated mode (any of async, nets, lockExisting, stripRuleAreas, forbidRegionsForNets, region, passes, stallTimeout, importMode, evaluate, lockRouted; signalLayers, layerTraceCosts, routerSettings and jobTimeout work in both modes). With the fast Freerouting build, attempts that differ only in passes run as one run (deterministic, best board kept), job_cancel stops Freerouting gracefully and keeps its best result so far (apply it with job_apply), and the result lists Freerouting's clearance violations (freerouting.violations / freeroutingViolations). In orchestrated mode the in-memory board is staged to a temp copy, the DSN is exported from that disk copy and rewritten (pour-only keepouts stripped, subset/locking), Freerouting's log is streamed (stall detection), the SES is imported into a copy, zones are refilled and KiCad DRC evaluates it; the board file is replaced only if accepted (importMode) and unchanged since the start. Returns {pipeline:'orchestrated', freerouting:{attempts:[{unroutedReportedByFreerouting, stopReason,...}]}, kicad:{before:{unconnected, unconnectedByNet, drcErrors}, after:{...}}, drcDelta:{newCount, resolvedCount, new, resolved}, decision:{import, reason}, applied, logTail, dsn:{ruleAreas, netFilter, lockedWiring}} or, with async, {jobId}.",
     {
       boardPath: z.string().optional().describe("Path to .kicad_pcb file (default: current board)"),
       freeroutingJar: z
@@ -163,6 +163,32 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
         .describe(
           "Freerouting max passes (-mp) for the orchestrated run (default maxPasses or 20)",
         ),
+      region: z
+        .object({
+          x1: z.number().optional(),
+          y1: z.number().optional(),
+          x2: z.number().optional(),
+          y2: z.number().optional(),
+          polygon: z.array(z.object({ x: z.number(), y: z.number() })).optional(),
+        })
+        .optional()
+        .describe(
+          "Route only inside this region (rectangle {x1,y1,x2,y2} or {polygon}, mm): only nets whose pads all lie inside are routed (includePartialNets: nets with >= 2 pads inside), the board outside the region's bounding box becomes a keepout, and with lockOutside (default true) existing wiring that leaves the region stays fixed. The result is applied atomically like every orchestrated run.",
+        ),
+      lockOutside: z
+        .boolean()
+        .optional()
+        .describe("With region: keep existing wiring outside the region fixed (default true)"),
+      includePartialNets: z
+        .boolean()
+        .optional()
+        .describe("With region: also route nets that have only some pads inside it"),
+      stopWhenUnroutedStallsFor: z
+        .number()
+        .optional()
+        .describe(
+          "Stop routing after this many passes without a better result (Freerouting keeps and writes the best board seen). Maps to routerSettings autorouter.stagnation_pass_limit.",
+        ),
       stallTimeout: z
         .number()
         .optional()
@@ -259,9 +285,15 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
   // Check Freerouting dependencies
   server.tool(
     "check_freerouting",
-    "Check if Java and Freerouting JAR are available on the system. Run this before autoroute to verify prerequisites.",
+    "Check if Java and Freerouting JAR are available on the system, and which Freerouting build is installed versus recommended (update: true installs it). Run this before autoroute to verify prerequisites.",
     {
       freeroutingJar: z.string().optional().describe("Path to freerouting.jar to check"),
+      update: z
+        .boolean()
+        .optional()
+        .describe(
+          "Install the recommended Freerouting build now (the fast build of config/freerouting.json). The MCP also updates ~/.kicad-mcp/freerouting.jar by itself at start-up unless KICAD_MCP_FREEROUTING_AUTO_UPDATE=0 or FREEROUTING_JAR is set.",
+        ),
     },
     async (args: any) => {
       const result = await callKicadScript("check_freerouting", args);

@@ -9,6 +9,7 @@ Supports two execution modes:
   - Docker: docker run eclipse-temurin:<that version>-jre (requires Docker)
 """
 
+import json
 import logging
 import math
 import os
@@ -22,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from utils import freerouting_install
 from utils.project_netclasses import apply_net_classes_to_board, load_project_net_classes
 from utils.project_settings_guard import preserve_project_settings
 
@@ -822,6 +824,7 @@ def _java_version_ok(java_exe: str, required: int = DEFAULT_REQUIRED_JAVA) -> bo
             if "version" in line:
                 ver = line.split('"')[1] if '"' in line else ""
                 major = int(ver.split(".")[0])
+                _JAVA_MAJOR_CACHE[java_exe] = major
                 return major >= required
     except Exception:
         pass
@@ -1082,6 +1085,142 @@ def _no_budget_reason(timeout: Any, requested: Any) -> str:
     )
 
 
+def _java_major_version(java_exe: str) -> int:
+    """Major version of a Java runtime, as ``_java_version_ok`` read it when ``_find_java`` chose
+    it (0 if unknown: then only version-independent JVM options are used)."""
+    return _JAVA_MAJOR_CACHE.get(java_exe, 0)
+
+
+_JAVA_MAJOR_CACHE: Dict[str, int] = {}
+
+
+def extra_router_args(params: Dict[str, Any], board_path: Optional[str]) -> List[str]:
+    """Router options derived from MCP-level parameters and project settings.
+
+    - ``stopWhenUnroutedStallsFor: N``: stop the routing stage after N passes without a better
+      score (``autorouter.stagnation_pass_limit``); the best board seen is kept.
+    - neck-down: when the project's ``<project>.kicad_mcp.json`` gives net classes a ``neckDown``
+      width (set with create_netclass), Freerouting may narrow tracks to the smallest such width
+      near pads that the class width cannot reach (``neck_width_um``) instead of skipping them.
+    Keys the caller sets in ``routerSettings`` are not overridden.
+    """
+    given = set()
+    for key in params.get("routerSettings") or {}:
+        given.add(str(key).replace("router.", "", 1))
+    args: List[str] = []
+    stall = params.get("stopWhenUnroutedStallsFor")
+    if stall not in (None, "", 0) and "autorouter.stagnation_pass_limit" not in given:
+        args.append(f"--router.autorouter.stagnation_pass_limit={int(stall)}")
+    if board_path and "neck_width_um" not in given:
+        try:
+            from utils.mcp_project_settings import neck_down
+
+            widths = [
+                float(v.get("width"))
+                for v in neck_down(board_path).values()
+                if isinstance(v, dict) and v.get("width")
+            ]
+        except Exception:
+            widths = []
+        if widths:
+            args.append(f"--router.neck_width_um={min(widths) * 1000:.0f}")
+    return args
+
+
+def nets_in_region(board: Any, polygon_mm: List[Tuple[float, float]], partial: bool) -> List[str]:
+    """Nets with at least two pads, all of them (``partial``: at least two) inside the polygon."""
+    from commands.autoroute_pipeline import point_in_polygon
+
+    inside: Dict[str, int] = {}
+    total: Dict[str, int] = {}
+    for fp in board.GetFootprints():
+        for pad in fp.Pads():
+            name = pad.GetNetname()
+            if not name:
+                continue
+            pos = pad.GetPosition()
+            total[name] = total.get(name, 0) + 1
+            if point_in_polygon(pos.x / 1e6, pos.y / 1e6, polygon_mm):
+                inside[name] = inside.get(name, 0) + 1
+    return sorted(n for n, k in inside.items() if k >= 2 and (partial or k == total.get(n, 0)))
+
+
+def freerouting_violation_summary(result_json: str, limit: int = 10) -> Optional[Dict[str, Any]]:
+    """The clearance violations Freerouting reports in ``--router.result_json`` (fast build), in
+    KiCad coordinates: counts per category plus the most severe ``limit``. None when the file is
+    missing or has no list (older builds)."""
+    try:
+        with open(result_json, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    items = data.get("clearance_violation_list")
+    if not isinstance(items, list):
+        return None
+    by_category: Dict[str, int] = {}
+    for v in items:
+        by_category[v.get("category", "?")] = by_category.get(v.get("category", "?"), 0) + 1
+    listed = []
+    for v in items[:limit]:
+        listed.append(
+            {
+                "category": v.get("category"),
+                "layer": v.get("layer"),
+                # The DSN frame has y up; KiCad's has y down.
+                "x": round(float(v.get("x_mm", 0.0)), 3),
+                "y": round(-float(v.get("y_mm", 0.0)), 3),
+                "clearanceMm": round(float(v.get("actual_clearance_mm", 0.0)), 3),
+                "requiredMm": round(float(v.get("expected_clearance_mm", 0.0)), 3),
+                "between": [v.get("first"), v.get("second")],
+            }
+        )
+    stats = (data.get("board_statistics") or {}).get("clearance_violations") or {}
+    return {
+        "total": stats.get("total_count", len(items)),
+        "listed": len(items),
+        "listedByCategory": by_category,
+        "mostSevere": listed,
+        "note": (
+            "FIXED_ROUTE / PIN_TO_PIN / PIN_TO_OUTLINE_OR_KEEPOUT involve only items Freerouting "
+            "may not move (pre-existing locked copper, pads, keepouts); POTENTIALLY_FIXABLE ones "
+            "involve copper it routed."
+        ),
+    }
+
+
+def collapse_pass_only_attempts(
+    jar_path: str, attempts: int, schedule: List[int], passes: int
+) -> Tuple[int, int, Optional[str]]:
+    """With the fast build, best-of-N attempts that differ only in the maximum number of passes
+    are one run: Freerouting is deterministic, a run with a lower pass limit repeats the first
+    passes of a run with a higher one, and the router keeps the best board it has seen. One run
+    with the highest limit gives the best of them, on every core instead of N runs competing for
+    them. Returns (attempts, passes, note)."""
+    if attempts <= 1 or not freerouting_install.is_fast_build(
+        freerouting_install.jar_version(jar_path)
+    ):
+        return attempts, passes, None
+    most = max(int(schedule[i % len(schedule)]) for i in range(attempts)) if schedule else passes
+    note = (
+        f"{attempts} attempts that differ only in max passes were run as one run with {most} "
+        "passes: Freerouting is deterministic and keeps the best board it has seen, so the "
+        "result is the best of those attempts"
+    )
+    return 1, most, note
+
+
+def freerouting_run_env(run_dir: str, name: str = "fr-userdata") -> Dict[str, str]:
+    """Environment for one Freerouting process: its own user-data directory.
+
+    Freerouting rewrites ``<user data>/freerouting.json`` on every start and later runs read it
+    back (one best-of-N run's ``-mt 1`` used to leak into every later run), and parallel runs race
+    on that file. A directory per run under the staging directory avoids both.
+    """
+    env = dict(os.environ)
+    env["FREEROUTING__USER_DATA_PATH"] = os.path.join(run_dir, name)
+    return env
+
+
 def _build_freerouting_cmd(
     jar_path: str,
     dsn_path: str,
@@ -1093,6 +1232,9 @@ def _build_freerouting_cmd(
     design_files: Optional[List[str]] = None,
     job_timeout: Optional[int] = None,
     router_args: Optional[List[str]] = None,
+    stop_file: Optional[str] = None,
+    result_json: Optional[str] = None,
+    user_data_dir: Optional[str] = None,
 ) -> List[str]:
     """Build the command to run Freerouting.
 
@@ -1103,27 +1245,53 @@ def _build_freerouting_cmd(
     Freerouting then stops routing by itself when the time is up and still
     writes the session file with what it has routed.
 
-    ``single_thread`` forces ``-mt 1`` (single-threaded optimisation).
-    Freerouting 2.x's multi-threaded optimiser is documented to produce
-    clearance violations in some cases (the runtime even prints a warning);
-    best-of-N callers should pass this so each attempt's score reflects a
-    valid routed board, not an artefact of MT optimisation.
+    Freerouting 2.6+ gets the long-form options (``--router.autorouter.max_passes``,
+    ``--router.max_threads``), analytics and the API server turned off; older builds the short
+    flags (``-mp``, ``-mt``). With the fast build (``-fast`` in its version) the optimizer gives the
+    same result on any thread count, so ``single_thread`` is ignored and every core is used;
+    ``stop_file`` (stop like a timeout, keep the best result) and ``result_json`` (statistics and
+    the clearance violation list) are passed. Direct Java runs get ParallelGC, compact object
+    headers and the AOT cache (JDK 25+, see ``utils.freerouting_install.jvm_options``).
+
+    ``single_thread`` forces one thread on builds other than the fast one: their multi-threaded
+    optimiser could produce clearance violations, and best-of-N scores need a valid board.
+
+    ``user_data_dir``: in Docker the per-run user-data directory must be passed into the
+    container (direct runs set ``FREEROUTING__USER_DATA_PATH`` in the process environment, see
+    :func:`freerouting_run_env`).
     """
-    if single_thread:
-        extra = ["-mt", "1"]
-    elif any("max_threads" in a.split("=", 1)[0] for a in (router_args or [])):
-        extra = []  # routerSettings names the thread count itself
+    version = freerouting_install.jar_version(jar_path)
+    long_options = freerouting_install.supports_long_options(version)
+    fast = freerouting_install.is_fast_build(version)
+    if fast:
+        single_thread = False
+    names_threads = any("max_threads" in a.split("=", 1)[0] for a in (router_args or []))
+    if long_options:
+        extra = [
+            f"--router.autorouter.max_passes={passes}",
+            "--api_server.enabled=false",
+            "--usage_and_diagnostic_data.disable_analytics=true",
+        ]
+        if single_thread:
+            extra += ["--router.max_threads=1", "--router.optimizer.max_threads=1"]
+        elif not names_threads:
+            # Name the count every time: Freerouting otherwise reads the last run's value back
+            # from its user settings file.
+            n = optimizer_thread_count()
+            extra += [f"--router.max_threads={n}", f"--router.optimizer.max_threads={n}"]
     else:
-        # Freerouting writes the settings of each run back to its user settings
-        # file (%APPDATA%\freerouting\freerouting.json) and reads them on the
-        # next start, so one best-of-N run's "-mt 1" left every later run
-        # optimising on a single thread. Name the count every time.
-        n = optimizer_thread_count()
-        extra = ["-mt", str(n), f"--router.optimizer.max_threads={n}"]
+        extra = ["-mp", str(passes)]
+        if single_thread:
+            extra += ["-mt", "1"]
+        elif not names_threads:
+            n = optimizer_thread_count()
+            extra += ["-mt", str(n), f"--router.optimizer.max_threads={n}"]
     if rules_path:
         extra += ["-dr", rules_path]
     if job_timeout:
         extra.append(f"--router.job_timeout={_hms(job_timeout)}")
+    if fast and result_json:
+        extra.append(f"--router.result_json={result_json}")
     extra += list(router_args or [])
     required_java = _jar_required_java(jar_path)
     if use_docker:
@@ -1134,21 +1302,40 @@ def _build_freerouting_cmd(
         dsn_name = os.path.basename(dsn_path)
         ses_name = os.path.basename(ses_path)
         jar_name = os.path.basename(jar_path)
+
+        def in_container(path: str) -> str:
+            return f"/work/{os.path.relpath(path, board_dir).replace(os.sep, '/')}"
+
         if rules_path:
+            extra = [a if a != rules_path else in_container(rules_path) for a in extra]
+        if fast and result_json:
             extra = [
-                a if a != rules_path else f"/work/{os.path.basename(rules_path)}" for a in extra
+                (
+                    a
+                    if a != f"--router.result_json={result_json}"
+                    else f"--router.result_json={in_container(result_json)}"
+                )
+                for a in extra
             ]
-        work_design = [f"/work/{os.path.basename(f)}" for f in design_files or []]
+        work_design = [in_container(f) for f in design_files or []]
+        jvm = ["-XX:+UseParallelGC"]
+        if fast and stop_file:
+            jvm.append(f"-Dfreerouting.stop_file={in_container(stop_file)}")
+        env_args: List[str] = []
+        if user_data_dir:
+            env_args = ["-e", f"FREEROUTING__USER_DATA_PATH={in_container(user_data_dir)}"]
         return [
             docker_exe,
             "run",
             "--rm",
+            *env_args,
             "-v",
             f"{jar_path}:/app/{jar_name}:ro",
             "-v",
             f"{board_dir}:/work",
             _docker_image(required_java),
             "java",
+            *jvm,
             "-jar",
             f"/app/{jar_name}",
             "-de",
@@ -1157,28 +1344,27 @@ def _build_freerouting_cmd(
             "-do",
             f"/work/{ses_name}",
             "--gui.enabled=false",
-            "-mp",
-            str(passes),
             *extra,
         ]
-    else:
-        java_exe = _find_java(required_java)
-        if java_exe is None:
-            raise RuntimeError("Java executable not found")
-        return [
-            java_exe,
-            "-jar",
-            jar_path,
-            "-de",
-            dsn_path,
-            *(design_files or []),
-            "-do",
-            ses_path,
-            "--gui.enabled=false",
-            "-mp",
-            str(passes),
-            *extra,
-        ]
+    java_exe = _find_java(required_java)
+    if java_exe is None:
+        raise RuntimeError("Java executable not found")
+    jvm = freerouting_install.jvm_options(_java_major_version(java_exe), jar_path)
+    if fast and stop_file:
+        jvm.append(f"-Dfreerouting.stop_file={stop_file}")
+    return [
+        java_exe,
+        *jvm,
+        "-jar",
+        jar_path,
+        "-de",
+        dsn_path,
+        *(design_files or []),
+        "-do",
+        ses_path,
+        "--gui.enabled=false",
+        *extra,
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1749,6 +1935,16 @@ class FreeroutingCommands:
         if not pass_schedule:
             pass_schedule = [passes]
 
+        # A first run installs the recommended Freerouting build (unless the user manages it).
+        if not os.path.isfile(jar_path) and jar_path == DEFAULT_FREEROUTING_JAR:
+            freerouting_install.ensure_installed()
+        attempts, collapsed_passes, collapse_note = collapse_pass_only_attempts(
+            jar_path, attempts, pass_schedule, passes
+        )
+        if collapse_note:
+            passes = collapsed_passes
+            pass_schedule = [passes]
+
         # Validate Freerouting JAR
         if not os.path.isfile(jar_path):
             return {
@@ -1812,6 +2008,8 @@ class FreeroutingCommands:
             if self._nets_left_out is not None and isinstance(staged, dict):
                 staged["netsLeftOut"] = self._nets_left_out
                 staged["netsLeftOutCount"] = len(self._nets_left_out)
+            if collapse_note and isinstance(staged, dict):
+                staged.setdefault("notes", []).append(collapse_note)
             return staged
         finally:
             # Runs on every exit -- success, failure return, or exception --
@@ -1850,10 +2048,6 @@ class FreeroutingCommands:
             for k in (
                 "routeNets",
                 "excludeNets",
-                "signalLayers",
-                "layerTraceCosts",
-                "routerSettings",
-                "jobTimeout",
             )
             if params.get(k) not in (None, [], {})
         ]
@@ -1861,9 +2055,9 @@ class FreeroutingCommands:
             return bad(
                 f"{', '.join(direct_only)} {'is' if len(direct_only) == 1 else 'are'} not "
                 "supported with the orchestrated options (async, nets, lockExisting, "
-                "stripRuleAreas, forbidRegionsForNets, passes, stallTimeout, importMode, "
-                "evaluate, lockRouted). Drop those to use the direct autoroute, or use nets "
-                "instead of routeNets."
+                "stripRuleAreas, forbidRegionsForNets, region, passes, stallTimeout, "
+                "importMode, evaluate, lockRouted). Use nets instead of routeNets (and list the "
+                "nets to keep instead of excludeNets)."
             )
         board_path = os.path.abspath(board_path)
         if not os.path.isfile(board_path):
@@ -1875,13 +2069,15 @@ class FreeroutingCommands:
                 "autoroute routes the loaded board, so open that board first"
             )
         jar_path = params.get("freeroutingJar", DEFAULT_FREEROUTING_JAR)
+        if not os.path.isfile(jar_path) and jar_path == DEFAULT_FREEROUTING_JAR:
+            freerouting_install.ensure_installed()
         if not os.path.isfile(jar_path):
             return {
                 "success": False,
                 "message": "Freerouting JAR not found",
                 "errorDetails": (
-                    f"Expected at: {jar_path}. Download from "
-                    "https://github.com/freerouting/freerouting/releases or set FREEROUTING_JAR."
+                    f"Expected at: {jar_path}. Run check_freerouting with update: true to "
+                    "install it, or set FREEROUTING_JAR."
                 ),
             }
         strip = params.get("stripRuleAreas") or "pour_only"
@@ -1930,6 +2126,54 @@ class FreeroutingCommands:
                 return bad(f"forbidRegionsForNets[{i}]: unknown layers {layers}")
             forbid.append({"nets": list(e_nets), "polygon": polygon, "layers": layers})
 
+        region = None
+        if params.get("region") is not None:
+            try:
+                region = ap.normalize_region(params["region"])
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                return bad(f"region: {exc}")
+            in_region = nets_in_region(
+                self.board, region, bool(params.get("includePartialNets", False))
+            )
+            if nets is not None:
+                in_region = [n for n in in_region if n in set(nets)]
+            if not in_region:
+                return bad(
+                    "no net has its pads inside the region (set includePartialNets to route "
+                    "nets that leave it)"
+                )
+            nets = in_region
+        signal_layers = list(params.get("signalLayers") or [])
+        trace_costs = dict(params.get("layerTraceCosts") or {})
+        try:
+            signal_layers = _board_layer_names(self.board, signal_layers)
+            trace_costs = dict(
+                zip(_board_layer_names(self.board, trace_costs), trace_costs.values())
+            )
+        except ValueError as exc:
+            return bad(f"signalLayers / layerTraceCosts: {exc}")
+        try:
+            router_args = _router_setting_args(params.get("routerSettings")) + extra_router_args(
+                params, board_path
+            )
+        except ValueError as exc:
+            return bad(f"routerSettings: {exc}")
+        attempts, collapsed_passes, collapse_note = collapse_pass_only_attempts(
+            jar_path,
+            attempts,
+            list(params.get("passSchedule") or DEFAULT_PASS_SCHEDULE),
+            max_passes,
+        )
+        if collapse_note:
+            max_passes = collapsed_passes
+        bbox = self.board.GetBoardEdgesBoundingBox()
+        board_box = (
+            bbox.GetX() / 1e6,
+            bbox.GetY() / 1e6,
+            (bbox.GetX() + bbox.GetWidth()) / 1e6,
+            (bbox.GetY() + bbox.GetHeight()) / 1e6,
+        )
+
         exec_mode = self._resolve_execution_mode(jar_path)
         if exec_mode["mode"] == "error":
             return {
@@ -1962,8 +2206,15 @@ class FreeroutingCommands:
             "lockRouted": bool(params.get("lockRouted", False)),
             "kicadRules": params.get("kicadRules", True) is not False,
             "parallelAttempts": min(parallel_attempts, attempts),
+            **(
+                {"region": "routing limited to the region", "regionNets": len(nets or [])}
+                if region
+                else {}
+            ),
         }
         warnings = []
+        if collapse_note:
+            warnings.append(collapse_note)
         if staged["source"] == "disk":
             warnings.append(
                 "The in-memory board could not be serialised; routing used the saved file."
@@ -1996,6 +2247,13 @@ class FreeroutingCommands:
             "parallelAttempts": options["parallelAttempts"],
             "nets": nets,
             "stallTimeout": stall,
+            "region": region,
+            "lockOutside": params.get("lockOutside", True) is not False,
+            "boardBoxMm": board_box,
+            "signalLayers": signal_layers,
+            "layerTraceCosts": trace_costs,
+            "routerArgs": router_args,
+            "jobTimeout": _router_time_budget(timeout, params.get("jobTimeout")),
         }
         job = JOBS.start(
             "autoroute",
@@ -2151,7 +2409,7 @@ class FreeroutingCommands:
         try:
             router_args = _router_setting_args(
                 params.get("routerSettings"), single_thread=attempts > 1
-            )
+            ) + extra_router_args(params, board_path)
         except ValueError as e:
             return {
                 "success": False,
@@ -2192,6 +2450,8 @@ class FreeroutingCommands:
                 # start the first wave in the same instant.
                 time.sleep(idx * PARALLEL_START_STAGGER_S)
             try:
+                run_dir = os.path.dirname(dsn_path)
+                out["resultJson"] = os.path.splitext(out["ses"])[0] + ".result.json"
                 cmd = _build_freerouting_cmd(
                     jar_path,
                     dsn_path,
@@ -2203,6 +2463,8 @@ class FreeroutingCommands:
                     design_files=kicad_rule_files,
                     job_timeout=job_timeout,
                     router_args=router_args,
+                    result_json=out["resultJson"],
+                    user_data_dir=os.path.join(run_dir, f"fr-userdata-{idx + 1}"),
                 )
                 logger.info(
                     f"Freerouting attempt {idx + 1}/{attempts} "
@@ -2222,6 +2484,7 @@ class FreeroutingCommands:
                     timeout=timeout,
                     cwd=os.path.dirname(dsn_path),
                     stdin=subprocess.DEVNULL,
+                    env=freerouting_run_env(run_dir, f"fr-userdata-{idx + 1}"),
                 )
                 out["elapsed"] = round(time.time() - attempt_start, 1)
             except subprocess.TimeoutExpired:
@@ -2419,6 +2682,14 @@ class FreeroutingCommands:
             response["best_ses_path"] = (
                 os.path.join(board_dir, os.path.basename(best_ses_path)) if keep_artifacts else None
             )
+        best_ses = (
+            ses_path
+            if attempts == 1
+            else f"{os.path.splitext(ses_path)[0]}.attempt{best_attempt_idx + 1}.ses"
+        )
+        violations = freerouting_violation_summary(os.path.splitext(best_ses)[0] + ".result.json")
+        if violations:
+            response["freeroutingViolations"] = violations
         return response
 
     def _collect_attempts(
@@ -2836,8 +3107,15 @@ class FreeroutingCommands:
         return response
 
     def check_freerouting(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Check if Freerouting and Java/Docker are available."""
+        """Check if Freerouting and Java/Docker are available, and which Freerouting build is
+        installed versus recommended. ``update: true`` installs the recommended build now (also
+        when automatic updates are off; not for a JAR set with FREEROUTING_JAR)."""
         jar_path = params.get("freeroutingJar", DEFAULT_FREEROUTING_JAR)
+        update_report = None
+        if params.get("update"):
+            update_report = freerouting_install.ensure_installed(
+                None if jar_path == DEFAULT_FREEROUTING_JAR else jar_path, force=True
+            )
 
         # Check local Java against the release the JAR was built for
         required = _jar_required_java(jar_path)
@@ -2893,7 +3171,32 @@ class FreeroutingCommands:
             "freerouting": {
                 "jar_found": jar_exists,
                 "jar_path": jar_path,
+                **{k: v for k, v in freerouting_install.status(jar_path).items() if k != "jarPath"},
+                **({"update": update_report} if update_report else {}),
             },
             "execution_mode": mode,
             "ready": ready,
+            **(
+                {
+                    "hint": (
+                        f"Freerouting {freerouting_install.manifest().get('version')} (fast build) "
+                        "is recommended: run check_freerouting with update: true"
+                    )
+                }
+                if jar_exists
+                and not freerouting_install.status(jar_path)["upToDate"]
+                and not freerouting_install.managed_by_user()
+                else {}
+            ),
+            **(
+                {
+                    "javaHint": (
+                        f"This Freerouting build needs Java {required}+ (found "
+                        f"{java_version or 'none'}); install a JDK {required} (e.g. "
+                        "https://adoptium.net) or Docker, or the MCP falls back to Docker."
+                    )
+                }
+                if jar_exists and not java_ok
+                else {}
+            ),
         }

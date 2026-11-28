@@ -6,6 +6,21 @@ Freerouting is an open-source autorouter that can automatically route PCB traces
 
 ---
 
+## Recommended build (installed automatically)
+
+The MCP installs and keeps up to date a fast build of Freerouting 2.6
+(`config/freerouting.json`, from https://github.com/ZachMckennedyFWig/freerouting): faster
+start-up and routing engine, an optimizer that applies every improvement of a pass and is
+deterministic on any thread count, a stop file (cancel keeps the best result) and a list of the
+clearance violations in its result. It needs Java 25+ (or Docker/Podman).
+
+- New installs: the setup scripts run `npm run freerouting:install`.
+- Existing installs: the worker updates `~/.kicad-mcp/freerouting.jar` in the background at
+  start-up (the old JAR is kept as `freerouting-<version>.jar`), or run
+  `check_freerouting {update: true}` / `npm run freerouting:install`.
+- Opt out: set `FREEROUTING_JAR` to use your own JAR, or `KICAD_MCP_FREEROUTING_AUTO_UPDATE=0`.
+- `KICAD_MCP_FREEROUTING_AOT=0` turns the JVM AOT cache off.
+
 ## How It Works
 
 The autorouter uses the Specctra DSN/SES interchange format:
