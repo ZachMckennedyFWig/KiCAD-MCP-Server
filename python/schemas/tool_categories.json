@@ -1,0 +1,473 @@
+{
+  "note": "Generated from src/tools/registry.ts by scripts/generate-tool-categories.mjs (npm run build).",
+  "categories": [
+    {
+      "name": "project",
+      "description": "Projects and core edits: open, save, reload, project status, basic placement and outline",
+      "tools": [
+        "create_project",
+        "open_project",
+        "open_board",
+        "reload_board",
+        "close_project",
+        "save_project",
+        "save_as",
+        "save_board",
+        "is_dirty",
+        "discard_or_reload",
+        "snapshot_project",
+        "get_project_info",
+        "project_status",
+        "place_component",
+        "move_component",
+        "batch_move_components",
+        "add_net",
+        "route_trace",
+        "get_board_info",
+        "set_board_size",
+        "add_board_outline",
+        "replace_board_outline",
+        "clear_board_outline",
+        "get_component_geometry",
+        "create_board_from_schematic",
+        "get_backend_state",
+        "check_kicad_ui"
+      ]
+    },
+    {
+      "name": "board",
+      "description": "Board configuration: layers, stackup, mounting holes, text and graphics, SVG logos, zones, visualization",
+      "tools": [
+        "add_layer",
+        "set_active_layer",
+        "get_layer_list",
+        "get_stackup",
+        "set_stackup_layer",
+        "add_mounting_hole",
+        "add_board_text",
+        "list_graphics",
+        "delete_graphic",
+        "update_graphic",
+        "import_svg_logo",
+        "add_zone",
+        "add_copper_keepout",
+        "get_board_extents",
+        "get_board_2d_view",
+        "set_board_origin",
+        "get_board_origin",
+        "launch_kicad_ui",
+        "add_rule_area",
+        "edit_zone",
+        "set_pad_zone_connection",
+        "split_plane"
+      ]
+    },
+    {
+      "name": "component",
+      "description": "Advanced component operations: edit, delete, duplicate, arrays and alignment, search, pads, courtyard and placement checks, placement suggestions, group, annotate",
+      "tools": [
+        "rotate_component",
+        "delete_component",
+        "edit_component",
+        "duplicate_component",
+        "place_component_array",
+        "align_components",
+        "set_footprint_type",
+        "find_component",
+        "get_component_list",
+        "get_component_properties",
+        "get_component_pads",
+        "get_pad_position",
+        "get_pads",
+        "get_net_pads",
+        "get_ratsnest",
+        "estimate_airwire_lengths",
+        "check_placement_clearance",
+        "check_courtyard_overlaps",
+        "suggest_placement",
+        "move_footprint_text",
+        "group_components",
+        "replace_component",
+        "hierarchical_place",
+        "move_components",
+        "place_relative"
+      ]
+    },
+    {
+      "name": "export",
+      "description": "File export for fabrication and documentation: one-call JLCPCB fab package, Gerber, PDF, BOM, 3D models",
+      "tools": [
+        "fab_package",
+        "export_gerber",
+        "export_gerbers",
+        "export_drill",
+        "export_ipc2581",
+        "export_odb",
+        "export_ipcd356",
+        "export_gencad",
+        "export_pos",
+        "export_pcb_pdf",
+        "export_pcb_svg",
+        "export_pcb_dxf",
+        "export_gerber_single",
+        "export_3d_cli",
+        "export_sch_bom",
+        "export_sch_pdf",
+        "export_sch_svg",
+        "export_sch_dxf",
+        "export_sch_hpgl",
+        "export_sch_ps",
+        "export_sch_python_bom",
+        "export_pdf",
+        "export_svg",
+        "export_3d",
+        "export_bom",
+        "export_netlist",
+        "export_position_file",
+        "export_vrml"
+      ]
+    },
+    {
+      "name": "drc",
+      "description": "Design rule checking and electrical validation: DRC, net classes, clearances",
+      "tools": [
+        "set_design_rules",
+        "get_design_rules",
+        "run_drc",
+        "create_netclass",
+        "assign_net_to_class",
+        "set_layer_constraints",
+        "set_voltage_clearance_rules",
+        "check_clearance",
+        "audit_via_nets",
+        "get_drc_violations",
+        "add_drc_rule",
+        "list_drc_rules",
+        "remove_drc_rule",
+        "check_standards"
+      ]
+    },
+    {
+      "name": "schematic",
+      "description": "Schematic operations: create, inspect, add/edit/delete components and their properties, wire connections, net labels, netlists, annotation, ERC, connectivity assertions against the netlist, hierarchy-wide net renaming",
+      "tools": [
+        "create_schematic",
+        "add_schematic_component",
+        "list_schematic_components",
+        "move_schematic_component",
+        "rotate_schematic_component",
+        "annotate_schematic",
+        "add_schematic_wire",
+        "delete_schematic_wire",
+        "add_schematic_net_label",
+        "delete_schematic_net_label",
+        "add_no_connect",
+        "connect_to_net",
+        "connect_passthrough",
+        "get_net_connections",
+        "list_schematic_nets",
+        "list_schematic_wires",
+        "list_schematic_labels",
+        "get_wire_connections",
+        "generate_netlist",
+        "sync_schematic_to_board",
+        "backannotate_footprints",
+        "get_schematic_view",
+        "export_schematic_svg",
+        "export_schematic_pdf",
+        "add_schematic_text",
+        "list_schematic_texts",
+        "get_schematic_component",
+        "edit_schematic_component",
+        "set_schematic_component_property",
+        "remove_schematic_component_property",
+        "delete_schematic_component",
+        "get_schematic_pin_locations",
+        "move_schematic_net_label",
+        "get_net_at_point",
+        "get_schematic_view_region",
+        "run_erc",
+        "assert_connectivity",
+        "relabel_net",
+        "list_schematic_rectangles",
+        "set_schematic_rectangle"
+      ]
+    },
+    {
+      "name": "library",
+      "description": "Footprint library access: register and list footprint libraries, search, browse, get footprint information, maintain library tables",
+      "tools": [
+        "list_libraries",
+        "list_footprint_libraries",
+        "register_footprint_library",
+        "search_footprints",
+        "list_library_footprints",
+        "get_footprint_info",
+        "list_library_table",
+        "remove_library_table_entry",
+        "set_library_table_uri"
+      ]
+    },
+    {
+      "name": "symbol_library",
+      "description": "Symbol library access and maintenance: search/browse sym-lib-table libraries, create/edit/rename/import/export symbols in a .kicad_sym file, repair malformed vendor symbols, and sync placed schematic instances to their library definitions",
+      "tools": [
+        "list_symbol_libraries",
+        "search_symbols",
+        "list_library_symbols",
+        "get_symbol_info",
+        "create_symbol",
+        "delete_symbol",
+        "rename_symbol",
+        "import_symbol",
+        "export_symbol",
+        "list_symbols_in_library",
+        "register_symbol_library",
+        "add_symbol_property",
+        "repair_flat_symbols",
+        "update_symbol_from_library",
+        "add_library_symbol_property",
+        "replace_instance_lib_ids",
+        "find_duplicate_symbols"
+      ]
+    },
+    {
+      "name": "symbol_pins",
+      "description": "Read a symbol's pins straight from the library (no schematic needed), and set their electrical types",
+      "tools": [
+        "list_symbol_pins",
+        "batch_list_symbol_pins",
+        "set_symbol_pin_type"
+      ]
+    },
+    {
+      "name": "schematic_hierarchy",
+      "description": "Hierarchical schematic sheets: insert/remove a sheet, scaffold a sub-sheet, add hierarchical labels and sheet pins, read and write sheet properties",
+      "tools": [
+        "add_hierarchical_sheet",
+        "remove_hierarchical_sheet",
+        "create_hierarchical_subsheet",
+        "add_schematic_hierarchical_label",
+        "add_sheet_pin",
+        "set_sheet_property",
+        "get_sheet_properties"
+      ]
+    },
+    {
+      "name": "schematic_layout",
+      "description": "Schematic layout and lint: move and autoplace Ref/Value fields, suggest decluttering, find overlapping elements, wires crossing symbols, floating labels and orphaned wires, inspect a region, and find/snap off-grid coordinates",
+      "tools": [
+        "set_schematic_property_position",
+        "batch_set_schematic_property_positions",
+        "autoplace_schematic_fields",
+        "suggest_schematic_declutter",
+        "lint_schematic_cosmetic",
+        "lint_offgrid",
+        "snap_to_grid",
+        "check_schematic_legibility",
+        "find_overlapping_elements",
+        "find_wires_crossing_symbols",
+        "list_floating_labels",
+        "find_orphaned_wires",
+        "get_elements_in_region"
+      ]
+    },
+    {
+      "name": "schematic_batch",
+      "description": "Batch schematic authoring: add/edit/replace components, batch no-connects, batch connect, add-and-connect, rule-based property/LCSC/DNP mapping across the hierarchy",
+      "tools": [
+        "batch_add_components",
+        "batch_edit_schematic_components",
+        "replace_schematic_component",
+        "batch_add_no_connects",
+        "batch_connect",
+        "batch_add_and_connect",
+        "apply_property_map"
+      ]
+    },
+    {
+      "name": "routing",
+      "description": "Tracks, vias, zones and nets: route arcs, pad-to-pad and impedance-controlled differential pairs; impedance calculator (microstrip/stripline, width/gap solver from the stackup); modify, delete, query and copy routing; vias, stitching vias, copper pours and zone refill; net list and net colors",
+      "tools": [
+        "route_arc_trace",
+        "route_pad_to_pad",
+        "route_differential_pair",
+        "calculate_impedance",
+        "modify_trace",
+        "delete_trace",
+        "query_traces",
+        "summarize_vias",
+        "summarize_net_copper",
+        "copy_routing_pattern",
+        "add_via",
+        "add_gnd_stitching_vias",
+        "add_copper_pour",
+        "query_zones",
+        "refill_zones",
+        "get_nets_list",
+        "set_net_color",
+        "add_copper",
+        "remove_copper",
+        "unroute"
+      ]
+    },
+    {
+      "name": "inspection",
+      "description": "Board inspection: what is inside a window, per-net routing reports (length per layer, vias, plane-split crossings), connectivity islands of an item or net and the gaps between them",
+      "tools": [
+        "query_region",
+        "net_report",
+        "connected_items",
+        "why_unconnected"
+      ]
+    },
+    {
+      "name": "finishing",
+      "description": "Board finishing and layout reuse: stitching-via grids/edge rings/fences, silkscreen reference tidy-up and connector pin labels, dangling-stub cleanup, reference-layout transplant",
+      "tools": [
+        "stitch_ground",
+        "tidy_silkscreen",
+        "add_pin_labels",
+        "cleanup_dangling",
+        "transplant_layout"
+      ]
+    },
+    {
+      "name": "autoroute",
+      "description": "Freerouting autorouter: automatic PCB routing via Specctra DSN/SES",
+      "tools": [
+        "autoroute",
+        "export_dsn",
+        "import_ses",
+        "check_freerouting"
+      ]
+    },
+    {
+      "name": "routing_workflows",
+      "description": "Routing workflows: plane fan-out (stub + via per plane pad), grid A* single-connection and bus router, length report, serpentine length tuning",
+      "tools": [
+        "fanout_to_planes",
+        "route_connection",
+        "route_bus",
+        "length_match",
+        "tune_length"
+      ]
+    },
+    {
+      "name": "jobs",
+      "description": "Background jobs for long tools (autoroute async, ...): status with progress/log tail/stall flag, list, cancel, apply the result",
+      "tools": [
+        "job_status",
+        "job_list",
+        "job_cancel",
+        "job_apply"
+      ]
+    },
+    {
+      "name": "variants",
+      "description": "Assembly variants: register build options, manage DNP and field overrides, and export a variant BOM",
+      "tools": [
+        "list_variants",
+        "create_variant",
+        "get_component_variant",
+        "set_component_variant",
+        "export_variant_bom"
+      ]
+    },
+    {
+      "name": "validation",
+      "description": "File integrity checks: locate structural damage in schematics and symbol libraries before KiCad refuses to open them",
+      "tools": [
+        "validate_schematic",
+        "validate_symbol_library"
+      ]
+    },
+    {
+      "name": "footprint",
+      "description": "Footprint creation and 3D models: create a footprint, edit its pads, copy a 3D model into the project, attach 3D models to footprint files or to placed footprints",
+      "tools": [
+        "create_footprint",
+        "edit_footprint_pad",
+        "import_3d_model",
+        "add_footprint_3d_model",
+        "add_component_3d_model"
+      ]
+    },
+    {
+      "name": "import",
+      "description": "Import designs from other tools: Eagle projects, and vendor PCB files (PADS, Altium, Eagle, CADSTAR, Fabmaster, P-CAD, SolidWorks PCB, Allegro)",
+      "tools": [
+        "import_eagle_project",
+        "import_pcb"
+      ]
+    },
+    {
+      "name": "jlcpcb",
+      "description": "JLCPCB/LCSC parts: download and search the local JLCPCB catalog, part details and stats, cheaper or in-stock alternatives, parametric search, BOM loading-fee/stock report, and LCSC datasheet lookup and enrichment",
+      "tools": [
+        "download_jlcpcb_database",
+        "get_jlcpcb_database_stats",
+        "search_jlcpcb_parts",
+        "get_jlcpcb_part",
+        "suggest_jlcpcb_alternatives",
+        "jlc_bom_report",
+        "jlc_find_alternative",
+        "get_datasheet_url",
+        "enrich_datasheets"
+      ]
+    },
+    {
+      "name": "parts-registry",
+      "description": "Open gate-verified parts registry (PartReel by default, no auth): search existing KiCAD parts and download footprint/symbol/3D files before generating custom ones",
+      "tools": [
+        "search_parts_registry",
+        "get_registry_part",
+        "download_registry_part"
+      ]
+    },
+    {
+      "name": "digikey",
+      "description": "Digi-Key Product Information V4: search parts for stock, price and lifecycle, and sweep a symbol library for obsolete or unavailable parts (needs DIGIKEY_CLIENT_ID / DIGIKEY_CLIENT_SECRET in the server environment)",
+      "tools": [
+        "digikey_test_connection",
+        "digikey_search_parts",
+        "digikey_check_library_availability"
+      ]
+    },
+    {
+      "name": "gui-driver",
+      "description": "GUI-driver: drive KiCad's live GUI (menus, toolbars, dialogs, plugins) over a token-gated localhost helper. Opt-in — deploy with install_gui_driver and enable via KICAD_GUI_DRIVER_ENABLE. Destructive items are advisory-flagged, not gated.",
+      "tools": [
+        "install_gui_driver",
+        "kicad_gui_tree",
+        "kicad_gui_click",
+        "kicad_run_action_plugin",
+        "kicad_gui_wait_for",
+        "kicad_gui_screenshot",
+        "kicad_pcb_snapshot",
+        "kicad_reload_and_open_plugin",
+        "kicad_run_drc",
+        "kicad_gui_tree_atspi",
+        "kicad_gui_click_atspi"
+      ]
+    },
+    {
+      "name": "snapshots",
+      "description": "Undo and scripting: list, diff and restore project snapshots (automatic pre-mutation snapshots with KICAD_MCP_AUTO_SNAPSHOT=1), and run a pcbnew Python script in a separate process (arbitrary code)",
+      "tools": [
+        "list_snapshots",
+        "diff_snapshots",
+        "restore_snapshot",
+        "run_pcbnew_script"
+      ]
+    },
+    {
+      "name": "code_mode",
+      "description": "Code Mode: search every KiCad operation (kicad_search) and run a Python program that chains them in one call (kicad_execute)",
+      "tools": [
+        "kicad_search",
+        "kicad_execute"
+      ]
+    }
+  ]
+}

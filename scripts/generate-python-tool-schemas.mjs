@@ -53,6 +53,8 @@ const pythonTools = toolsThatCallPython();
 // toolboxes open (the toolbox controls are TypeScript-only and stay hidden).
 delete process.env.KICAD_MCP_OPERATING_MODE;
 delete process.env.KICAD_MCP_TOOLBOXES;
+// The classic layout lists every tool (the code layout hides most of them).
+process.env.KICAD_MCP_LAYOUT = "classic";
 
 // The built server, in this process: tools/list needs no Python worker, and
 // starting no child process means no console window flashing up on Windows.

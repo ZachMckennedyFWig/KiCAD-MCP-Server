@@ -1,0 +1,254 @@
+# Code Mode
+
+Code Mode gives the assistant two tools instead of about 300: `kicad_search` to
+find KiCad operations and `kicad_execute` to run a short Python program that
+chains many of them in one call. The idea comes from Cloudflare's
+[Code Mode](https://blog.cloudflare.com/code-mode-mcp/): models are better at
+writing a few lines of code against an API than at driving long sequences of
+tool calls, and only what the program prints or returns has to travel back
+through the model's context.
+
+It is the default tool layout. `KICAD_MCP_LAYOUT=classic` brings back every
+tool as before.
+
+## Why
+
+A real routing session (8.6 hours, 764 KiCad tool calls) spent most of its
+calls and context on plumbing:
+
+- 454 `route_connection` calls, issued in parallel batches with retry loops;
+  68% of their reply text echoed the inputs and path point arrays back;
+- save, run DRC, fix, reopen cycles, partly through pcbnew scripts run via a
+  shell because the MCP's in-memory board and the file had drifted apart;
+- polling `job_status`.
+
+With Code Mode the same work is a loop in one program: route the list of nets,
+collect the failures, run DRC, summarise by net, print ten lines.
+
+## The tools
+
+### kicad_search
+
+Finds operations (every command the KiCad worker has, including tools added
+later, which appear automatically) and shows them as Python signatures.
+
+| Arguments                                     | Reply                                                    |
+| --------------------------------------------- | -------------------------------------------------------- |
+| none                                          | the categories with operation counts, and a short guide  |
+| `query: "route net"`                          | matching operations, one signature line each (default 8) |
+| `names: ["route_connection"], detail: "full"` | the signature, the description and every parameter       |
+| `limit: 20`                                   | more matches                                             |
+
+A brief line looks like this:
+
+```
+route_connection(net: str, from_: {ref,pad,x,y,layer} = None, to: {ref,pad,x,y,layer} = None, width: float = None, ...)  # Route one connection of a net with a grid A* router (R3): ...
+```
+
+Matches on the operation name rank above matches on its category, which rank
+above matches in its description. Default replies stay under about 2 KB.
+
+### kicad_execute
+
+Runs Python code inside the worker process, on the main command thread, with:
+
+| Name                                                  | What it is                                                                                                      |
+| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `kicad.<operation>(**params)`                         | runs the operation exactly like a tool call (board loading, IPC routing, snapshots) and returns its result dict |
+| `kicad.call(name, params, check=False)`               | the same, returning a failure dict instead of raising; `images=False` keeps image data in the result            |
+| `kicad.search(query)`, `kicad.help(name)`             | `kicad_search` from inside a program                                                                            |
+| `kicad.wait(jobId, timeoutSec)`                       | waits for a worker background job and returns its `job_status` reply                                            |
+| `kicad.show(image)`                                   | returns an image with the reply (a result dict, a .png/.jpg path, bytes or a PIL image)                         |
+| `board`, `pcbnew`                                     | the live `pcbnew.BOARD` (refreshed when an operation reloads it) and the module                                 |
+| `mm(v)`, `to_mm(v)`                                   | millimetres to internal units (nm) and back                                                                     |
+| `footprint("U1")`, `save()`                           | a footprint by reference; write the board now                                                                   |
+| `print`, `log`                                        | captured output (`log` adds the elapsed time)                                                                   |
+| `KicadToolError`, `json`, `math`, `re`, `collections` | for convenience                                                                                                 |
+
+Parameters:
+
+| Parameter        | Default | Meaning                                                        |
+| ---------------- | ------- | -------------------------------------------------------------- |
+| `code`           |         | the program                                                    |
+| `timeoutSec`     | 120     | stop the program after this long (max 1800)                    |
+| `save`           | true    | save board changes at the end; false keeps them in memory only |
+| `maxResultChars` | 6000    | trim stdout and the JSON result to this many characters each   |
+| `maxImages`      | 4       | most images returned from view operations                      |
+| `async`          |         | run as a background call; poll with `job_status`               |
+
+The reply is a JSON summary, then the captured output and, on an error, the
+traceback, then any images:
+
+```json
+{
+  "success": true,
+  "calls": 9,
+  "mutated": false,
+  "saved": false,
+  "elapsedSec": 0.45,
+  "operations": {
+    "query_traces": 5,
+    "open_board": 1,
+    "get_board_extents": 1,
+    "get_nets_list": 1,
+    "query_region": 1
+  },
+  "result": {
+    "nets": 79,
+    "region": { "pad": 43, "via": 29, "track": 161, "zone": 1, "text": 14 },
+    "tracesPerNet": { "K4": [8, 34.3] }
+  }
+}
+```
+
+`result` is whatever the program assigns to `result`, or the value of its last
+expression. Values that are not JSON are shown with `repr`. Long output keeps
+its head and tail.
+
+### Validation
+
+Every `kicad.<operation>()` call is checked against the operation's schema (the
+same one MCP clients see) before it runs:
+
+- an unknown parameter fails with the list of valid ones and the signature;
+- a missing required parameter fails the same way;
+- wrong types fail with the parameter path (when `jsonschema` is installed);
+- schema defaults are applied, as the TypeScript server does;
+- a parameter whose name is a Python keyword takes a trailing underscore:
+  `from_=` is sent as `from`.
+
+An unknown operation fails with the closest names. These errors are meant to
+be self-correcting: the model sees the real signature and fixes the call. (An
+older `execute_tool` dispatcher let the model call tools whose schemas it had
+never seen, and it invented arguments; it was removed. Code Mode keeps the
+indirection but never without the schema.)
+
+A failing operation (`success: false`) raises `KicadToolError` with `.command`,
+`.message` and `.result`. An uncaught exception ends the program; the reply
+still carries what was printed and how many operations ran.
+
+## Examples
+
+Route a list of nets and report the failures:
+
+```python
+failed = {}
+for net in ["SDA", "SCL", "INT_N", "RESET_N"]:
+    r = kicad.call("route_connection", {"net": net}, check=False)
+    if not r["success"]:
+        failed[net] = r["message"]
+result = {"routed": 4 - len(failed), "failed": failed}
+```
+
+Run DRC and summarise by type and net:
+
+```python
+d = kicad.run_drc(detail="items")
+nets = collections.Counter(
+    n for v in d["items"] for it in v.get("items", []) for n in re.findall(r"\[([^\]]+)\]", it)
+)
+result = {"total": d["summary"]["total"], "byType": d["summary"]["by_type"],
+          "topNets": nets.most_common(8)}
+```
+
+Edit the board directly with pcbnew, then check the result:
+
+```python
+for ref in ["C1", "C2", "C3"]:
+    fp = footprint(ref)
+    p = fp.GetPosition()
+    fp.SetPosition(pcbnew.VECTOR2I(p.x + mm(0.5), p.y))
+result = kicad.check_courtyard_overlaps(refs=["C1", "C2", "C3"])
+```
+
+Render a view next to the numbers:
+
+```python
+kicad.get_board_2d_view(highlightNets=["SDA", "SCL"], region={"x0": 40, "y0": 150, "x1": 70, "y1": 175})
+result = kicad.net_report(nets=["SDA", "SCL"])
+```
+
+## Saving
+
+Normally every board-changing operation saves the board. Inside one
+`kicad_execute` the per-operation save is deferred and the board is written
+once, at the end, through the same guarded save (external-change check,
+rotating `.mcp-backups`). The board is also saved before any operation that
+reads the board file or replaces the in-memory board (`run_drc`, exports,
+renders through kicad-cli, `open_*`, `reload_board`, `job_apply`, a call with a
+different `boardPath`, ...), so those see the program's edits. `save()` writes
+it at any point.
+
+Changes made directly through `board` are found by comparing the board as
+KiCad would serialise it before and after the program; only programs that use
+`board`, `footprint` or `pcbnew` pay for that check (about 50 ms on a 1,300
+track board).
+
+If the program fails part-way, the operations that completed are still saved,
+as they would have been one tool call at a time. The reply then says
+`success: false` with `applied_count`, which the bridge treats as a partial
+success rather than "nothing happened".
+
+`save: false` keeps every change in memory: `is_dirty` reports it,
+`save_board` writes it, `discard_or_reload` drops it.
+
+With `KICAD_MCP_AUTO_SNAPSHOT=1`, a program takes one snapshot per file it
+changes, not one per operation.
+
+In a realtime session (the board open in KiCad, IPC backend) operations run
+over IPC exactly as tool calls do, and KiCad's own save applies; `board` is
+then the server's file-based copy, not the board in the KiCad window.
+
+## Timeouts
+
+The program is stopped at `timeoutSec`: the clock is checked before every
+`kicad.*` call and every thousand lines of program code. An operation that is
+already running (a long DRC, an autoroute) finishes first. The bridge waits
+`timeoutSec` plus a minute, and at least ten minutes, so `kicad_execute` also
+accepts `async: true`.
+
+## Tool layouts
+
+`KICAD_MCP_LAYOUT` picks what a client sees. Every tool stays registered either
+way; the layout only flips which ones are visible, through the same mechanism
+as toolboxes.
+
+| `KICAD_MCP_LAYOUT` | Visible tools                                                                                                                                                                                                       |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| not set, or `code` | `kicad_search`, `kicad_execute`, `job_status`, `job_cancel`, `job_apply`, `get_board_2d_view`, `get_schematic_view`, `check_kicad_ui`, and the toolbox controls (`list_toolboxes`, `open_toolbox`, `close_toolbox`) |
+| `classic`          | every tool, as before Code Mode; `KICAD_MCP_TOOLBOXES` works as documented in the README                                                                                                                            |
+
+In the code layout, toolboxes named in `KICAD_MCP_TOOLBOXES` (or opened with
+`open_toolbox`) add their tools as ordinary tools, for operations you want the
+assistant to call directly; `KICAD_MCP_TOOLBOXES=all` shows every tool next to
+the code-mode ones.
+
+Outside write mode (`KICAD_MCP_OPERATING_MODE=readonly` or `manufacturing`)
+`kicad_execute` is not available and the layout falls back to classic.
+
+## Safety
+
+A program runs inside the worker process with full access to pcbnew, the file
+system and anything else Python can reach, like `run_pcbnew_script`. That is
+why it is refused unless the server runs in write mode: the TypeScript server
+hides the tool, and the Python worker checks `KICAD_MCP_OPERATING_MODE` again
+before running anything. `input()` is disabled (it would read the worker's
+command channel), and `exit()` only ends the program. Code that crashes the
+interpreter itself (a bad SWIG call) takes the worker down; the bridge restarts
+it.
+
+## Implementation
+
+- `python/commands/code_mode.py`: the catalog (from
+  `python/schemas/generated_tool_schemas.json`, the hand-written schemas and the
+  live `command_routes`), signature rendering, search, and the program runner.
+- `python/schemas/tool_categories.json`: the categories of
+  `src/tools/registry.ts`, written by `npm run build`
+  (`scripts/generate-tool-categories.mjs`).
+- `src/tools/code-mode.ts`: the two MCP tools, the layout setting and the
+  visible set; `src/tools/toolboxes.ts` applies it.
+- A few TypeScript handlers reshape their arguments before calling Python
+  (`add_board_outline`, `add_schematic_component`, ...). `kicad.<name>()` takes
+  the documented (TypeScript) shape and applies the same reshaping
+  (`ARGUMENT_ADAPTERS`); `tests/test_code_mode.py` fails when a new handler
+  reshapes arguments without an adapter.

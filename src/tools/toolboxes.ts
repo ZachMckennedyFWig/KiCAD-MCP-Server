@@ -25,12 +25,18 @@
  *   unset or "all"   every tool visible: the default, and the behaviour before toolboxes
  *   "core"           the core tools and the toolbox controls; open the rest on demand
  *   "schematic,drc"  toolbox mode with those toolboxes open from the start
+ *
+ * In the code layout (KICAD_MCP_LAYOUT, code-mode.ts) the core is the small
+ * Code Mode set instead of directToolNames, and toolbox mode is on even when
+ * KICAD_MCP_TOOLBOXES is unset: toolboxes named there, or opened with
+ * open_toolbox, add their tools to that set; "all" shows every tool.
  */
 
 import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { allowedInMode, READ_ONLY_TOOLS, type OperatingMode } from "./operating-mode.js";
 import { directToolNames, getAllCategories, getCategory, getToolCategory } from "./registry.js";
+import { CODE_LAYOUT_TOOLS, type ToolLayout } from "./code-mode.js";
 
 export const TOOLBOXES_ENV = "KICAD_MCP_TOOLBOXES";
 
@@ -48,6 +54,20 @@ export type ToolboxSetting =
 /** Toolbox names match case-insensitively, with "-" and "_" interchangeable. */
 function normalise(name: string): string {
   return name.trim().toLowerCase().replace(/-/g, "_");
+}
+
+/**
+ * The toolbox setting for a layout. The code layout always uses toolbox mode
+ * (nothing open) unless KICAD_MCP_TOOLBOXES says otherwise.
+ */
+export function toolboxSettingForLayout(
+  layout: ToolLayout,
+  raw: string | undefined,
+): ToolboxSetting {
+  if (layout === "code" && (raw ?? "").trim() === "") {
+    return { mode: "toolboxes", preload: [], unknown: [] };
+  }
+  return parseToolboxSetting(raw);
 }
 
 /** The toolbox a user-supplied name refers to, or undefined. */
@@ -95,6 +115,8 @@ export class ToolboxManager {
     readonly setting: ToolboxSetting,
     /** The operating mode (operating-mode.ts); a tool must pass both. */
     readonly mode: OperatingMode = "write",
+    /** The tool layout (code-mode.ts): which tools make up the always-visible core. */
+    readonly layout: ToolLayout = "classic",
   ) {
     if (setting.mode === "toolboxes") {
       for (const toolbox of setting.preload) this.open.add(toolbox);
@@ -139,11 +161,18 @@ export class ToolboxManager {
     return allowedInMode(tool, this.mode);
   }
 
+  /** The core tools list_toolboxes reports (visible whatever is open). */
+  coreTools(): string[] {
+    const core = this.layout === "code" ? [...CODE_LAYOUT_TOOLS] : directToolNames;
+    return core.filter((tool) => this.allowed(tool));
+  }
+
   /** Whether a tool is in the client's list under the current settings. */
   isVisible(tool: string): boolean {
     if (!this.allowed(tool)) return false;
     if (this.setting.mode === "all") return !TOOLBOX_CONTROLS.has(tool);
-    if (CORE.has(tool) || TOOLBOX_CONTROLS.has(tool)) return true;
+    const core = this.layout === "code" ? CODE_LAYOUT_TOOLS : CORE;
+    if (core.has(tool) || TOOLBOX_CONTROLS.has(tool)) return true;
     if (CATEGORY_BROWSERS.has(tool)) return false;
     const toolbox = getToolCategory(tool);
     return toolbox !== undefined && this.open.has(toolbox);
@@ -221,8 +250,10 @@ export class ToolboxManager {
         : `${visible} of ${this.handles.size} tools visible${mode}`;
     }
     const open = this.openToolboxes();
+    const kind =
+      this.layout === "code" ? "Code layout (kicad_search, kicad_execute)" : "Toolbox mode";
     return (
-      `Toolbox mode${mode}: ${visible} of ${this.handles.size} tools visible; ` +
+      `${kind}${mode}: ${visible} of ${this.handles.size} tools visible; ` +
       `open toolboxes: ${open.length > 0 ? open.join(", ") : "none"}`
     );
   }
@@ -263,7 +294,7 @@ export function registerToolboxTools(server: McpServer, toolboxes: ToolboxManage
             tools,
           };
         }),
-        core_tools: directToolNames.filter((tool) => toolboxes.allowed(tool)),
+        core_tools: toolboxes.coreTools(),
         note: "Open the toolboxes a task needs with open_toolbox before calling their tools. A tool in a closed toolbox is rejected as disabled.",
       }),
   );

@@ -352,6 +352,8 @@ _NOT_SCHEMATIC_WRITERS = {
     "run_pcbnew_script": "loads and saves only the board (pcbnew subprocess)",
     "create_variant": "writes only the .kicad_pro variant registry",
     "set_symbol_pin_type": "writes a .kicad_sym library",
+    "kicad_search": "searches the operation catalog; writes nothing",
+    "kicad_execute": "runs operations through handle_command, which guards each writer",
     **dict.fromkeys(
         [
             # board.ts

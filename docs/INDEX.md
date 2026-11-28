@@ -22,6 +22,7 @@ KiCAD MCP Server -- AI-assisted PCB design via Model Context Protocol
 | Document                                                                | Description                                                |
 | ----------------------------------------------------------------------- | ---------------------------------------------------------- |
 | [Tool Inventory](TOOL_INVENTORY.md)                                     | Generated list of all 229 tools and how each is discovered |
+| [Code Mode](CODE_MODE.md)                                               | kicad_search + kicad_execute, the default tool layout      |
 | [Schematic Tools Reference](SCHEMATIC_TOOLS_REFERENCE.md)               | Schematic tools -- components, wiring, analysis, export    |
 | [Design Variants](DESIGN_VARIANTS.md)                                   | Create schematic assembly variants and export their BOMs   |
 | [Routing Tools Reference](ROUTING_TOOLS_REFERENCE.md)                   | Routing tools -- traces, arcs, vias, differential pairs    |

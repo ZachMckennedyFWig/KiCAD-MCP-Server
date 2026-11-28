@@ -795,6 +795,22 @@ whose schemas it had never been shown; toolboxes avoid that by never calling a
 tool indirectly. See [ROUTER_ARCHITECTURE.md](docs/ROUTER_ARCHITECTURE.md) for
 that history.
 
+### Code Mode
+
+By default (`KICAD_MCP_LAYOUT` unset or `code`) the client sees a handful of
+tools instead of the full set: `kicad_search` finds KiCad operations and shows
+them as Python signatures, and `kicad_execute` runs a short Python program in
+the KiCad worker that calls them as `kicad.<operation>(**params)`, loops over
+nets or parts, checks results and prints a compact summary. One program
+replaces a long chain of tool calls, every call is checked against the
+operation's real schema, and board changes are saved once per program. The
+job tools, `get_board_2d_view`, `get_schematic_view` and `check_kicad_ui` stay
+visible as ordinary tools, and `KICAD_MCP_TOOLBOXES` or `open_toolbox` add
+whole toolboxes. `KICAD_MCP_LAYOUT=classic` shows every tool as before (the
+toolbox settings above then apply unchanged). Programs run with full access to
+the worker, like `run_pcbnew_script`, so `kicad_execute` is only available in
+write mode. See [docs/CODE_MODE.md](docs/CODE_MODE.md).
+
 ### Operating modes
 
 `KICAD_MCP_OPERATING_MODE` limits what the assistant can do, for example to let
