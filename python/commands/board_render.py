@@ -39,6 +39,8 @@ from commands.board_query import (
     resolve_net_names,
 )
 from utils.image_output import default_canvas, encode_image, view_options
+from utils.rect_params import SPELLINGS as RECT_SPELLINGS
+from utils.rect_params import rect_from_mapping
 
 logger = logging.getLogger("kicad_interface")
 
@@ -130,13 +132,17 @@ def _parse_region(raw: Any) -> Tuple[Optional[Tuple[float, float, float, float]]
         return None, None
     try:
         if isinstance(raw, dict):
-            vals = [float(raw[k]) for k in ("x0", "y0", "x1", "y1")]
+            # {x0, y0, x1, y1} or {x1, y1, x2, y2} (#34)
+            box = rect_from_mapping(raw)
+            if box is None:
+                raise ValueError
+            vals = list(box)
         else:
             vals = [float(v) for v in raw]
             if len(vals) != 4:
                 raise ValueError
     except Exception:
-        return None, _err("region must be {x0, y0, x1, y1} in mm")
+        return None, _err(f"region must be {RECT_SPELLINGS}")
     x0, y0, x1, y1 = vals
     rect = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
     if rect[2] - rect[0] <= 0 or rect[3] - rect[1] <= 0:

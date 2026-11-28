@@ -57,6 +57,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from utils.jobs import JOBS, Job, JobContext, run_process
+from utils.rect_params import rect_from_mapping
 
 logger = logging.getLogger("kicad_interface")
 
@@ -499,8 +500,9 @@ def normalize_region(region: Any) -> List[Tuple[float, float]]:
     if isinstance(region, dict) and "polygon" in region:
         region = region["polygon"]
     if isinstance(region, dict):
-        if all(k in region for k in ("x1", "y1", "x2", "y2")):
-            x1, y1, x2, y2 = (float(region[k]) for k in ("x1", "y1", "x2", "y2"))
+        box = rect_from_mapping(region)
+        if box is not None:
+            x1, y1, x2, y2 = box
             return [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
         if all(k in region for k in ("x", "y", "width", "height")):
             x, y, w, h = (float(region[k]) for k in ("x", "y", "width", "height"))

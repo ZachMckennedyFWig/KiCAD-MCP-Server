@@ -6,6 +6,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { rectBox } from "./rect-schema.js";
 import { logger } from "../logger.js";
 import { formatKicadResult } from "./tool-response.js";
 
@@ -42,10 +43,7 @@ export const checkOutputParams = {
     .array(z.string())
     .optional()
     .describe("Only violations naming one of these references, e.g. ['U3', 'C12']"),
-  region: z
-    .object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() })
-    .optional()
-    .describe("Only violations with an item inside this box (mm)"),
+  region: rectBox.optional().describe("Only violations with an item inside this box (mm)"),
   timeoutSec: z
     .number()
     .int()
@@ -170,7 +168,7 @@ export function registerDesignRuleTools(server: McpServer, callKicadScript: Comm
   // ------------------------------------------------------
   server.tool(
     "run_drc",
-    "Run the KiCAD Design Rule Check (DRC) on the saved PCB with kicad-cli, against the project's own .kicad_pro/.kicad_dru (`rules` says which were used). Includes unconnected items and, on request, schematic-parity issues. Compact by default (detail summary): counts by type/severity, byType {type: {count, severity, message, first:[{at, items}]}}, unconnected {total, byNet, real:{count, byNet}, pourDependent:{count, byNet, reasons}, pairs} and a `delta` (new/resolved) against the previous run on this board. Pour-dependent = a fine-pitch pad of a ground/zone net whose outer-layer pour is missing or unfilled (closes when poured), kept apart from real leftovers. Use `ignore`/`nets`/`refs`/`region` to narrow, detail='full' for everything. The full list is also saved to `violationsFile`. Zones are refilled first by default, as in KiCad's DRC dialog.",
+    "Run the KiCAD Design Rule Check (DRC) on the saved PCB with kicad-cli, against the project's own .kicad_pro/.kicad_dru (`rules` says which were used). Needs no board in memory: boardPath (or projectPath) names the saved file to check. Warns (duplicateUuids) when items share a UUID, since DRC then names the wrong copy (fix_duplicate_uuids). A zone/pad violation such as starved_thermal is placed at the pad. Includes unconnected items and, on request, schematic-parity issues. Compact by default (detail summary): counts by type/severity, byType {type: {count, severity, message, first:[{at, items}]}}, unconnected {total, byNet, real:{count, byNet}, pourDependent:{count, byNet, reasons}, pairs} and a `delta` (new/resolved) against the previous run on this board. Pour-dependent = a fine-pitch pad of a ground/zone net whose outer-layer pour is missing or unfilled (closes when poured), kept apart from real leftovers. Use `ignore`/`nets`/`refs`/`region` to narrow, detail='full' for everything. The full list is also saved to `violationsFile`. Zones are refilled first by default, as in KiCad's DRC dialog.",
     {
       reportPath: z.string().optional().describe("Optional path to save the DRC report"),
       refillZones: z
@@ -187,7 +185,13 @@ export function registerDesignRuleTools(server: McpServer, callKicadScript: Comm
         .string()
         .optional()
         .describe(
-          ".kicad_pro (or its directory) whose rules to apply. Default: the board's own project, else the only .kicad_pro next to the board.",
+          ".kicad_pro (or its directory) whose rules to apply. Default: the board's own project, else the only .kicad_pro next to the board. With no board loaded and no boardPath, its board is checked.",
+        ),
+      boardPath: z
+        .string()
+        .optional()
+        .describe(
+          "Saved .kicad_pcb to check (default: the loaded board's file). No board needs to be loaded.",
         ),
       standards: z
         .boolean()
@@ -205,10 +209,7 @@ export function registerDesignRuleTools(server: McpServer, callKicadScript: Comm
           "summary: example items over all types in byType (default 8; the delta lists keep 3 each, use detail 'items' for all); items/full: max items listed (default all)",
         ),
       region: z
-        .union([
-          z.object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() }),
-          z.string(),
-        ])
+        .union([rectBox, z.string()])
         .optional()
         .describe(
           "Only violations with an item inside this box (mm), or a half-plane such as 'y<100' or 'x>=50, y<100' (one board of a panel)",

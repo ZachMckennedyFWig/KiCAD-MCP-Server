@@ -2,8 +2,9 @@
 
 ``escape_audit``
     For every power/GND pin of a fine-pitch part: is there still a way out? A pin has
-    an escape when it is already connected (a same-net track or via touches it, or a
-    same-net pour on its layer covers it), when a straight corridor leads outward from
+    an escape when it is already connected (a same-net track or via touches it, or the
+    pad touches a filled same-net pour on its own layer: covered, or joined by thermal
+    spokes across the relief gap), when a straight corridor leads outward from
     it (along the pad's long axis, away from the part centre), when a corridor inward
     under the body ends in a legal via spot, or when an adjacent same-net pin of the
     same part has one of those. Pins without any are reported as ``boxed`` with the
@@ -26,8 +27,9 @@ import re
 from collections import Counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from utils import copper_geometry as cg
 from utils.summarize import group_counts, resolve_limit, summarize_items
+
+from utils import copper_geometry as cg
 
 _GROUND_RE = re.compile(r"^(A|D|P|SH|CHASSIS)?GND\w*$|^VSS\w*$|^GND", re.IGNORECASE)
 _SUPPLY_RE = re.compile(r"^\+|VDD|VCC|^VBUS|^VBAT|^VIN$|^VIO|^VSYS|^V\d|^\d+V\d*", re.IGNORECASE)
@@ -92,6 +94,63 @@ class _UnionFind:
 
     def union(self, a: int, b: int) -> None:
         self.p[self.find(a)] = self.find(b)
+
+
+def outline_samples(
+    s: cg.Shape, eps: float = 0.02, step: float = 0.05
+) -> List[Tuple[float, float]]:
+    """Points just outside a pad shape's edge (``eps`` mm out, about ``step`` apart).
+
+    A thermal-relief pad sits in a hole of its zone's fill; the spokes cross the gap and
+    meet the pad edge, so a fill that touches the pad contains some of these points while
+    the pad centre lies in the hole.
+    """
+    g0 = s.geom
+    out: List[Tuple[float, float]] = []
+
+    def ring(cx: float, cy: float, r: float, a0: float = 0.0, a1: float = 2 * math.pi):
+        n = max(8, int(math.ceil(abs(a1 - a0) * r / step)))
+        for k in range(n + 1):
+            a = a0 + (a1 - a0) * k / n
+            out.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+
+    def walk(a: Tuple[float, float], b: Tuple[float, float]):
+        n = max(1, int(math.ceil(math.hypot(b[0] - a[0], b[1] - a[1]) / step)))
+        for k in range(n + 1):
+            t = k / n
+            out.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+
+    if s.kind == "circle":
+        ring(g0[0], g0[1], g0[2] + eps)
+    elif s.kind == "rect":
+        x0, y0, x1, y1 = g0[0] - eps, g0[1] - eps, g0[2] + eps, g0[3] + eps
+        for a, b in (
+            ((x0, y0), (x1, y0)),
+            ((x1, y0), (x1, y1)),
+            ((x1, y1), (x0, y1)),
+            ((x0, y1), (x0, y0)),
+        ):
+            walk(a, b)
+    elif s.kind == "capsule":
+        ax, ay, bx, by, r = g0
+        r += eps
+        ang = math.atan2(by - ay, bx - ax)
+        nx, ny = -math.sin(ang), math.cos(ang)
+        walk((ax + nx * r, ay + ny * r), (bx + nx * r, by + ny * r))
+        walk((ax - nx * r, ay - ny * r), (bx - nx * r, by - ny * r))
+        ring(bx, by, r, ang - math.pi / 2, ang + math.pi / 2)
+        ring(ax, ay, r, ang + math.pi / 2, ang + 3 * math.pi / 2)
+    else:
+        pts = list(g0[0])
+        cx = sum(p[0] for p in pts) / len(pts)
+        cy = sum(p[1] for p in pts) / len(pts)
+        grown = []
+        for px, py in pts:
+            d = math.hypot(px - cx, py - cy) or 1.0
+            grown.append((px + (px - cx) / d * eps, py + (py - cy) / d * eps))
+        for i in range(len(grown)):
+            walk(grown[i], grown[(i + 1) % len(grown)])
+    return out
 
 
 def _describe(s: cg.Shape) -> str:
@@ -184,10 +243,19 @@ def escape_audit(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
                 out.append(s)
         return out
 
-    def in_pour(net: str, layer: str, x: float, y: float) -> bool:
-        return any(
-            zr.layer == layer and zr.filled and zr.contains(x, y) for zr in pours.get(net, [])
-        )
+    def touches_pour(net: str, layer: str, x: float, y: float, shapes: List[cg.Shape]) -> bool:
+        """The pad's centre is in a filled same-net zone on its layer, or the fill meets
+        the pad's edge (thermal spokes): either way the pad is connected (#32)."""
+        regions = [zr for zr in pours.get(net, []) if zr.layer == layer and zr.filled]
+        if not regions:
+            return False
+        if any(zr.contains(x, y) for zr in regions):
+            return True
+        for s in shapes:
+            for px, py in outline_samples(s):
+                if any(zr.contains(px, py) for zr in regions):
+                    return True
+        return False
 
     smd = {getattr(pcbnew, "PAD_ATTRIB_SMD", -1), getattr(pcbnew, "PAD_ATTRIB_CONN", -2)}
     pins: List[Dict[str, Any]] = []
@@ -246,7 +314,19 @@ def escape_audit(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
                 if touch:
                     row["escapes"].append("connected")
                     break
-            if in_pour(net, layer, x, y):
+            own_shapes = own or [
+                cg.Shape(
+                    "rect",
+                    (
+                        cg.mm(bb.GetLeft()),
+                        cg.mm(bb.GetTop()),
+                        cg.mm(bb.GetRight()),
+                        cg.mm(bb.GetBottom()),
+                    ),
+                    [layer],
+                )
+            ]
+            if touches_pour(net, layer, x, y, own_shapes):
                 row["escapes"].append("pour")
             dx, dy = x - fcx, y - fcy
             if w > 1.2 * h:
@@ -372,7 +452,6 @@ def escape_audit(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
 
 def check_decap_orientation(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     import pcbnew
-
     from commands.board_repair import pad_label
 
     refs = params.get("refs")

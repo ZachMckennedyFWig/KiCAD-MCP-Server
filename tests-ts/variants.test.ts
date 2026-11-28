@@ -51,8 +51,11 @@ it("publishes the variant schemas and forwards the unmodified arguments to Pytho
       const tool = tools.find((t) => t.name === name);
       expect(tool, name).toBeDefined();
       expect(tool!.inputSchema.required?.slice().sort()).toEqual(Object.keys(required).sort());
-      // Long-running tools (export_variant_bom) also take this fork's `async` flag.
-      const props = Object.keys(tool!.inputSchema.properties ?? {}).filter((k) => k !== "async");
+      // Long-running tools (export_variant_bom) also take this fork's `async` flag and
+      // its completion file (notifyFile).
+      const props = Object.keys(tool!.inputSchema.properties ?? {}).filter(
+        (k) => k !== "async" && k !== "notifyFile",
+      );
       expect(props.sort()).toEqual(Object.keys(args).sort());
       const response = await client.callTool({ name, arguments: args });
       expect(response.isError).not.toBe(true);

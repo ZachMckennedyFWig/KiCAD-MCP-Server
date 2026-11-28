@@ -185,6 +185,7 @@ export const MEDIUM_COMMANDS = [
   "assign_lcsc",
   "suggest_divider",
   "import_lcsc_footprint",
+  "check_3d_models",
   "datasheet_find",
   "datasheet_page",
   "assert_connectivity",
@@ -238,6 +239,18 @@ export const GUI_WAIT_OVERHEAD_MS = 30_000;
  * back to back (MCP_ISSUES F3); on a large board that is minutes.
  */
 export const FAB_PACKAGE_TIMEOUT_MS = 1_800_000;
+
+/**
+ * EasyEDA requests are limited to EASYEDA_BURST per minute, and the import tools
+ * now wait for a free slot instead of failing (MCP_ISSUES #39). A list of N parts
+ * (or a library of footprints for attach_lcsc_models) therefore takes about one
+ * minute per EASYEDA_BURST requests, plus the conversion/download time per part.
+ */
+export const EASYEDA_BURST = 6;
+export const EASYEDA_WINDOW_MS = 60_000;
+export const EASYEDA_PER_PART_MS = 15_000;
+/** Parts assumed when attach_lcsc_models is given a whole .pretty folder or board. */
+export const EASYEDA_DEFAULT_BATCH = 20;
 
 /** Process start, board load and save around a `run_pcbnew_script` body. */
 export const SCRIPT_OVERHEAD_MS = 60_000;
@@ -306,6 +319,25 @@ function policyTimeout(command: string, params: unknown, env: Env): number {
 
   if (command === "fab_package") {
     return FAB_PACKAGE_TIMEOUT_MS;
+  }
+
+  // attach_lcsc_models is only here (not in MEDIUM_COMMANDS): without a list it
+  // may walk a whole .pretty folder, so it gets the default batch size.
+  if (command === "import_lcsc_footprint" || command === "attach_lcsc_models") {
+    let parts = 1;
+    if (Array.isArray(p.lcsc)) {
+      parts = p.lcsc.length;
+    } else if (command === "attach_lcsc_models") {
+      if (Array.isArray(p.refs)) parts = p.refs.length;
+      else if (p.lcsc && typeof p.lcsc === "object") parts = Object.keys(p.lcsc).length;
+      else if (typeof p.lcsc !== "string") parts = EASYEDA_DEFAULT_BATCH;
+    }
+    parts = Math.max(1, parts);
+    // Footprint request plus, with a model, the STEP download.
+    const perPart = command === "attach_lcsc_models" || p.model3d ? 2 : 1;
+    const windows = Math.ceil((parts * perPart) / EASYEDA_BURST);
+    const budgetMs = windows * EASYEDA_WINDOW_MS + parts * EASYEDA_PER_PART_MS;
+    return Math.max(budgetMs, MEDIUM_COMMAND_TIMEOUT_MS);
   }
 
   if (command === "run_pcbnew_script") {

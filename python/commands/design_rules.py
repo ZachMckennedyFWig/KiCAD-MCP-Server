@@ -738,12 +738,11 @@ class DesignRuleCommands:
 
         stage_dir = None
         try:
-            if not self.board:
-                return {
-                    "success": False,
-                    "message": "No board is loaded",
-                    "errorDetails": "Load or create a board first",
-                }
+            # kicad-cli checks the saved file, so no board needs to be loaded: boardPath or
+            # projectPath name the file (Part 3 #1: this used to refuse "No board is loaded").
+            board_file, board_in_memory, refusal = self._drc_board_file(params)
+            if refusal:
+                return refusal
 
             # Output shaping (MCP_ISSUES Q5): detail level, limit and view filters.
             check_opts = {
@@ -770,8 +769,6 @@ class DesignRuleCommands:
                 timeout_sec = 600
             timeout_sec = max(10, min(timeout_sec, 1800))  # clamp to [10, 1800]
 
-            # Get the board file path
-            board_file = self.board.GetFileName()
             if not board_file or not os.path.exists(board_file):
                 return {
                     "success": False,
@@ -953,11 +950,35 @@ class DesignRuleCommands:
                     # read the list directly.
                     response["violations"] = violations
                 self._shape_drc_summary(
-                    response, normalized, check_opts, summary_opts, zones_refilled, params
+                    response,
+                    normalized,
+                    check_opts,
+                    summary_opts,
+                    zones_refilled,
+                    params,
+                    board=self.board if board_in_memory else None,
                 )
+                if not board_in_memory:
+                    response["checkedFile"] = board_file
+                    notes.append(
+                        "No board loaded for this file: DRC checked the saved "
+                        f"{os.path.basename(board_file)} (the standards profile check, which "
+                        "needs the board in memory, was skipped)."
+                    )
+                # Items sharing a UUID make DRC messages name the wrong copy (#18).
+                try:
+                    from utils.uuid_audit import scan_file
+
+                    dup = scan_file(board_file)
+                except Exception as exc:  # never fail a DRC over this check
+                    logger.debug(f"duplicate-uuid scan failed: {exc}")
+                    dup = None
+                if dup:
+                    response["duplicateUuids"] = dup
+                    warnings.append(dup["message"])
                 # Project standards profile (MCP_ISSUES §2.9): its violations ride
                 # along with every DRC, so each edit's delta includes them.
-                if params.get("standards", True):
+                if params.get("standards", True) and board_in_memory:
                     try:
                         from commands.standards import standards_for_drc
 
@@ -993,6 +1014,72 @@ class DesignRuleCommands:
         finally:
             if stage_dir:
                 shutil.rmtree(stage_dir, ignore_errors=True)
+
+    def _drc_board_file(
+        self, params: Dict[str, Any]
+    ) -> Tuple[Optional[str], bool, Optional[Dict[str, Any]]]:
+        """(board file to check, whether it is the board in memory, refusal).
+
+        ``boardPath`` wins; with no board loaded, ``projectPath`` (a .kicad_pro or its
+        directory) names the board next to it; else the loaded board's file.
+        """
+        loaded = None
+        if self.board:
+            try:
+                loaded = self.board.GetFileName() or None
+            except Exception:
+                loaded = None
+        target = params.get("boardPath")
+        if not target and not loaded and params.get("projectPath"):
+            try:
+                target = self._board_for_project(str(params["projectPath"]))
+            except ValueError as exc:
+                return None, False, {"success": False, "message": str(exc)}
+        target = target or loaded
+        if not target:
+            return (
+                None,
+                False,
+                {
+                    "success": False,
+                    "message": "No board is loaded",
+                    "errorDetails": (
+                        "Load a board, or pass boardPath (a .kicad_pcb) or projectPath (a "
+                        ".kicad_pro or its directory): run_drc checks the saved file with "
+                        "kicad-cli and needs no board in memory"
+                    ),
+                },
+            )
+        target = os.path.abspath(os.path.expanduser(str(target)))
+        same = bool(loaded) and os.path.normcase(os.path.abspath(loaded)) == os.path.normcase(
+            target
+        )
+        return target, same, None
+
+    @staticmethod
+    def _board_for_project(project_path: str) -> str:
+        """The .kicad_pcb of a project (.kicad_pro file or a directory holding one)."""
+        import glob
+
+        pp = os.path.abspath(os.path.expanduser(project_path))
+        if os.path.isdir(pp):
+            pros = sorted(glob.glob(os.path.join(pp, "*.kicad_pro")))
+            if len(pros) == 1:
+                pp = pros[0]
+            else:
+                pcbs = sorted(glob.glob(os.path.join(pp, "*.kicad_pcb")))
+                if len(pcbs) == 1:
+                    return pcbs[0]
+                raise ValueError(
+                    f"projectPath {pp} holds {len(pros)} .kicad_pro and {len(pcbs)} .kicad_pcb "
+                    "files; pass boardPath"
+                )
+        if pp.endswith((".kicad_pro", ".kicad_sch", ".kicad_pcb")):
+            pcb = os.path.splitext(pp)[0] + ".kicad_pcb"
+            if os.path.isfile(pcb):
+                return pcb
+            raise ValueError(f"no board {os.path.basename(pcb)} next to {pp}; pass boardPath")
+        raise ValueError(f"projectPath not found or not a KiCad project: {pp}")
 
     @staticmethod
     def _drc_summary_options(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -1043,6 +1130,7 @@ class DesignRuleCommands:
         opts: Dict[str, Any],
         zones_refilled: bool,
         params: Dict[str, Any],
+        board: Any = "loaded",
     ) -> None:
         """Summary-first run_drc reply (the BC_Player drc_sum.py as tool options).
 
@@ -1068,7 +1156,9 @@ class DesignRuleCommands:
             ctx = None
             if unconnected:
                 ctx = drc_summary.collect_pour_context(
-                    self.board, unconnected, zones_refilled=zones_refilled
+                    self.board if board == "loaded" else board,
+                    unconnected,
+                    zones_refilled=zones_refilled,
                 )
             response["unconnected"] = drc_summary.summarize_unconnected(
                 unconnected,
@@ -1295,6 +1385,8 @@ class DesignRuleCommands:
         violation keeps its ``category`` and the ``items`` it names (description, uuid, pos),
         so a caller can tell WHAT is shorted or unconnected, not only where.
         """
+        from utils import check_summary
+
         violations = []
         violation_counts: Dict[str, int] = {}
         severity_counts = {"error": 0, "warning": 0, "info": 0}
@@ -1305,9 +1397,11 @@ class DesignRuleCommands:
                 vseverity = violation.get("severity", "error")
                 items = violation.get("items", []) or []
                 loc_x, loc_y = 0, 0
-                if items and "pos" in items[0]:
-                    loc_x = items[0]["pos"].get("x", 0)
-                    loc_y = items[0]["pos"].get("y", 0)
+                # The pad, not the zone's first corner, for zone/pad violations (Part 3 #2).
+                anchor = check_summary.anchor_item_pos(items)
+                if anchor is not None:
+                    loc_x = anchor.get("x", 0)
+                    loc_y = anchor.get("y", 0)
                 violations.append(
                     {
                         "type": vtype,

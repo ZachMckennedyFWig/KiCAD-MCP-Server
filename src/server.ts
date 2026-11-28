@@ -79,8 +79,9 @@ import {
   BackgroundCalls,
   DEFAULT_HTTP_DEFER_AFTER_MS,
   enableBackgroundCalls,
-  MAX_STATUS_WAIT_SECONDS,
+  statusWaitLimitSeconds,
 } from "./background-calls.js";
+import { mergeCallOptions } from "./call-context.js";
 import { McpHttpServer, type HttpOptions } from "./http-transport.js";
 import { windowsHideOption } from "./hidden-windows.js";
 
@@ -94,6 +95,10 @@ export interface KiCADServerOptions {
   http?: HttpOptions;
   /** Override KICAD_MCP_DEFER_AFTER_MS (default: 20 s over HTTP, never over stdio). */
   deferAfterMs?: number;
+  /** Progress heartbeat interval for long calls and job_status waits (default 5 s; tests). */
+  progressIntervalMs?: number;
+  /** How often job_status polls a Python job while waiting (default 2 s; tests). */
+  jobPollMs?: number;
 }
 
 /** Deferral threshold: the env var, else the transport default. */
@@ -124,11 +129,14 @@ const CODE_LAYOUT_INSTRUCTIONS =
   "runs a short Python program that calls them as kicad.<name>(**params), loops over nets or " +
   "parts, checks results and prints a compact summary: use one program instead of many tool " +
   "calls. Open a design first (kicad.open_project(filename=...)). Coordinates are mm. Board " +
-  "changes are saved once per program. get_board_2d_view and get_schematic_view return " +
-  "images; open_toolbox exposes a category's tools directly.";
+  "changes are saved once per program; with save:false, operations that read the board file " +
+  "(run_drc, exports, fab_package, autoroute) refuse unless called with saveFirst=True or " +
+  "allowStale=True. get_board_2d_view and get_schematic_view return images; open_toolbox " +
+  "exposes a category's tools directly.";
 
 /** MCP `instructions`: what a client should know before it calls anything. */
 export function serverInstructions(deferAfterMs: number, layout: ToolLayout = "classic"): string {
+  const waitLimit = statusWaitLimitSeconds(deferAfterMs);
   return [
     layout === "code"
       ? CODE_LAYOUT_INSTRUCTIONS
@@ -137,14 +145,25 @@ export function serverInstructions(deferAfterMs: number, layout: ToolLayout = "c
     "Long-running tools (autoroute, run_drc, run_erc, refill_zones, export_* and fab_package, " +
       "sync_schematic_to_board, the batch_* schematic tools, and others whose description says " +
       "'Long-running') can take minutes. Call them with async:true: the reply is {jobId} at " +
-      `once. Then call job_status {jobId, waitSeconds: ${MAX_STATUS_WAIT_SECONDS}} until state ` +
-      "is succeeded or failed; the finished status carries the tool's normal reply. " +
-      "autoroute's async result is written to the board with job_apply.",
+      "once. To learn when it ends without polling, also pass notifyFile (an absolute path; " +
+      "a small JSON file {state, jobId, tool, elapsedSeconds, result or resultFile} is written " +
+      "there when the job ends) and wait for that file. Otherwise call job_status {jobId, " +
+      `waitSeconds} until state is succeeded or failed (waitSeconds up to ${waitLimit}` +
+      (deferAfterMs > 0
+        ? ": this server answers every call within that"
+        : "; use a wait your client lets a call run") +
+      "); with a progressToken job_status reports progress while it waits. The finished " +
+      "status carries the tool's normal reply. autoroute's async result is written to the " +
+      "board with job_apply.",
     deferAfterMs > 0
       ? `Any call still running after ${Math.round(deferAfterMs / 1000)} s is answered with a ` +
         "jobId the same way and keeps running: never repeat such a call, wait for it with " +
         "job_status."
       : "",
+    "Tools that read the board file from disk (run_drc, kicad-cli exports, fab_package, " +
+      "autoroute) refuse while the loaded board has unsaved edits (e.g. after kicad_execute " +
+      "with save:false): pass saveFirst:true to save first, or allowStale:true to use the " +
+      "saved file anyway.",
     "The KiCad worker runs one command at a time: while a long job runs, other calls queue " +
       "behind it. A reply with isError means nothing was changed; success:false with applied " +
       "items means a partial success (do not retry the applied part).",
@@ -375,6 +394,8 @@ export class KiCADMcpServer {
   /** Background calls (async:true / deferred), shared by every MCP session. */
   readonly backgroundCalls = new BackgroundCalls();
   private readonly deferAfterMs: number;
+  private readonly progressIntervalMs?: number;
+  private readonly jobPollMs?: number;
   private requestQueue: Array<{
     request: {
       command: string;
@@ -448,6 +469,8 @@ export class KiCADMcpServer {
     }
     this.httpOptions = options.http;
     this.deferAfterMs = options.deferAfterMs ?? resolveDeferAfterMs(this.transportKind);
+    this.progressIntervalMs = options.progressIntervalMs;
+    this.jobPollMs = options.jobPollMs;
 
     // Create the ready promise (resolved when Python sends {"type":"ready"})
     this.resetReadyState();
@@ -504,7 +527,10 @@ export class KiCADMcpServer {
     // A backend reply of {success: false} is an MCP error (failure-as-error.ts).
     flagBackendFailuresAsErrors(server);
     // Long tools take async:true; over HTTP slow calls are answered with a jobId.
-    enableBackgroundCalls(server, this.backgroundCalls, { deferAfterMs: this.deferAfterMs });
+    enableBackgroundCalls(server, this.backgroundCalls, {
+      deferAfterMs: this.deferAfterMs,
+      progressIntervalMs: this.progressIntervalMs,
+    });
     const layout = resolveLayout();
     const toolboxes = new ToolboxManager(
       server,
@@ -554,7 +580,11 @@ export class KiCADMcpServer {
     registerRoutingWorkflowTools(server, this.callKicadScript.bind(this));
     registerBoardRepairTools(server, this.callKicadScript.bind(this));
     registerPlacementTools(server, this.callKicadScript.bind(this));
-    registerJobTools(server, this.callKicadScript.bind(this), this.backgroundCalls);
+    registerJobTools(server, this.callKicadScript.bind(this), this.backgroundCalls, {
+      deferAfterMs: this.deferAfterMs,
+      progressIntervalMs: this.progressIntervalMs,
+      pythonPollMs: this.jobPollMs,
+    });
     registerEagleTools(server, this.callKicadScript.bind(this));
     registerPcbImportTools(server, this.callKicadScript.bind(this));
     registerFinishingTools(server, this.callKicadScript.bind(this));
@@ -1110,6 +1140,9 @@ export class KiCADMcpServer {
    * @returns The result of the command execution
    */
   private async callKicadScript(command: string, params: any): Promise<any> {
+    // Options the tool wrapper keeps for the worker (allowStale, saveFirst, notifyFile):
+    // see call-context.ts.
+    params = mergeCallOptions(command, params);
     return new Promise((resolve, reject) => {
       // Check if Python process is running
       if (!this.pythonProcess && !this.restartPromise && !this.starting) {

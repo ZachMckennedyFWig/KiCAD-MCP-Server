@@ -23,6 +23,8 @@ import math
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import pcbnew
+from utils.rect_params import SPELLINGS as RECT_SPELLINGS
+from utils.rect_params import rect_from_mapping
 
 logger = logging.getLogger("kicad_interface")
 
@@ -109,13 +111,16 @@ def parse_point(value: Any, what: str) -> Tuple[float, float]:
 
 
 def parse_region(value: Any, what: str = "region") -> Optional[BBox]:
-    """``{"x1","y1","x2","y2"}`` (mm, any corner order) -> nm box, or None."""
+    """``{x1,y1,x2,y2}`` or ``{x0,y0,x1,y1}`` (mm, any corner order) -> nm box, or None."""
     if value is None:
         return None
-    if not isinstance(value, dict) or not all(k in value for k in ("x1", "y1", "x2", "y2")):
-        raise ParamError(f"Invalid {what}", "expected {x1, y1, x2, y2} in mm")
-    x1, y1, x2, y2 = (to_nm(value[k]) for k in ("x1", "y1", "x2", "y2"))
-    return (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+    try:
+        box = rect_from_mapping(value) if isinstance(value, dict) else None
+    except ValueError as exc:
+        raise ParamError(f"Invalid {what}", str(exc))
+    if box is None:
+        raise ParamError(f"Invalid {what}", f"expected {RECT_SPELLINGS}")
+    return (to_nm(box[0]), to_nm(box[1]), to_nm(box[2]), to_nm(box[3]))
 
 
 def in_box(x: int, y: int, box: BBox) -> bool:

@@ -20,6 +20,15 @@ with allowed nets, net classes with routing intent, and design checks::
       every_gnd_smd_pad_has_via_within: 1.3
       exposed_pads_have_via_array: true
       decoupling_within_mm: 3
+    waivers:
+      - { rule: decoupling_too_far, ref: U3, pin: "7", reason: "VBAT pin, bulk cap on the cell" }
+      - { rule: "gnd_pad_without_via", ref: "J*", reason: "connector shield, stitched by the case" }
+
+A waiver (MCP_ISSUES Part 3 #4) accepts reviewed findings so they stop coming
+back as warnings: ``rule`` is a violation-type glob, ``ref``/``pin``/``net``
+narrow it to a footprint (glob), pad number and net (glob); ``reason`` says why
+and is reported with every waived finding. At least ``rule`` or ``ref`` is
+required. Waived findings are counted separately, never as warnings.
 
 PyYAML is used when it is installed. KiCad's bundled Python does not ship it,
 so a small parser for the subset above (block mappings and lists, flow
@@ -410,6 +419,7 @@ def normalize_profile(data: Dict[str, Any]) -> Dict[str, Any]:
         "netclasses": {},
         "nets": {},
         "checks": dict(data.get("checks") or {}),
+        "waivers": normalize_waivers(data.get("waivers")),
     }
     for section in ("fab", "planes", "regions", "netclasses", "nets", "checks"):
         val = data.get(section)
@@ -478,3 +488,135 @@ def net_matches(net: str, pattern: str) -> bool:
 
 def net_matches_any(net: str, patterns: List[str]) -> bool:
     return any(net_matches(net, p) for p in patterns)
+
+
+# ---------------------------------------------------------------------------
+# Waivers
+# ---------------------------------------------------------------------------
+
+WAIVER_KEYS = ("rule", "ref", "pin", "net", "reason")
+
+
+def normalize_waivers(raw: Any) -> List[Dict[str, Optional[str]]]:
+    """``waivers:`` list -> [{rule, ref, pin, net, reason}] (missing keys None)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ProfileError("'waivers' must be a list of {rule, ref, pin, net, reason}")
+    out = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ProfileError(f"waivers[{i}] must be a mapping")
+        unknown = set(item) - set(WAIVER_KEYS)
+        if unknown:
+            raise ProfileError(f"waivers[{i}]: unknown key(s) {', '.join(sorted(unknown))}")
+        w = {k: (str(item[k]) if item.get(k) is not None else None) for k in WAIVER_KEYS}
+        if not w["rule"] and not w["ref"]:
+            raise ProfileError(f"waivers[{i}] needs at least 'rule' or 'ref'")
+        out.append(w)
+    return out
+
+
+_PAD_ITEM = re.compile(r"^Pad\s+(\S+)\s+\[([^\]]*)\]\s+of\s+(\S+)")
+
+
+def violation_subject(v: Dict[str, Any]) -> Dict[str, Optional[str]]:
+    """{ref, pin, net} a standards violation is about (its first pad item), when known."""
+    for it in v.get("items") or []:
+        m = _PAD_ITEM.match(str(it.get("description", "")))
+        if m:
+            return {"pin": m.group(1), "net": m.group(2), "ref": m.group(3)}
+    m = re.search(r"\[([^\]]*)\]", str(v.get("message", "")))
+    return {"ref": None, "pin": None, "net": m.group(1) if m else None}
+
+
+def waiver_matches(w: Dict[str, Optional[str]], v: Dict[str, Any]) -> bool:
+    rule, ref, pin, net = w.get("rule"), w.get("ref"), w.get("pin"), w.get("net")
+    if rule and not fnmatch.fnmatchcase(str(v.get("type", "")), rule):
+        return False
+    if not (ref or pin or net):
+        return True
+    subj = violation_subject(v)
+    s_ref, s_net = subj["ref"], subj["net"]
+    if ref and not (s_ref and fnmatch.fnmatchcase(s_ref, ref)):
+        return False
+    if pin and subj["pin"] != pin:
+        return False
+    if net and not (s_net and net_matches(s_net, net)):
+        return False
+    return True
+
+
+def apply_waivers(
+    violations: List[Dict[str, Any]], waivers: List[Dict[str, Optional[str]]]
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Optional[str]]]]:
+    """(active violations, waived [violation + waiver], waivers that matched nothing)."""
+    if not waivers:
+        return violations, [], []
+    used = [False] * len(waivers)
+    active, waived = [], []
+    for v in violations:
+        hit = next((i for i, w in enumerate(waivers) if waiver_matches(w, v)), None)
+        if hit is None:
+            active.append(v)
+        else:
+            used[hit] = True
+            waived.append(dict(v, waiver={k: x for k, x in waivers[hit].items() if x}))
+    unused = [w for w, u in zip(waivers, used) if not u]
+    return active, waived, unused
+
+
+def _yaml_str(value: str) -> str:
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def append_waiver(path: str, waiver: Dict[str, Any]) -> Dict[str, Optional[str]]:
+    """Add *waiver* to the profile file at *path* (YAML or JSON); returns it normalised.
+
+    YAML is edited as text so comments and layout survive: the item is appended to
+    an existing top-level ``waivers:`` list, or a new list is added at the end.
+    """
+    w = normalize_waivers([{k: waiver.get(k) for k in WAIVER_KEYS if waiver.get(k) is not None}])[0]
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        text = fh.read()
+    nl = "\r\n" if "\r\n" in text else "\n"
+    if path.lower().endswith(".json"):
+        data = json.loads(text) if text.strip() else {}
+        data.setdefault("waivers", []).append({k: v for k, v in w.items() if v})
+        new = json.dumps(data, indent=2, ensure_ascii=False) + nl
+    else:
+        flow = "{" + ", ".join(f"{k}: {_yaml_str(v)}" for k, v in w.items() if v) + "}"
+        lines = text.splitlines()
+        head = next(
+            (
+                i
+                for i, ln in enumerate(lines)
+                if re.match(r"^waivers\s*:\s*(\[\s*\])?\s*(#.*)?$", ln)
+            ),
+            None,
+        )
+        if head is None:
+            body = text.rstrip("\r\n")
+            new = (body + nl + nl if body else "") + "waivers:" + nl + "  - " + flow + nl
+        else:
+            if re.match(r"^waivers\s*:\s*\[\s*\]", lines[head]):
+                lines[head] = "waivers:"
+            last, indent = head, None
+            for j in range(head + 1, len(lines)):
+                ln = lines[j]
+                if not ln.strip() or ln.lstrip().startswith("#"):
+                    continue
+                if ln[0] not in " \t-":
+                    break  # the next top-level key
+                last = j
+                if indent is None and ln.lstrip().startswith("-"):
+                    indent = ln[: len(ln) - len(ln.lstrip())]
+            lines.insert(last + 1, (indent if indent is not None else "  ") + "- " + flow)
+            new = nl.join(lines) + nl
+    # Must still parse.
+    parse_profile_text(new, os.path.basename(path))
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as fh:
+        fh.write(new)
+    os.replace(tmp, path)
+    return w

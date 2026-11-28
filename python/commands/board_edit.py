@@ -41,10 +41,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pcbnew
 from commands import board_repair as br
+from utils.board_items import delete_board_item
+from utils.standards_profile import layer_name as canonical_layer
+from utils.standards_profile import net_matches_any
+
 from utils import check_summary
 from utils import poly2d as g
-from utils.board_items import delete_board_item
-from utils.standards_profile import layer_name as canonical_layer, net_matches_any
 
 logger = logging.getLogger("kicad_interface")
 
@@ -755,8 +757,9 @@ class BoardEditCommands:
           ``radius`` mm of these pads' centres (port of ripup_near.py); ``rippedNets``
           in the reply are the nets to re-route.
 
-        ``keepLocked`` (default true; ``includeLocked: true`` is the older spelling of
-        false) keeps locked copper -- Freerouting imports its routing locked.
+        ``keepLocked`` (default true; ``includeLocked: true`` is the same as false) keeps
+        locked copper -- Freerouting imports its routing locked. What was kept is reported
+        per net (``keptLockedByNet``) and in the message, never silently.
         ``keepNets`` (names/globs) are never touched; ``keepVias`` removes tracks only.
         """
         err = self._no_board()
@@ -838,8 +841,13 @@ class BoardEditCommands:
             items, ripped_from = self._near_pads(items, pads, radius)
 
         skipped_locked = 0
+        kept_locked_by_net: Dict[str, int] = {}
         if keep_locked:
-            skipped_locked = sum(1 for t in items if t.IsLocked())
+            for t in items:
+                if t.IsLocked():
+                    net = t.GetNetname()
+                    kept_locked_by_net[net] = kept_locked_by_net.get(net, 0) + 1
+            skipped_locked = sum(kept_locked_by_net.values())
             items = [t for t in items if not t.IsLocked()]
         kept_by_net = 0
         if keep_nets:
@@ -854,14 +862,28 @@ class BoardEditCommands:
             extra["hint"] = "route the boxed pins first, then re-route rippedNets"
         if skipped_locked:
             extra["skippedLocked"] = skipped_locked
+            # Per net, most first (MCP_ISSUES #35: unroute used to keep locked copper silently).
+            ordered = sorted(kept_locked_by_net.items(), key=lambda kv: (-kv[1], kv[0]))
+            extra["keptLockedByNet"] = dict(ordered[:20])
+            if len(ordered) > 20:
+                extra["keptLockedNetCount"] = len(ordered)
             extra["hint"] = (
-                f"{skipped_locked} locked item(s) kept; pass keepLocked=false to remove them "
-                "(Freerouting imports its routing locked)"
+                f"{skipped_locked} locked item(s) kept; pass includeLocked: true (or "
+                "keepLocked: false) to remove them too (Freerouting imports its routing locked)"
             )
         if kept_by_net:
             extra["keptByKeepNets"] = kept_by_net
         label = f" from {len(nets)} net pattern(s)" if nets else ""
-        return self._remove(items, {"limit": 10, **params}, label, extra)
+        result = self._remove(items, {"limit": 10, **params}, label, extra)
+        if skipped_locked and isinstance(result.get("message"), str):
+            ordered = sorted(kept_locked_by_net.items(), key=lambda kv: (-kv[1], kv[0]))
+            shown = ", ".join(f"{net or '(no net)'}: {n}" for net, n in ordered[:5])
+            more = f", +{len(ordered) - 5} net(s)" if len(ordered) > 5 else ""
+            result["message"] += (
+                f"; {skipped_locked} item(s) kept because locked ({shown}{more}); "
+                "includeLocked: true removes them"
+            )
+        return result
 
     def _tracks_on_layers(self, kinds: List[str], layers: Any) -> Tuple[List[Any], Optional[str]]:
         """Every track/arc/via of ``kinds``, optionally only those on ``layers``."""

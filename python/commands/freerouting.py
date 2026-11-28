@@ -244,6 +244,15 @@ def on_disk_name(path: str) -> str:
     return path
 
 
+def _mark_dedupe(result: Any, params: Dict[str, Any]) -> Any:
+    """Tell the interface whether to merge the SES import's duplicate / collinear track
+    fragments once the routed board is in memory (``dedupeTracks``, default true; the
+    interface runs ``dedupe_tracks`` and pops this private key)."""
+    if isinstance(result, dict):
+        result["_dedupeAfterImport"] = params.get("dedupeTracks", True) is not False
+    return result
+
+
 def _api_ok(result: Any) -> bool:
     """True when a pcbnew Specctra export/import call reports success.
 
@@ -1900,7 +1909,7 @@ class FreeroutingCommands:
         from commands.autoroute_pipeline import wants_orchestration
 
         if wants_orchestration(params):
-            return self._autoroute_orchestrated(params, board_path)
+            return _mark_dedupe(self._autoroute_orchestrated(params, board_path), params)
 
         jar_path = params.get("freeroutingJar", DEFAULT_FREEROUTING_JAR)
         timeout = params.get("timeout", 300)
@@ -2010,7 +2019,7 @@ class FreeroutingCommands:
                 staged["netsLeftOutCount"] = len(self._nets_left_out)
             if collapse_note and isinstance(staged, dict):
                 staged.setdefault("notes", []).append(collapse_note)
-            return staged
+            return _mark_dedupe(staged, params)
         finally:
             # Runs on every exit -- success, failure return, or exception --
             # so no artefact can outlive the run unless explicitly kept.
@@ -3104,7 +3113,7 @@ class FreeroutingCommands:
             # Saved from the in-memory board: tell the dispatcher so the
             # auto-save guard treats it as ours, not an external edit (#5n).
             response["_boardFileWritten"] = {"mode": "memory", "path": board_path}
-        return response
+        return _mark_dedupe(response, params)
 
     def check_freerouting(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Check if Freerouting and Java/Docker are available, and which Freerouting build is

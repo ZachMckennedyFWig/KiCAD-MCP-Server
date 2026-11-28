@@ -113,6 +113,7 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   "check_freerouting",
   // Placement reports (commands/placement.py, drc_exclusions.py, panelize.py)
   "check_support_proximity",
+  "decap_coverage",
   "find_free_space",
   "footprint_orientation",
   "list_drc_exclusions",
@@ -154,9 +155,14 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   // Pin audits (board_repair.py): escape corridors and decap orientation.
   "escape_audit",
   "check_decap_orientation",
+  // Routed length vs pad MST per net (board_repair.py -> copper_reports.py).
+  "detour_report",
   "run_drc",
+  // check_standards' addWaiver only appends to the standards profile, never the design.
   "check_standards",
   "list_drc_rules",
+  // 3D model audit: reads the saved board and resolves model paths.
+  "check_3d_models",
   // Schematic inspection. run_erc, generate_netlist and the view tools work in
   // temporary directories; validate_* run kicad-cli on a copy.
   // assert_connectivity reads a temp netlist; saveAs only writes its own
@@ -223,6 +229,9 @@ export const EXPORT_TOOLS: ReadonlySet<string> = new Set<string>([
   "export_variant_bom",
   "export_vrml",
   // Gerber/drill/BOM/CPL into outputDir plus check reports; reads the design only.
+  // Given rotationOverrides / expectedUnconnected / crossBoardNets it also saves
+  // them to <project>.kicad_mcp.json for the next run (persist:false skips it);
+  // the board, schematic and .kicad_pro are never written.
   "fab_package",
 ]);
 

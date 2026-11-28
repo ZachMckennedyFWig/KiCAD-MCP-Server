@@ -43,8 +43,8 @@ The [Model Context Protocol](https://modelcontextprotocol.io/) is an open standa
 
 **Key Capabilities:**
 
-- 334 tools registered, every one of them indexed for keyword discovery
-- 334 tools across 30 categories with JSON Schema validation
+- 342 tools registered, every one of them indexed for keyword discovery
+- 342 tools across 30 categories with JSON Schema validation
 - Keyword tool discovery via `search_tools` / `get_category_tools`
 - Optional toolboxes: start with a 37-tool core and open the rest by category,
   to save context and stay under client tool limits
@@ -745,11 +745,12 @@ instead of guessing:
 
 - **33 core tools** that `search_tools` surfaces first, covering the
   operations nearly every session needs
-- **26 categories** (board, component, export, drc, schematic, library,
+- **30 categories** (board, component, export, drc, schematic, library,
   symbol_library, symbol_pins, schematic_hierarchy, schematic_layout,
-  schematic_batch, routing, inspection, finishing, autoroute,
-  routing_workflows, jobs, validation, parts-registry, digikey, gui-driver,
-  footprint, import, jlcpcb, snapshots, variants)
+  schematic_batch, routing, board_repair, inspection, finishing, autoroute,
+  routing_workflows, placement, panelization, jobs, variants, validation,
+  footprint, import, jlcpcb, parts-registry, digikey, gui-driver, snapshots,
+  code_mode)
 - **Discovery tools**:
   - `list_tool_categories` - Browse all available categories
   - `get_category_tools` - View tools in a specific category
@@ -893,10 +894,10 @@ Access project state without executing tools:
 
 ## Available Tools
 
-The server exposes every tool directly, so your assistant can call any of them without a discovery step -- just ask for what you want to accomplish. All **334 tools** are also indexed into 30 functional categories, so `search_tools` and `get_category_tools` can find one by keyword, and each category doubles as a [toolbox](#toolboxes).
+The server exposes every tool directly, so your assistant can call any of them without a discovery step -- just ask for what you want to accomplish. All **342 tools** are also indexed into 30 functional categories, so `search_tools` and `get_category_tools` can find one by keyword, and each category doubles as a [toolbox](#toolboxes).
 
 The lists below are a curated tour of the most useful tools, not the full set.
-For the complete, generated reference of all 334 tools -- including how each one
+For the complete, generated reference of all 342 tools -- including how each one
 is discovered -- see [Tool Inventory](docs/TOOL_INVENTORY.md).
 For a worked example of per-variant DNP, field overrides and BOM export, see
 [KiCad 10 design variants](docs/DESIGN_VARIANTS.md).
@@ -1838,9 +1839,22 @@ the batch schematic tools can take minutes, so:
 - over HTTP, any call still running after 20 s (`KICAD_MCP_DEFER_AFTER_MS`) is
   answered with a `jobId` the same way and keeps running; the reply tells the
   agent not to repeat the call;
-- `job_status` takes `waitSeconds` (up to 20) and waits for the job to finish
-  before answering, so an agent can poll without a sleep (Executor programs
-  have no timers);
+- `job_status` takes `waitSeconds` and waits for the job to finish before
+  answering, so an agent can poll without a sleep (Executor programs have no
+  timers). It accepts up to 600 s for clients that allow long calls; with a
+  deferral threshold set (over HTTP: 20 s by default) the wait is capped there,
+  and the reply says so (`waitCapped`). With a `progressToken` on the request
+  it sends progress notifications (the job's fraction and message) while it
+  waits;
+- to avoid polling altogether, pass `notifyFile` (an absolute path whose folder
+  exists) with the call that starts the job: when it ends the server writes a
+  small JSON file there (`{jobId, tool, state, elapsedSeconds, finishedAt,
+  message, result | resultFile, next}`, atomically, LF), which a shell watcher
+  can wait for;
+- tools that read the board file from disk (`run_drc`, the kicad-cli exports,
+  `fab_package`, `autoroute`) refuse while the loaded board has unsaved edits
+  (`kicad_execute` with `save: false`, or a refused auto-save): pass
+  `saveFirst: true` to save first or `allowStale: true` to use the saved file;
 - the server's MCP instructions explain all of this, and read-only tools carry
   `readOnlyHint`, which Executor uses to skip approval prompts for them.
 

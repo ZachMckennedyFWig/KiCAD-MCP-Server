@@ -190,7 +190,13 @@ as they would have been one tool call at a time. The reply then says
 success rather than "nothing happened".
 
 `save: false` keeps every change in memory: `is_dirty` reports it,
-`save_board` writes it, `discard_or_reload` drops it.
+`save_board` writes it, `discard_or_reload` drops it. Operations that read the
+board file from disk (`run_drc`, `get_drc_violations`, the kicad-cli exports,
+`fab_package`, `autoroute`) would then run without those edits, so they are
+refused while the program (or an earlier one) left the board unsaved. Pass
+`saveFirst=True` to save the board first, or `allowStale=True` to run on the
+saved file anyway (the reply warns). The same guard applies to these tools
+outside Code Mode.
 
 With `KICAD_MCP_AUTO_SNAPSHOT=1`, a program takes one snapshot per file it
 changes, not one per operation.
@@ -205,7 +211,11 @@ The program is stopped at `timeoutSec`: the clock is checked before every
 `kicad.*` call and every thousand lines of program code. An operation that is
 already running (a long DRC, an autoroute) finishes first. The bridge waits
 `timeoutSec` plus a minute, and at least ten minutes, so `kicad_execute` also
-accepts `async: true`.
+accepts `async: true`, and `notifyFile` (an absolute path: a JSON file written
+when the program ends, so a client can wait on it instead of polling
+`job_status`). Inside a program, `kicad.autoroute(async_=True,
+notifyFile=...)` and `kicad.route_nets(...)` take `notifyFile` too; the worker
+writes the file when its job ends.
 
 ## Tool layouts
 

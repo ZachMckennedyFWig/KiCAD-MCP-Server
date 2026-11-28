@@ -59,8 +59,10 @@ def test_parse_netlist_and_plan():
     assert parts["R2"]["lcsc"] == "C25804"
     assert parts["C9"]["dnp"] and not parts["H1"]["in_bom"]
     plan = plan_assembly(list(parts.values()), hand=["J1"], excluded=["U1", "X99"])
-    assert plan["groups"] == {("10k", "R_0603_1608Metric", "C25804"): ["R1", "R2"]}
-    assert plan["handGroups"] == {("PWR", "JST_XH", "C144395"): ["J1"]}
+    assert list(plan["groups"]) == ["C25804"]
+    g = plan["groups"]["C25804"]
+    assert (g["value"], g["footprint"], g["refs"]) == ("10k", "R_0603_1608Metric", ["R1", "R2"])
+    assert [h["refs"] for h in plan["handGroups"].values()] == [["J1"]]
     assert plan["placed"] == ["R1", "R2"]
     assert [m["ref"] for m in plan["missingLcsc"]] == ["C1"]
     assert plan["dnp"] == ["C9"] and plan["notInBom"] == ["H1"]

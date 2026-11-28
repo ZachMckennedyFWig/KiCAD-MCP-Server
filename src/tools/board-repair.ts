@@ -1,8 +1,11 @@
 /**
  * Copper repair after routing (MCP_WISHLIST): plane vias for leftover plane-net gaps,
- * close same-net via pairs, merging routed board copies back with their UUIDs, and two
- * read-only pin audits (escape audit, decoupling-cap orientation).
- * Python side: python/commands/board_repair.py, merge_routes.py, pin_audit.py.
+ * close same-net via pairs, merging routed board copies back with their UUIDs, merging
+ * duplicate / collinear track fragments, widening tracks where clearance allows, fresh
+ * UUIDs for items that share one, and read-only audits (escape audit, decoupling-cap
+ * orientation, routed length vs pad MST).
+ * Python side: python/commands/board_repair.py, merge_routes.py, pin_audit.py,
+ * track_cleanup.py, copper_reports.py, python/utils/uuid_audit.py.
  *
  * Units are mm, board coordinates. Mutating tools validate first, accept dryRun, and
  * leave the board unchanged on failure; replies are summary-first (counts plus the first
@@ -11,17 +14,15 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { rectBox, RECT_SPELLINGS } from "./rect-schema.js";
 import { formatKicadResult } from "./tool-response.js";
 
 type CommandFunction = (command: string, params: Record<string, unknown>) => Promise<any>;
 
 const point = z.array(z.number()).length(2).describe("[x, y] in mm");
 const region = z
-  .union([
-    z.array(point).min(3),
-    z.object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() }),
-  ])
-  .describe("Box {x1, y1, x2, y2} or polygon [[x, y], ...] (mm)");
+  .union([z.array(point).min(3), rectBox])
+  .describe(`Box ${RECT_SPELLINGS} or polygon [[x, y], ...] (mm)`);
 
 const listing = {
   limit: z.number().int().min(0).optional().describe("Max items per list (default 10)"),
@@ -147,9 +148,114 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
   );
 
   server.tool(
+    "dedupe_tracks",
+    "Merge the debris a Freerouting import leaves: exact duplicate and overlapping collinear " +
+      "track fragments of one net on one layer (e.g. three identical 0.075 mm pieces with " +
+      "widths 0.1874/0.125/0.15 plus a chain of 0.03-0.1 mm pieces) become the fewest " +
+      "segments covering the same path, and duplicate vias (same net, position and layers) " +
+      "are dropped. A merged chain keeps a segment end wherever another track end or a via " +
+      "joins it; arcs are not changed. Width rule (width): 'widest' (default) = the widest of " +
+      "the replaced fragments' widths and the net-class width (each at least the board minimum " +
+      "track width) that keeps clearance to other-net copper (per-pair clearance incl. " +
+      ".kicad_dru rules), else the narrowest (listed as clearanceLimited); 'netclass'; or a " +
+      "width in mm. A merged segment is locked if any fragment was. Runs automatically after " +
+      "import_ses / autoroute / an autoroute job_apply (dedupeTracks: false there skips it). " +
+      "Returns {counts: {groups, segmentsRemoved, groupsResized, duplicateVias, " +
+      "clearanceLimited}, byNet, merged[]: {net, layer, fragments, segments, widthsBefore, " +
+      "widthsAfter, from, to}}.",
+    {
+      nets: z.array(z.string()).optional().describe("Only these nets (names/globs)"),
+      region: region.optional().describe("Only fragment groups with an end inside this window"),
+      width: z
+        .union([z.enum(["widest", "netclass"]), z.number().positive()])
+        .optional()
+        .describe("Width of merged segments: 'widest' (default), 'netclass' or mm"),
+      vias: z.boolean().optional().describe("Also drop duplicate vias (default true)"),
+      toleranceMm: z
+        .number()
+        .optional()
+        .describe("Collinearity / overlap tolerance (default 0.001 mm)"),
+      ...listing,
+      ...mutation,
+    },
+    async (args) => formatKicadResult(await callKicadScript("dedupe_tracks", args)),
+  );
+
+  server.tool(
+    "widen_tracks",
+    "Widen the straight track segments of some nets toward targetWidth wherever clearance " +
+      "allows. For every other-net pad, track and via near a segment the clearance required for " +
+      "that pair is used (net classes from the .kicad_pro, .kicad_dru clearance rules whose " +
+      "condition matches the pair, KiCad's own per-item clearance), plus hole and board-edge " +
+      "clearance and track keepouts; zones are not obstacles (refill afterwards). Widths are " +
+      "rounded down to stepMm. Each segment ends widened (target reached), limited (wider, but " +
+      "short of the target; limitedBy names the nearest obstacle) or skipped (alreadyWide, " +
+      "blocked, belowMinWidth, locked, arc). Returns {counts: {widened, limited, skipped}, " +
+      "skippedByReason, byNet, limited[], widened[], skipped[]}.",
+    {
+      nets: z.array(z.string()).min(1).describe("Nets to widen (names/globs)"),
+      targetWidth: z.number().positive().describe("Wanted width in mm"),
+      minWidth: z
+        .number()
+        .positive()
+        .optional()
+        .describe("Leave a segment unchanged when it cannot reach at least this width (mm)"),
+      layers: z.array(z.string()).optional().describe("Only these copper layers"),
+      region: region.optional().describe("Only segments with an end inside this window"),
+      includeLocked: z.boolean().optional().describe("Also widen locked segments (default false)"),
+      stepMm: z.number().positive().optional().describe("Width rounding step (default 0.005)"),
+      ...listing,
+      ...mutation,
+    },
+    async (args) => formatKicadResult(await callKicadScript("widen_tracks", args)),
+  );
+
+  server.tool(
+    "detour_report",
+    "Read-only: per net, routed copper length (tracks and arcs on every layer) against the " +
+      "minimum spanning tree of its pad centres, worst ratio first, e.g. BT_RTS 72 mm routed " +
+      "for 10 mm of pad distance = ratio 7.2. Nets with a copper zone (planes) are skipped " +
+      "unless includeZoneNets; nets with no copper are counted as unrouted. Summary-first: " +
+      "counts, a ratio histogram and the first limit nets (default 20). Returns {counts: " +
+      "{nets, overThreshold, unroutedNets, zoneNetsSkipped}, histogram, nets[]: {net, lengthMm, " +
+      "mstMm, ratio, extraMm, pads, vias, unroutedConnections?}}.",
+    {
+      nets: z.array(z.string()).optional().describe("Only these nets (names/globs)"),
+      ratioThreshold: z
+        .number()
+        .min(1)
+        .optional()
+        .describe("Ratio counted as a detour in the summary (default 2)"),
+      minMstMm: z
+        .number()
+        .optional()
+        .describe("Skip nets whose pads lie closer together than this (default 1 mm)"),
+      includeZoneNets: z.boolean().optional().describe("Also nets that own a copper zone"),
+      limit: z.number().int().min(0).optional().describe("Nets listed (default 20)"),
+      detail: z.enum(["summary", "full"]).optional().describe("full: list every net"),
+    },
+    async (args) => formatKicadResult(await callKicadScript("detour_report", args)),
+  );
+
+  server.tool(
+    "fix_duplicate_uuids",
+    "Give a fresh UUID to every item that shares its UUID with another (a footprint cloned " +
+      "with pcbnew FOOTPRINT(src) keeps the source's UUIDs for itself and all its pads and " +
+      "graphics, so DRC messages and uuid lookups name the wrong copy). The first holder " +
+      "keeps the UUID. run_drc and project_status warn when a board has shared UUIDs. Returns " +
+      "{sharedUuids, reassigned, byKind, items[]: {kind, item, oldUuid, newUuid, keptBy}}.",
+    {
+      limit: z.number().int().min(0).optional().describe("Items listed (default 10)"),
+      dryRun: z.boolean().optional().describe("Report what would change; write nothing"),
+    },
+    async (args) => formatKicadResult(await callKicadScript("fix_duplicate_uuids", args)),
+  );
+
+  server.tool(
     "escape_audit",
     "Read-only, run before (and between) routing passes: for each power/GND pin of a fine-pitch " +
-      "part, is there still a way out? Escapes: already connected (track/via/pour), a straight " +
+      "part, is there still a way out? Escapes: already connected (a track/via touches it, or " +
+      "the pad touches a filled same-net pour on its own layer, thermal spokes included), a straight " +
       "corridor outward along the pad axis, a corridor inward under the body to a legal via " +
       "spot, or an adjacent same-net pin with one of these. Pins with none are 'boxed' and " +
       "list the nets/items blocking them (e.g. 'U103.6 boxed by BST_EN, SYS_SW'). Returns " +

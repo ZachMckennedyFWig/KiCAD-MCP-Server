@@ -191,7 +191,7 @@ export function registerRoutingTools(server: McpServer, callKicadScript: Functio
   // Delete trace tool
   server.tool(
     "delete_trace",
-    "Delete traces from the PCB. Can delete by UUID, position, or bulk-delete all traces on a net.",
+    "Delete traces from the PCB. Can delete by UUID, position, or bulk-delete all traces on a net. By position it deletes the one track/arc/via whose copper edge is nearest, within tolerance (default 0.5 mm), and names it (deleted: {uuid, kind, net, layer, start, end}); it refuses when nothing is that close (nearest says what is) or when several items are equally near (candidates; pick one by traceUuid).",
     {
       traceUuid: z
         .string()
@@ -206,9 +206,14 @@ export function registerRoutingTools(server: McpServer, callKicadScript: Functio
           unit: z.enum(["mm", "inch", "mil"]).optional(),
         })
         .optional()
-        .describe("Delete trace nearest to this position"),
+        .describe("Delete the track/via whose copper is nearest to this point (unit default mm)"),
+      tolerance: z
+        .number()
+        .min(0)
+        .optional()
+        .describe("Position delete: farthest copper edge distance in mm (default 0.5)"),
       net: z.string().optional().describe("Delete all traces on this net (bulk delete)"),
-      layer: z.string().optional().describe("Filter by layer when using net-based deletion"),
+      layer: z.string().optional().describe("Filter by layer for net-based and position deletion"),
       includeVias: z.boolean().optional().describe("Include vias in net-based deletion"),
     },
     async (args: any) => {

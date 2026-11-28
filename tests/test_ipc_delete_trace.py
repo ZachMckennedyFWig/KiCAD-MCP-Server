@@ -363,3 +363,26 @@ def test_delete_by_ambiguous_uuid_prefix_touches_nothing(monkeypatch):
     assert result["success"] is False and result["message"] == "Ambiguous uuid prefix"
     assert board.removed == []
     board.begin_commit.assert_not_called()
+
+
+def test_delete_by_position_names_the_item_and_refuses_ties(monkeypatch):
+    """#23: a position delete says what it deleted and never guesses between equals."""
+    board = _LiveBoard([_track(T1, xy=(0, 0, 10, 0)), _track(T2, xy=(10, 0, 20, 0))])
+    api = _api(monkeypatch, board)
+    tie = api.delete_tracks(position={"x": 10, "y": 0})
+    assert tie["success"] is False and len(tie["candidates"]) == 2
+    assert board.removed == []
+    far = api.delete_tracks(position={"x": 5, "y": 0.8})
+    assert far["success"] is False  # beyond the 0.5 mm default
+    res = api.delete_tracks(position={"x": 5, "y": 0.8}, tolerance=1.0)
+    assert res["success"], res
+    assert res["uuid"] == T1 and res["deleted"]["net"] == "GND"
+    assert res["deleted"]["start"] == [0, 0] and res["deleted"]["end"] == [10, 0]
+    assert T1 in res["message"]
+
+
+def test_handler_passes_tolerance_through():
+    iface = _make_iface()
+    iface._ipc_delete_trace({"position": {"x": 1, "y": 2}, "tolerance": 0.2})
+    _, kwargs = iface.ipc_board_api.delete_tracks.call_args
+    assert kwargs["tolerance"] == 0.2

@@ -387,6 +387,22 @@ def build_project_status(
             "missingInSchematic": _sorted_refs(missing_in_sch),
         }
 
+    # Items sharing a UUID (a footprint cloned with FOOTPRINT(src)): DRC names the wrong copy.
+    if pcb and os.path.isfile(pcb):
+        from utils.uuid_audit import scan_file
+
+        dup = scan_file(pcb, limit=3)
+        if dup:
+            first = dup["groups"][0] if dup["groups"] else {}
+            what = f"{first.get('copies')} {first.get('kind')}s" if first else "items"
+            refs = ", ".join((first.get("refs") or [])[:3])
+            lines.append(
+                f"UUIDs: {dup['count']} shared by several items (e.g. {what}"
+                + (f" {refs}" if refs else "")
+                + "); run fix_duplicate_uuids"
+            )
+            out["duplicateUuids"] = dup
+
     # Last checks (cached; never re-run here)
     if pcb:
         line, info = _check_line("drc", check_summary.load_last_run("drc", pcb))

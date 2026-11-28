@@ -97,4 +97,9 @@ class JobCommands:
         # Options understood by apply steps (autoroute: importAnyway overrides the
         # importMode=if_better rejection, nothing else).
         options = {"importAnyway": bool(params.get("importAnyway", False))}
-        return JOBS.apply(str(job_id), options)
+        result = JOBS.apply(str(job_id), options)
+        if isinstance(result, dict):
+            # An autoroute result's SES debris is merged by the interface afterwards
+            # (dedupe_tracks) unless dedupeTracks is false.
+            result["_dedupeAfterImport"] = params.get("dedupeTracks", True) is not False
+        return result

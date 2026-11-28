@@ -260,6 +260,29 @@ def test_unroute_from_drc_report_keeps_locks_and_keep_nets(tmp_path):
     assert missing["success"] is False and "not found" in missing["errorDetails"]
 
 
+def test_unroute_reports_locked_copper_per_net_and_include_locked_rips_it():
+    board = _board()
+    board.tracks.append(FakeTrack("eeee7777-0000", "SIG", (0, 3), (5, 3), locked=True))
+    board.tracks.append(FakeTrack("eeee8888-0000", "GND", (0, 4), (5, 4), locked=True))
+
+    class NetInfo:
+        def NetsByName(self):
+            return {"SIG": 1, "GND": 2, "VCC": 3}
+
+    board.GetNetInfo = NetInfo
+    res = _edit(board).unroute({"nets": ["SIG", "GND"], "dryRun": True})
+    assert res["success"], res
+    assert res["removed"]["count"] == 2
+    assert res["skippedLocked"] == 3
+    assert res["keptLockedByNet"] == {"SIG": 2, "GND": 1}
+    assert "3 item(s) kept because locked (SIG: 2, GND: 1)" in res["message"]
+    assert "includeLocked" in res["hint"]
+    res = _edit(board).unroute({"nets": ["SIG"], "includeLocked": True})
+    assert res["removed"]["count"] == 3 and "keptLockedByNet" not in res
+    assert "kept because locked" not in res["message"]
+    assert {t.net for t in board.tracks} == {"GND", "VCC"}
+
+
 def test_unroute_from_drc_without_drc_or_report_fails_cleanly():
     res = _edit(_board()).unroute({"fromDrc": True})
     assert res["success"] is False and "drcReport" in res["errorDetails"]

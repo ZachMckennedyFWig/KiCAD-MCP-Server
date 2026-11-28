@@ -237,7 +237,11 @@ def test_throttle_waits_after_burst():
         ee._recent.append(clock[0])
     clock[0] += 1.0
     with pytest.raises(ee.EasyEdaError, match="Rate limit"):
-        ee._throttle(sleep=sleep, now=now)
+        ee._throttle(sleep=sleep, now=now, max_wait=20)
+    # With the default bound (one window) the same request waits instead.
+    slept.clear()
+    ee._throttle(sleep=sleep, now=now)
+    assert slept and slept[0] == pytest.approx(ee.WINDOW_S - 1.0)
 
 
 def test_bad_inputs(tmp_path):

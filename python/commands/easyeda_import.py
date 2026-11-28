@@ -23,7 +23,16 @@ Network rules (MCP_WISHLIST #10): the API answers 403 to browser and
 ``Python-urllib`` user agents, so requests carry a plain ``kicad-mcp`` agent;
 valid answers are cached under ``<cache>/easyeda`` (``~/.kicad-mcp/cache`` on
 Windows) and repeated calls never touch the network; after 6 requests in a
-minute further calls wait, and a 403/429 answer pauses requests for a while.
+minute further calls wait for a free slot (up to ``maxWaitSeconds``, default
+65 s), and a 403/429 answer pauses requests for a while. ``lcsc`` may be a list:
+the parts are imported one after another with that pacing and reported per part.
+
+EasyEDA canvases are arbitrary: a package whose ``head`` origin is far from its
+pads (C122837 put the pads ~1 m from the origin) is re-centred on the pad
+bounding box, with the same shift applied to graphics and the 3D model; an
+origin inside the pads (JLC's placement centroid) is kept. Every footprint
+carries an ``EasyEDA Footprint`` property so ``fab_package`` knows it is already
+in JLC orientation.
 
 Source attribution: the footprints come from the JLCEDA/EasyEDA official
 library (https://lceda.cn/, https://easyeda.com), which asks users to name it
@@ -42,6 +51,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
@@ -56,12 +66,25 @@ ATTRIBUTION = "Source: JLCEDA/EasyEDA Official Library (https://lceda.cn/, https
 # Rate limiting (per process).
 BURST = 6
 WINDOW_S = 60.0
-MAX_WAIT_S = 20.0
+#: Longest a single request waits for the rate limit before giving up (the
+#: ``maxWaitSeconds`` parameter overrides it per call). One full window, so a
+#: loop over many parts paces itself instead of failing (MCP_ISSUES #39).
+DEFAULT_MAX_WAIT_S = 65.0
+MAX_WAIT_S = DEFAULT_MAX_WAIT_S  # kept for callers of the old name
 COOLDOWN_S = 120.0
 
 _lock = threading.Lock()
 _recent: Deque[float] = deque()
 _blocked_until = 0.0
+_max_wait: ContextVar[float] = ContextVar("easyeda_max_wait", default=DEFAULT_MAX_WAIT_S)
+#: Clock and sleep used by the limiter (tests replace them).
+_now: Callable[[], float] = time.time
+_sleep: Callable[[float], None] = time.sleep
+
+#: Property written into every imported footprint. ``fab_package`` reads it to
+#: know that the footprint is EasyEDA's land pattern, whose zero orientation is
+#: already JLC's (no rotation-table correction; MCP_ISSUES Part 3 #9a).
+MARKER_PROPERTY = "EasyEDA Footprint"
 
 # EasyEDA layer id -> KiCad layer for graphics.
 GRAPHIC_LAYERS = {
@@ -92,36 +115,52 @@ def cache_dir() -> Path:
     return PlatformHelper.get_cache_dir() / "easyeda"
 
 
-def _throttle(sleep: Callable[[float], None] = time.sleep, now: Callable[[], float] = time.time):
-    """Allow BURST requests per WINDOW_S; wait (up to MAX_WAIT_S) beyond that."""
-    global _blocked_until
+def _throttle(
+    sleep: Optional[Callable[[float], None]] = None,
+    now: Optional[Callable[[], float]] = None,
+    max_wait: Optional[float] = None,
+):
+    """Allow BURST requests per WINDOW_S; beyond that wait for a free slot.
+
+    Waits up to *max_wait* seconds (default: the ``maxWaitSeconds`` of the running
+    import, else DEFAULT_MAX_WAIT_S) and raises EasyEdaError when the wait would be
+    longer. After a 403/429 the pause (COOLDOWN_S) is waited out the same way.
+    """
+    sleep = sleep or _sleep
+    now = now or _now
+    limit = _max_wait.get() if max_wait is None else max(0.0, float(max_wait))
     with _lock:
         t = now()
         if t < _blocked_until:
-            raise EasyEdaError(
-                f"EasyEDA refused recent requests; retry in {int(_blocked_until - t) + 1} s "
-                "(cached parts still import offline)"
-            )
+            wait = _blocked_until - t
+            if wait > limit:
+                raise EasyEdaError(
+                    f"EasyEDA refused recent requests; retry in {int(wait) + 1} s "
+                    "(cached parts still import offline)"
+                )
+            sleep(wait)
+            t = now()
         while _recent and t - _recent[0] > WINDOW_S:
             _recent.popleft()
         if len(_recent) >= BURST:
             wait = WINDOW_S - (t - _recent[0])
-            if wait > MAX_WAIT_S:
+            if wait > limit:
                 raise EasyEdaError(
                     f"Rate limit: {BURST} EasyEDA requests per {int(WINDOW_S)} s; "
-                    f"retry in {int(wait) + 1} s"
+                    f"retry in {int(wait) + 1} s (maxWaitSeconds {int(limit)})"
                 )
             if wait > 0:
+                logger.info(f"easyeda: rate limit, waiting {wait:.1f} s")
                 sleep(wait)
                 t = now()
             _recent.popleft()
         _recent.append(t)
 
 
-def _note_refusal(now: Callable[[], float] = time.time) -> None:
+def _note_refusal(now: Optional[Callable[[], float]] = None) -> None:
     global _blocked_until
     with _lock:
-        _blocked_until = now() + COOLDOWN_S
+        _blocked_until = (now or _now)() + COOLDOWN_S
 
 
 def reset_rate_limit() -> None:
@@ -622,6 +661,121 @@ class Converter:
         self._skip("TEXT")
 
 
+#: An EasyEDA origin farther than this from every pad is not the package origin.
+ORIGIN_MARGIN_MM = 1.0
+#: Pads (or a 3D model) farther than this from the origin after conversion mean
+#: the coordinates are still wrong.
+SANE_RADIUS_MM = 50.0
+
+
+def pad_bbox(pads: Sequence[Dict[str, Any]]) -> Optional[Tuple[float, float, float, float]]:
+    """(x0, y0, x1, y1) over pad extents (mm, y down), or None without pads."""
+    pts: List[Tuple[float, float]] = []
+    for p in pads:
+        if p.get("polygon"):
+            pts += [(p["x"] + x, p["y"] + y) for x, y in p["polygon"]]
+            continue
+        hw = hh = max(p.get("w", 0), p.get("h", 0)) / 2
+        if not p.get("rot") or p["rot"] % 180 == 0:
+            hw, hh = p.get("w", 0) / 2, p.get("h", 0) / 2
+        elif p["rot"] % 90 == 0:
+            hw, hh = p.get("h", 0) / 2, p.get("w", 0) / 2
+        pts += [(p["x"] - hw, p["y"] - hh), (p["x"] + hw, p["y"] + hh)]
+    if not pts:
+        return None
+    xs, ys = [q[0] for q in pts], [q[1] for q in pts]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def convert(data_str: Dict[str, Any]) -> Tuple[Converter, Dict[str, Any], List[str]]:
+    """Converter run with a sane origin, plus ``{origin, shiftMm?}`` and warnings.
+
+    The EasyEDA ``head`` origin (JLC's placement centroid) is kept when it lies
+    within the pads' bounding box (+ORIGIN_MARGIN_MM). Otherwise the canvas origin
+    is unrelated to the part (MCP_ISSUES #42: C122837 had its pads ~(914, -685) mm
+    away while the STEP model sat at the origin) and the footprint is re-centred on
+    the pad bounding box; pads, holes, graphics and the 3D model move together.
+    """
+    conv = Converter(data_str).run()
+    info: Dict[str, Any] = {"origin": "easyeda"}
+    warnings: List[str] = []
+    box = pad_bbox(conv.pads)
+    if box is None:
+        return conv, info, warnings
+    x0, y0, x1, y1 = box
+    m = ORIGIN_MARGIN_MM
+    if not (x0 - m <= 0 <= x1 + m and y0 - m <= 0 <= y1 + m):
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        head = dict(data_str.get("head") or {})
+        head["x"] = _f(head.get("x")) + cx / UNIT_MM
+        head["y"] = _f(head.get("y")) + cy / UNIT_MM
+        conv = Converter(dict(data_str, head=head)).run()
+        info = {
+            "origin": "padCentre",
+            "shiftMm": [round(-cx, 4), round(-cy, 4)],
+            "reason": "the EasyEDA origin is outside the pads",
+        }
+        warnings.append(
+            f"EasyEDA origin was {math.hypot(cx, cy):.1f} mm from the pads: footprint "
+            "re-centred on the pad bounding box (check the centroid against the datasheet)"
+        )
+    far = max((math.hypot(p["x"], p["y"]) for p in conv.pads), default=0.0)
+    if far > SANE_RADIUS_MM:
+        warnings.append(
+            f"a pad lies {far:.1f} mm from the footprint origin: check the EasyEDA package"
+        )
+        info["padsWithinMm"] = round(far, 2)
+    if conv.model is not None:
+        ox, oy, oz = conv.model["offset"]
+        if math.hypot(ox, oy) > SANE_RADIUS_MM:
+            warnings.append(
+                f"the EasyEDA 3D model sat {math.hypot(ox, oy):.1f} mm from the pads: "
+                "its offset was reset to the footprint origin (check it in the 3D viewer)"
+            )
+            conv.model["offset"] = (0.0, 0.0, oz)
+            info["modelOffsetReset"] = True
+    return conv, info, warnings
+
+
+def easyeda_origin(fp: Dict[str, Any]) -> Optional[str]:
+    """Why a board footprint (``utils.board_footprints``) is an EasyEDA land pattern,
+    or None. Conservative: only explicit markers count.
+
+    * the ``EasyEDA Footprint`` property this importer writes;
+    * this importer's description ("(EasyEDA land pattern)");
+    * the easyeda2kicad converter's library nickname or 3D-model folder.
+    """
+    if (fp.get("properties") or {}).get(MARKER_PROPERTY):
+        return "import_lcsc_footprint marker"
+    if "(EasyEDA land pattern)" in (fp.get("descr") or ""):
+        return "import_lcsc_footprint description"
+    lib = str(fp.get("libId") or "").split(":")[0].lower() if ":" in str(fp.get("libId")) else ""
+    if lib == "easyeda2kicad":
+        return "easyeda2kicad library"
+    if any("easyeda2kicad" in str(m.get("path", "")).lower() for m in fp.get("models") or []):
+        return "easyeda2kicad 3D model"
+    return None
+
+
+def download_step(
+    uuid: str,
+    dest: Path,
+    getter: Callable[[str], bytes],
+    refresh: bool = False,
+) -> Path:
+    """Download EasyEDA's STEP model *uuid* to *dest* (kept when present)."""
+    if dest.is_file() and not refresh:
+        return dest
+    blob = getter(STEP_URL.format(uuid=uuid))
+    if not blob.lstrip().startswith(b"ISO-10303"):
+        raise EasyEdaError("3D model download is not a STEP file")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.write_bytes(blob)
+    os.replace(tmp, dest)
+    return dest
+
+
 def _pad_sexpr(p: Dict[str, Any]) -> str:
     num = p["number"].replace('"', "")
     at = f"(at {_fmt(p['x'])} {_fmt(p['y'])}" + (f" {_fmt(p['rot'])})" if p["rot"] else ")")
@@ -690,6 +844,8 @@ def render_footprint(
         f'\t(property "Value" "{name}" (at 0 {_fmt(y1 + 1.0)} 0) (layer "F.Fab") '
         "(effects (font (size 1 1) (thickness 0.15))))",
         f'\t(property "LCSC" "{lcsc}" (at 0 0 0) (layer "F.Fab") (hide yes) '
+        "(effects (font (size 1 1) (thickness 0.15))))",
+        f'\t(property "{MARKER_PROPERTY}" "{lcsc}" (at 0 0 0) (layer "F.Fab") (hide yes) '
         "(effects (font (size 1 1) (thickness 0.15))))",
         "\t(attr smd)" if smd_only else "\t(attr through_hole)",
         '\t(fp_text user "${REFERENCE}" (at 0 0 0) (layer "F.Fab") '
@@ -817,10 +973,81 @@ def _model_reference(model_file: Path, project_dir: Optional[Path]) -> str:
 
 def import_lcsc_footprint(
     params: Dict[str, Any],
-    fetch: Callable[..., Tuple[Dict[str, Any], str]] = fetch_component,
-    getter: Callable[[str], bytes] = http_get,
+    fetch: Optional[Callable[..., Tuple[Dict[str, Any], str]]] = None,
+    getter: Optional[Callable[[str], bytes]] = None,
 ) -> Dict[str, Any]:
-    """Fetch an LCSC part's EasyEDA footprint and write it into a .pretty library."""
+    """Fetch LCSC parts' EasyEDA footprints and write them into a .pretty library.
+
+    ``lcsc`` is one part number or a list. A list is imported one part after
+    another; the rate limiter paces the network requests (cached parts need none)
+    and every part gets its own result. ``maxWaitSeconds`` bounds each wait for a
+    free request slot (default DEFAULT_MAX_WAIT_S).
+    """
+    fetch = fetch or fetch_component
+    getter = getter or http_get
+    try:
+        max_wait = float(params.get("maxWaitSeconds", DEFAULT_MAX_WAIT_S))
+    except (TypeError, ValueError):
+        return {"success": False, "message": "maxWaitSeconds must be a number"}
+    token = _max_wait.set(max(0.0, max_wait))
+    try:
+        raw = params.get("lcsc")
+        if not isinstance(raw, list):
+            return _import_one(params, fetch, getter)
+        return _import_many(params, raw, fetch, getter)
+    finally:
+        _max_wait.reset(token)
+
+
+def _import_many(
+    params: Dict[str, Any],
+    numbers: List[Any],
+    fetch: Callable[..., Tuple[Dict[str, Any], str]],
+    getter: Callable[[str], bytes],
+) -> Dict[str, Any]:
+    if not numbers:
+        return {"success": False, "message": "lcsc list is empty"}
+    if params.get("name"):
+        return {"success": False, "message": "name applies to a single part, not a list"}
+    started = _now()
+    results: List[Dict[str, Any]] = []
+    registration = None
+    for raw in numbers:
+        res = _import_one(dict(params, lcsc=raw), fetch, getter)
+        registration = registration or res.get("registration")
+        item: Dict[str, Any] = {"lcsc": str(raw), "success": bool(res.get("success"))}
+        for key in ("footprint", "path", "source", "message"):
+            if res.get(key):
+                item[key] = res[key]
+        if res.get("warnings"):
+            item["warnings"] = res["warnings"]
+        if res.get("model3d"):
+            item["model3d"] = res["model3d"].get("reference")
+        results.append(item)
+    ok = [r for r in results if r["success"]]
+    failed = [r for r in results if not r["success"]]
+    out: Dict[str, Any] = {
+        "success": bool(ok),
+        "message": (
+            f"Imported {len(ok)} of {len(results)} part(s)"
+            + (f"; {len(failed)} failed (see results)" if failed else "")
+            + f" in {_now() - started:.0f} s"
+        ),
+        "imported": len(ok),
+        "failed": len(failed),
+        "results": results,
+        "attribution": ATTRIBUTION,
+    }
+    if registration:
+        out["registration"] = registration
+    return out
+
+
+def _import_one(
+    params: Dict[str, Any],
+    fetch: Callable[..., Tuple[Dict[str, Any], str]],
+    getter: Callable[[str], bytes],
+) -> Dict[str, Any]:
     try:
         lcsc = normalize_lcsc(params.get("lcsc"))
         project_dir = _project_dir(params.get("projectPath"))
@@ -828,7 +1055,7 @@ def import_lcsc_footprint(
         result, source = fetch(lcsc, refresh=bool(params.get("refresh", False)))
         data_str = result["packageDetail"]["dataStr"]
         name = sanitize_name(params["name"]) if params.get("name") else footprint_name(result, lcsc)
-        conv = Converter(data_str).run()
+        conv, origin_info, warnings = convert(data_str)
         if not conv.pads:
             raise EasyEdaError(f"{lcsc}: EasyEDA footprint has no pads")
         out_file = pretty / f"{name}.kicad_mod"
@@ -840,23 +1067,18 @@ def import_lcsc_footprint(
             }
         model_ref = None
         model_info: Optional[Dict[str, Any]] = None
-        warnings: List[str] = []
         if params.get("model3d"):
             if conv.model is None:
                 warnings.append("EasyEDA has no 3D model for this footprint")
             else:
-                shapes = pretty.with_suffix(".3dshapes")
-                model_file = shapes / f"{name}.step"
-                if not model_file.exists() or params.get("refresh"):
-                    try:
-                        blob = getter(STEP_URL.format(uuid=conv.model["uuid"]))
-                        if not blob.lstrip().startswith(b"ISO-10303"):
-                            raise EasyEdaError("3D model download is not a STEP file")
-                        shapes.mkdir(parents=True, exist_ok=True)
-                        model_file.write_bytes(blob)
-                    except EasyEdaError as exc:
-                        warnings.append(f"3D model not downloaded: {exc}")
-                        model_file = None  # type: ignore[assignment]
+                model_file: Optional[Path] = pretty.with_suffix(".3dshapes") / f"{name}.step"
+                try:
+                    download_step(
+                        conv.model["uuid"], model_file, getter, bool(params.get("refresh"))
+                    )
+                except EasyEdaError as exc:
+                    warnings.append(f"3D model not downloaded: {exc}")
+                    model_file = None
                 if model_file is not None:
                     model_ref = _model_reference(model_file, project_dir)
                     model_info = {"path": str(model_file), "reference": model_ref}
@@ -917,6 +1139,7 @@ def import_lcsc_footprint(
         "source": source,
         "summary": summary,
         "attribution": ATTRIBUTION,
+        "origin": origin_info,
     }
     if model_info:
         out["model3d"] = model_info

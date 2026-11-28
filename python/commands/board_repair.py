@@ -9,6 +9,13 @@
                           (``commands.pin_audit``)
 * ``check_decap_orientation`` -- decoupling caps whose pads are swapped relative to the
                           IC pin pair they serve (``commands.pin_audit``)
+* ``dedupe_tracks``    -- merge duplicate / overlapping collinear track fragments (Freerouting
+                          import debris) and duplicate vias (``commands.track_cleanup``)
+* ``widen_tracks``     -- widen segments of some nets wherever per-neighbour clearance allows
+                          (``commands.track_cleanup``)
+* ``detour_report``    -- routed length vs pad MST per net, worst first
+                          (``commands.copper_reports``)
+* ``fix_duplicate_uuids`` -- fresh UUIDs for items that share one (``utils.uuid_audit``)
 
 The helpers here (DRC report loading, uuid / ``REF.PAD`` resolution) are shared with
 ``unroute`` (``commands.board_edit``).
@@ -29,13 +36,16 @@ import math
 import os
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from commands import copper_reports as reports_mod
 from commands import merge_routes as merge_mod
 from commands import pin_audit as audit_mod
-from utils import copper_geometry as cg
-from utils import poly2d as g
+from commands import track_cleanup as cleanup_mod
 from utils.board_items import delete_board_item
 from utils.standards_profile import net_matches_any
 from utils.summarize import group_counts, resolve_limit, summarize_items
+
+from utils import copper_geometry as cg
+from utils import poly2d as g
 
 logger = logging.getLogger("kicad_interface")
 
@@ -443,6 +453,69 @@ class RepairCommands:
             "check_decap_orientation",
             lambda: audit_mod.check_decap_orientation(self.board, params or {}),
         )
+
+    def dedupe_tracks(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        return self._guard(
+            "dedupe_tracks",
+            lambda: self._finish(
+                params, self._baseline(params), cleanup_mod.dedupe_tracks(self.board, params or {})
+            ),
+        )
+
+    def widen_tracks(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        return self._guard(
+            "widen_tracks",
+            lambda: self._finish(
+                params, self._baseline(params), cleanup_mod.widen_tracks(self.board, params or {})
+            ),
+        )
+
+    def detour_report(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        return self._guard(
+            "detour_report", lambda: reports_mod.detour_report(self.board, params or {})
+        )
+
+    def fix_duplicate_uuids(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        from utils import uuid_audit
+
+        def run() -> Dict[str, Any]:
+            p = params or {}
+            dry = bool(p.get("dryRun", False))
+            limit = p.get("limit")
+            res = uuid_audit.fix_board(
+                self.board, dry_run=dry, limit=10 if limit is None else max(0, int(limit))
+            )
+            if dry or not res["reassigned"]:
+                res["_skipAutoSave"] = True
+                return res
+            res["hint"] = "run_drc again: its messages now name each item by its own UUID"
+            return self._editor()._commit(res, p, changed=True)
+
+        return self._guard("fix_duplicate_uuids", run)
+
+    def _baseline(self, params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """DRC baseline for drcDelta, taken before a planner edits the board."""
+        params = params or {}
+        if params.get("dryRun"):
+            return None
+        return self._editor()._drc_baseline(params)
+
+    def _finish(
+        self,
+        params: Optional[Dict[str, Any]],
+        baseline: Optional[Dict[str, Any]],
+        result: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Commit a planner's edit; dry runs and no-ops skip the auto-save."""
+        params = params or {}
+        changed = result.pop("_changed", None)
+        if changed is None:
+            counts = result.get("counts") or {}
+            changed = bool(counts.get("groups") or counts.get("duplicateVias"))
+        if result.get("dryRun") or not changed:
+            result["_skipAutoSave"] = True
+            return result
+        return self._editor()._commit(result, params, changed=True, baseline=baseline)
 
     # ------------------------------------------------------------ drop_plane_vias
 
@@ -961,4 +1034,8 @@ def board_repair_routes(
         "merge_routes": repair.merge_routes,
         "escape_audit": repair.escape_audit,
         "check_decap_orientation": repair.check_decap_orientation,
+        "dedupe_tracks": repair.dedupe_tracks,
+        "widen_tracks": repair.widen_tracks,
+        "detour_report": repair.detour_report,
+        "fix_duplicate_uuids": repair.fix_duplicate_uuids,
     }

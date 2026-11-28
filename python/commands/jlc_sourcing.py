@@ -760,7 +760,78 @@ def bom_lines_from_rows(rows: List[Dict[str, Any]]) -> Tuple[Dict[str, Dict[str,
         )
         line["refs"].extend(refs)
         line["qtyPerBoard"] += int(qty)
+        _note_variant(
+            line, row.get("value") or row.get("comment") or "", row.get("footprint") or ""
+        )
     return lines, missing
+
+
+def _note_variant(line: Dict[str, Any], value: str, footprint: str) -> None:
+    """Remember every value / footprint spelling a BOM line was seen with."""
+    line.setdefault("values", [])
+    line.setdefault("footprints", [])
+    if value and value not in line["values"]:
+        line["values"].append(value)
+    fp = (footprint or "").split(":")[-1]
+    if fp and fp not in line["footprints"]:
+        line["footprints"].append(fp)
+
+
+def lcsc_conflicts(lines: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """BOM lines whose LCSC number appears under different values or footprints.
+
+    JLC's BOM matcher keys on the LCSC number: a part split over several BOM rows
+    ("100nF" vs "100nF50V", two footprint variants) shows the extra rows with
+    quantity 0 and does not place them (MCP_ISSUES Part 3 #7).
+    """
+    out = []
+    for lcsc, line in lines.items():
+        values = line.get("values") or []
+        fps = line.get("footprints") or []
+        if len(values) > 1 or len(fps) > 1:
+            out.append(
+                {
+                    "lcsc": lcsc,
+                    "values": values,
+                    "footprints": fps,
+                    "refs": list(line.get("refs") or [])[:20],
+                }
+            )
+    return out
+
+
+def standard_only_message(lines: List[Dict[str, Any]], limit: int = 8) -> str:
+    """One warning naming the BOM lines JLC Economic PCBA will not place."""
+    items = []
+    for line in lines[:limit]:
+        refs = ",".join(list(line.get("refs") or [])[:4])
+        items.append(f"{line.get('lcsc')} {line['assemblyClass']['label']} ({refs})")
+    more = f" and {len(lines) - limit} more" if len(lines) > limit else ""
+    return (
+        f"{len(lines)} BOM line(s) need JLC Standard PCBA (Economic will refuse them): "
+        + "; ".join(items)
+        + more
+        + ". Hand-solder them (fab_package options.handSolder) or order Standard PCBA."
+    )
+
+
+def conflict_message(conflicts: List[Dict[str, Any]], limit: int = 5) -> str:
+    parts = []
+    for c in conflicts[:limit]:
+        what = []
+        if len(c["values"]) > 1:
+            what.append("values " + "/".join(c["values"]))
+        if len(c["footprints"]) > 1:
+            what.append("footprints " + "/".join(c["footprints"]))
+        parts.append(f"{c['lcsc']} ({'; '.join(what)})")
+    more = f" and {len(conflicts) - limit} more" if len(conflicts) > limit else ""
+    return (
+        f"{len(conflicts)} LCSC number(s) appear under different values/footprints: "
+        + ", ".join(parts)
+        + more
+        + ". JLC matches BOM rows by LCSC number: keep one row per number (fab_package does) "
+        "and make the schematic fields consistent."
+    )
 
 
 def bom_lines_from_parts(
@@ -801,6 +872,7 @@ def bom_lines_from_parts(
         )
         line["refs"].append(part["ref"])
         line["qtyPerBoard"] += 1
+        _note_variant(line, part["value"], part["footprint"])
     for line in lines.values():
         line["refs"].sort(key=natural_key)
     return lines, missing, skipped
@@ -815,12 +887,14 @@ def build_report(
     detail: str = "summary",
 ) -> Dict[str, Any]:
     """Annotate BOM lines with catalog data and compute totals."""
+    from commands.jlc_assembly_class import classify
+
     pool = db.query(library="nofee", min_stock=1) if n_alternatives > 0 else []
     out_lines = []
     fee_total = 0.0
     parts_cost = 0.0
     priced_all = True
-    extended_lines = stock_short = not_found = with_alt = 0
+    extended_lines = stock_short = not_found = with_alt = standard_only = 0
     savings = 0.0
     for lcsc, line in lines.items():
         qty_total = line["qtyPerBoard"] * boards
@@ -833,15 +907,23 @@ def build_report(
             "value": line.get("value", ""),
             "footprint": line.get("footprint", ""),
         }
+        if len(line.get("values") or []) > 1 or len(line.get("footprints") or []) > 1:
+            entry["variants"] = {
+                "values": line.get("values") or [],
+                "footprints": line.get("footprints") or [],
+            }
         if part is None:
             not_found += 1
             priced_all = False
-            entry.update(
-                libraryType=None,
-                fee=None,
-                status="not_found",
-                notes=["not in the parts database (discontinued, or the catalog is stale)"],
-            )
+            status = ["not_found"]
+            notes = ["not in the parts database (discontinued, or the catalog is stale)"]
+            econ = classify(None, line.get("footprint", ""))
+            if econ:
+                standard_only += 1
+                status.append("standard_only")
+                entry["assemblyClass"] = econ
+                notes.append(f"{econ['reason']}; {econ['suggest']}")
+            entry.update(libraryType=None, fee=None, status=",".join(status), notes=notes)
             out_lines.append(entry)
             continue
         lib = part["libraryType"]
@@ -876,6 +958,11 @@ def build_report(
             issues.append("stock")
         if part.get("assembly") == "THT":
             issues.append("tht")
+        econ = classify(part, line.get("footprint", ""))
+        if econ:
+            standard_only += 1
+            issues.append("standard_only")
+            entry["assemblyClass"] = econ
         if lib == "extended" and n_alternatives > 0:
             alts = suggest_from_pool(part, pool, qty_total, n_alternatives)
             if alts:
@@ -889,6 +976,8 @@ def build_report(
                 ]
         elif not stock_ok and n_alternatives > 0:
             entry["alternatives"] = suggest_from_pool(part, pool, qty_total, n_alternatives)
+        if econ:
+            entry.setdefault("notes", []).append(f"{econ['reason']}; {econ['suggest']}")
         entry["status"] = ",".join(issues) if issues else "ok"
         out_lines.append(entry)
 
@@ -907,16 +996,24 @@ def build_report(
         "notFound": not_found,
         "extendedWithFeeFreeAlternative": with_alt,
         "potentialFeeSaving": round(savings, 2),
+        "standardOnlyLines": standard_only,
     }
+    conflicts = lcsc_conflicts(lines)
+    totals["lcscConflicts"] = len(conflicts)
     if detail == "summary":
         shown = [l for l in out_lines if l.get("status") != "ok"]
     else:
         shown = out_lines
-    return {"totals": totals, "lines": shown, "linesShown": len(shown)}
+    return {
+        "totals": totals,
+        "lines": shown,
+        "linesShown": len(shown),
+        "lcscConflicts": conflicts,
+    }
 
 
 # Order of the lines shown first in the summary view: the worst problem first.
-_STATUS_PRIORITY = ("not_found", "stock", "extended", "tht")
+_STATUS_PRIORITY = ("not_found", "standard_only", "stock", "extended", "tht")
 
 
 def _line_priority(line: Dict[str, Any]) -> Tuple[int, int, str]:
@@ -955,8 +1052,8 @@ def status_counts(lines: Iterable[Dict[str, Any]]) -> Dict[str, int]:
 
 def jlc_bom_report(params: Dict[str, Any]) -> Dict[str, Any]:
     """BOM fee/stock report against the JLC catalog (S5)."""
-    from utils.reply_digest import digest_reply, json_size, write_report
     from commands.bom_tools import collect_parts, resolve_root_schematic
+    from utils.reply_digest import digest_reply, json_size, write_report
 
     try:
         boards = max(1, int(params.get("boards", 1) or 1))
@@ -1009,7 +1106,19 @@ def jlc_bom_report(params: Dict[str, Any]) -> Dict[str, Any]:
         + (f"; {t['stockShort']} short on stock" if t["stockShort"] else "")
         + (f"; {t['notFound']} not in catalog" if t["notFound"] else "")
         + (f"; {len(missing)} without LCSC" if missing else "")
+        + (f"; {t['standardOnlyLines']} Standard-PCBA-only" if t.get("standardOnlyLines") else "")
+        + (
+            f"; {t['lcscConflicts']} LCSC number(s) under several values/footprints"
+            if t.get("lcscConflicts")
+            else ""
+        )
     )
+    warnings: List[str] = []
+    if report["lcscConflicts"]:
+        warnings.append(conflict_message(report["lcscConflicts"]))
+    std_only = [l for l in report["lines"] if l.get("assemblyClass")]
+    if std_only:
+        warnings.append(standard_only_message(std_only))
     out = {
         "success": True,
         "message": message,
@@ -1025,6 +1134,8 @@ def jlc_bom_report(params: Dict[str, Any]) -> Dict[str, Any]:
             "are not included.",
         ],
     }
+    if warnings:
+        out["warnings"] = warnings
     if skipped:
         out["excluded"] = sorted({p["ref"] for p in skipped})
     if detail == "full":
@@ -1039,6 +1150,7 @@ def jlc_bom_report(params: Dict[str, Any]) -> Dict[str, Any]:
     out["linesTruncated"] = len(attention) > len(out["lines"])
     out["missingLcsc"] = missing[:limit]
     out["missingLcscTruncated"] = len(missing) > limit
+    out["lcscConflicts"] = report["lcscConflicts"][:limit]
     if out["linesTruncated"] or out["missingLcscTruncated"]:
         full = dict(out, lines=attention, missingLcsc=missing)
         if json_size(full) > 4_000:

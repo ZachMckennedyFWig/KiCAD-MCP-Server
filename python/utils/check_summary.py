@@ -26,6 +26,9 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from utils.rect_params import SPELLINGS as RECT_SPELLINGS
+from utils.rect_params import rect_from_mapping
+
 logger = logging.getLogger("kicad_interface")
 
 DETAIL_LEVELS = ("summary", "items", "full")
@@ -56,14 +59,48 @@ def violation_key(vtype: str, items: Iterable[Dict[str, Any]], message: str = ""
     return vtype + "|" + "|".join(sorted(parts))
 
 
+def anchor_item_pos(items: Iterable[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The ``pos`` that locates a violation: the first item's, except a zone's.
+
+    A violation between a zone and a pad (``starved_thermal``, zone clearances) names the
+    zone first, and a zone's position is its first outline corner -- or (0, 0) -- not the
+    place of the problem (Part 3 #2: starved thermals reported at (0, 0)). The first
+    non-zone item with a position wins; a (0, 0) position is used only when nothing else
+    has one.
+    """
+    with_pos = [
+        it for it in items or [] if isinstance(it, dict) and isinstance(it.get("pos"), dict)
+    ]
+    if not with_pos:
+        return None
+
+    def is_zone(it: Dict[str, Any]) -> bool:
+        return str(it.get("description", "")).lower().startswith(("zone", "rule area"))
+
+    def at_origin(it: Dict[str, Any]) -> bool:
+        pos = it["pos"]
+        return not pos.get("x") and not pos.get("y")
+
+    for pick in (
+        lambda it: not is_zone(it) and not at_origin(it),
+        lambda it: not at_origin(it),
+        lambda it: True,
+    ):
+        for it in with_pos:
+            if pick(it):
+                return it["pos"]
+    return None
+
+
 def normalize_violation(raw: Dict[str, Any], category: Optional[str] = None) -> Dict[str, Any]:
     """Compact form of a kicad-cli violation (DRC or ERC JSON)."""
     items = raw.get("items", []) or []
     vtype = raw.get("type", "unknown")
     message = raw.get("description", raw.get("message", ""))
     loc: Dict[str, Any] = {}
-    if items and isinstance(items[0].get("pos"), dict):
-        loc = {"x": items[0]["pos"].get("x", 0), "y": items[0]["pos"].get("y", 0)}
+    anchor = anchor_item_pos(items)
+    if anchor is not None:
+        loc = {"x": anchor.get("x", 0), "y": anchor.get("y", 0)}
     out = {
         "key": violation_key(vtype, items, message),
         "type": vtype,
@@ -116,11 +153,10 @@ def parse_region(region: Any) -> Optional[Tuple[float, float, float, float]]:
     if not region:
         return None
     if isinstance(region, dict):
-        try:
-            x1, y1 = float(region["x1"]), float(region["y1"])
-            x2, y2 = float(region["x2"]), float(region["y2"])
-        except (KeyError, TypeError, ValueError):
-            raise ValueError("region must be {x1, y1, x2, y2} in mm")
+        box = rect_from_mapping(region)
+        if box is None:
+            raise ValueError(f"region must be {RECT_SPELLINGS}")
+        return box
     else:
         try:
             x1, y1, x2, y2 = (float(v) for v in region)

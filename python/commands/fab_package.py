@@ -6,16 +6,21 @@
 * ``gerbers/`` -- Gerbers (+ job file), Excellon drill files with separate
   PTH/NPTH and Gerber X2 drill maps, and ``<board>_gerbers_JLCPCB.zip``;
 * ``<board>_BOM_JLCPCB.csv`` -- Comment, Designator, Footprint, LCSC Part #;
+  one row per LCSC number (JLC's matcher keys on it);
 * ``<board>_CPL_JLCPCB.csv`` -- Designator, Mid X, Mid Y, Layer, Rotation,
   from ``kicad-cli pcb export pos`` with the JLC rotation-correction table
-  (configurable) and per-reference overrides;
+  (configurable; not applied to footprints imported from EasyEDA, which are
+  already in JLC orientation) and per-reference overrides, persisted in
+  ``<project>.kicad_mcp.json`` and reused;
 * ``<board>_HAND_SOLDER_parts.csv`` -- parts kept out of assembly but still
-  orderable by LCSC number;
+  orderable by LCSC number (every listed ref, DNP ones marked DNP);
 * ``<board>_fab_report.json`` -- fee/stock report (``jlc_bom_report``), the
   final DRC/ERC summaries, the stored ``assert_connectivity`` sets, and the
-  schematic/board parity.
+  schematic/board parity. Cross-board nets (``expectedUnconnected`` /
+  ``crossBoardNets``) and mechanical footprints are reported as accepted.
 
-The design files are only read. Exports plot the zone fills saved in the
+The design files are only read (the project's ``.kicad_mcp.json`` settings are
+the one file written next to them). Exports plot the zone fills saved in the
 board, and DRC checks those same saved fills (no refill), so the report
 describes exactly what is being sent to the fab.
 """
@@ -31,10 +36,10 @@ import re
 import subprocess
 import tempfile
 import time
-import zipfile
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("kicad_interface")
 
@@ -201,38 +206,111 @@ def export_netlist_xml(cli: str, root_sch: Path, timeout: int) -> str:
 # --------------------------------------------------------------------------- #
 
 
+def _group_key(lcsc: str, value: str, fp: str) -> str:
+    """BOM grouping key: the LCSC number alone when there is one (MCP_ISSUES Part 3 #7).
+
+    JLC's BOM matcher keys on the LCSC number; the same number split over rows
+    ("100nF" vs "100nF50V", two footprint variants) shows the extra rows with
+    quantity 0 and they are not placed. Parts without an LCSC number keep the
+    (value, footprint) grouping.
+    """
+    lcsc = (lcsc or "").strip().upper()
+    if lcsc and lcsc != "DNP":
+        return lcsc
+    return f"\x00{value}\x00{fp}"
+
+
+def _add_to_group(
+    groups: Dict[str, Dict[str, Any]], key: str, part: Dict[str, Any], fp: str, **extra: Any
+) -> None:
+    g = groups.setdefault(
+        key,
+        {
+            "lcsc": (part.get("lcsc") or "").strip().upper(),
+            "refs": [],
+            "values": [],
+            "footprints": [],
+            "_seen": [],
+            **extra,
+        },
+    )
+    g["refs"].append(part["ref"])
+    g["_seen"].append((part["value"], fp))
+    if part["value"] not in g["values"]:
+        g["values"].append(part["value"])
+    if fp not in g["footprints"]:
+        g["footprints"].append(fp)
+
+
+def _finish_groups(groups: Dict[str, Dict[str, Any]]) -> None:
+    """Sort refs and pick the most common value/footprint as the row's Comment/Footprint."""
+    from collections import Counter
+
+    for g in groups.values():
+        g["refs"].sort(key=_sort_key)
+        seen = g.pop("_seen", [])
+        g["value"] = Counter(v for v, _ in seen).most_common(1)[0][0] if seen else ""
+        g["footprint"] = Counter(f for _, f in seen).most_common(1)[0][0] if seen else ""
+
+
 def plan_assembly(
     parts: List[Dict[str, Any]], hand: List[str], excluded: List[str]
 ) -> Dict[str, Any]:
-    """Split parts into assembled BOM groups, hand-solder groups and leftovers."""
+    """Split parts into assembled BOM groups, hand-solder groups and leftovers.
+
+    ``groups`` / ``handGroups``: ``{key: {lcsc, value, footprint, refs, values,
+    footprints}}`` keyed by LCSC number (see ``_group_key``). A ref named in
+    ``hand`` always lands in a hand-solder group, also when it is DNP or excluded
+    from the BOM (``dnp`` / ``notInBom`` flags on its group), so the hand-solder
+    list is exactly what was asked for (MCP_ISSUES Part 4 #28).
+    """
     hand_set, excl_set = set(hand), set(excluded)
-    groups: Dict[Tuple[str, str, str], List[str]] = {}
-    hand_groups: Dict[Tuple[str, str, str], List[str]] = {}
+    groups: Dict[str, Dict[str, Any]] = {}
+    hand_groups: Dict[str, Dict[str, Any]] = {}
     placed: List[str] = []
     missing_lcsc, dnp, not_in_bom = [], [], []
+    hand_dnp: List[str] = []
     for p in parts:
         ref = p["ref"]
-        if p["dnp"] or (p["lcsc"] or "").upper() == "DNP":
+        fp = p["footprint"].split(":")[-1]
+        is_dnp = bool(p["dnp"] or (p["lcsc"] or "").upper() == "DNP")
+        if ref in hand_set:
+            key = _group_key(p["lcsc"], p["value"], fp)
+            flags = {"dnp": is_dnp, "notInBom": not p["in_bom"]}
+            key += "".join(f"\x01{k}" for k, v in flags.items() if v)
+            _add_to_group(hand_groups, key, p, fp, **flags)
+            if is_dnp:
+                dnp.append(ref)
+                hand_dnp.append(ref)
+            elif not p["in_bom"]:
+                not_in_bom.append(ref)
+            continue
+        if is_dnp:
             dnp.append(ref)
             continue
         if not p["in_bom"]:
             not_in_bom.append(ref)
-            continue
-        fp = p["footprint"].split(":")[-1]
-        key = (p["value"], fp, p["lcsc"])
-        if ref in hand_set:
-            hand_groups.setdefault(key, []).append(ref)
             continue
         if ref in excl_set:
             continue
         if not p["lcsc"]:
             missing_lcsc.append({"ref": ref, "value": p["value"], "footprint": fp})
             continue
-        groups.setdefault(key, []).append(ref)
+        _add_to_group(groups, _group_key(p["lcsc"], p["value"], fp), p, fp)
         placed.append(ref)
-    for g in list(groups.values()) + list(hand_groups.values()):
-        g.sort(key=_sort_key)
+    _finish_groups(groups)
+    _finish_groups(hand_groups)
     known = {p["ref"] for p in parts}
+    conflicts = [
+        {
+            "lcsc": g["lcsc"],
+            "values": g["values"],
+            "footprints": g["footprints"],
+            "refs": g["refs"][:20],
+        }
+        for g in groups.values()
+        if g["lcsc"] and (len(g["values"]) > 1 or len(g["footprints"]) > 1)
+    ]
     return {
         "groups": groups,
         "handGroups": hand_groups,
@@ -240,8 +318,44 @@ def plan_assembly(
         "missingLcsc": missing_lcsc,
         "dnp": sorted(dnp, key=_sort_key),
         "notInBom": sorted(not_in_bom, key=_sort_key),
+        "handSolderDnp": sorted(hand_dnp, key=_sort_key),
         "unknownRefs": sorted((hand_set | excl_set) - known, key=_sort_key),
+        "unknownHandSolder": sorted(hand_set - known, key=_sort_key),
+        "lcscConflicts": conflicts,
     }
+
+
+def bom_rows(plan: Dict[str, Any]) -> List[List[Any]]:
+    """JLC BOM rows: Comment, Designator, Footprint, LCSC Part # (one row per LCSC number)."""
+    rows = [
+        [g["value"], ",".join(g["refs"]), g["footprint"], g["lcsc"]]
+        for g in plan["groups"].values()
+    ]
+    rows.sort(key=lambda r: _sort_key(r[1].split(",")[0]))
+    return rows
+
+
+def hand_rows(plan: Dict[str, Any]) -> List[List[Any]]:
+    """Hand-solder rows: Comment, Designator, Footprint, LCSC Part #, Qty per board, Note."""
+    rows = []
+    for g in plan["handGroups"].values():
+        note = []
+        if g.get("dnp"):
+            note.append("DNP (not fitted in this variant)")
+        if g.get("notInBom"):
+            note.append("excluded from BOM in the schematic")
+        rows.append(
+            [
+                g["value"],
+                ",".join(g["refs"]),
+                g["footprint"],
+                g["lcsc"],
+                len(g["refs"]),
+                "; ".join(note),
+            ]
+        )
+    rows.sort(key=lambda r: _sort_key(r[1].split(",")[0]))
+    return rows
 
 
 def write_csv(path: Path, header: List[str], rows: List[List[Any]]) -> None:
@@ -260,9 +374,15 @@ def build_cpl(
     placed: List[str],
     rules: List[Tuple[re.Pattern, float]],
     overrides: Dict[str, float],
+    easyeda: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[List[str]], List[Dict[str, Any]], List[str]]:
-    """CPL rows for *placed* refs, the corrections applied, and refs absent from pos."""
+    """CPL rows for *placed* refs, the corrections applied, and refs absent from pos.
+
+    *easyeda*: ``{ref: why}`` of footprints that came from EasyEDA/LCSC. Their zero
+    orientation already is JLC's, so the table is not applied (an override still is).
+    """
     wanted = set(placed)
+    easyeda = easyeda or {}
     rows: List[List[str]] = []
     corrections: List[Dict[str, Any]] = []
     seen = set()
@@ -278,6 +398,8 @@ def build_cpl(
         source = None
         if ref in overrides:
             delta, source = float(overrides[ref]), "override"
+        elif ref in easyeda:
+            delta, source = 0.0, None
         else:
             for rx, deg in rules:
                 if rx.search(package):
@@ -301,6 +423,216 @@ def build_cpl(
     return rows, corrections, sorted(wanted - seen, key=_sort_key)
 
 
+#: Packages whose pin 1 / orientation JLC gets wrong often enough that every one
+#: is worth a look in the placement preview (MCP_ISSUES Part 3 #9b).
+_VERIFY_MULTIPIN = re.compile(r"QFN|DFN|(?<![A-Z])SON|BGA|QFP|LGA|CSP|(^|[_\-])PQFN|PowerPAK", re.I)
+#: Two-pad footprints that are polarised (diodes, LEDs, polarised caps).
+_POLAR_FP = re.compile(
+    r"^(CP_|C_Elec|.*Tantal|.*Polar|D_|LED|SOD-|SMA|SMB|SMC|DO-2|MiniMELF|MELF|.*_Pol)", re.I
+)
+#: Plain chip inductors (L_0603_1608Metric): symmetric, unmarked.
+_CHIP_L = re.compile(r"^L_\d{4}_\d{4}Metric", re.I)
+
+
+def rotation_verify_list(
+    placed: List[str],
+    pos_csv: str,
+    board_fps: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Dict[str, str]]:
+    """Assembled parts whose orientation should be checked in JLC's placement preview.
+
+    Every QFN/DFN/SON/BGA/QFP/LGA package, and every polarised two-pin part:
+    diodes and LEDs (``D``/``LED`` refs or footprints), polarised capacitors
+    (CP_/tantalum/electrolytic footprints) and marked (non-chip) inductors.
+    """
+    wanted = set(placed)
+    board_fps = board_fps or {}
+    out = []
+    for row in csv.DictReader(io.StringIO(pos_csv)):
+        ref = row.get("Ref", "")
+        if ref not in wanted:
+            continue
+        package = row.get("Package", "")
+        fp = board_fps.get(ref) or {}
+        pad_numbers = {p["number"] for p in fp.get("pads", []) if p["number"]}
+        two_pin = len(pad_numbers) == 2 if pad_numbers else None
+        prefix = re.match(r"[A-Za-z]*", ref).group(0).upper()
+        reason = None
+        if _VERIFY_MULTIPIN.search(package):
+            reason = "multi-pin package (QFN/DFN/BGA/QFP/LGA): check pin 1"
+        elif two_pin is not False:
+            if prefix in ("D", "LED") or re.match(r"^(D_|LED)", package, re.I):
+                reason = "polarised 2-pin (diode/LED): check the cathode mark"
+            elif _POLAR_FP.match(package) and prefix in ("C", "CP", "D", "LED", ""):
+                reason = "polarised 2-pin capacitor: check the polarity mark"
+            elif prefix == "L" and two_pin and not _CHIP_L.match(package):
+                reason = "marked inductor: check the dot/start mark"
+        if reason:
+            out.append({"ref": ref, "package": package, "reason": reason})
+    out.sort(key=lambda r: _sort_key(r["ref"]))
+    return out
+
+
+def easyeda_refs(board_fps: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
+    """``{ref: why}`` of footprints that came from EasyEDA (already in JLC orientation)."""
+    from commands.easyeda_import import easyeda_origin
+
+    out = {}
+    for ref, fp in board_fps.items():
+        why = easyeda_origin(fp)
+        if why:
+            out[ref] = why
+    return out
+
+
+def mechanical_refs(
+    board_fps: Dict[str, Dict[str, Any]], ignore_prefixes: Optional[List[str]] = None
+) -> List[str]:
+    """Board footprints that are mechanical: ``exclude_from_bom`` AND
+    ``exclude_from_pos_files`` (holes, mouse bites, fiducials, logos), plus refs
+    whose letter prefix is in *ignore_prefixes* (``["H", "MB"]``)."""
+    prefixes = {p.upper() for p in ignore_prefixes or []}
+    out = []
+    for ref, fp in board_fps.items():
+        attrs = set(fp.get("attrs") or [])
+        prefix = re.match(r"[A-Za-z_]*", ref).group(0).upper()
+        if {"exclude_from_bom", "exclude_from_pos_files"} <= attrs or (
+            prefix and prefix in prefixes
+        ):
+            out.append(ref)
+    return sorted(out, key=_sort_key)
+
+
+def cross_board_nets(
+    spec: Any, board_fps: Dict[str, Dict[str, Any]]
+) -> Tuple[List[str], List[str]]:
+    """(net patterns, warnings) from ``expectedUnconnected`` / ``crossBoardNets`` items.
+
+    An item is a net name or glob (``"/SDA"``, ``"/RIBBON_*"``), or a list of
+    connector refs (``["J701", "J801"]``): every net that reaches a pad of at least
+    two of those connectors is taken (the nets a ribbon cable joins).
+    """
+    patterns: List[str] = []
+    warnings: List[str] = []
+    for item in spec or []:
+        if isinstance(item, str) and item.strip():
+            patterns.append(item.strip())
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            refs = [str(r) for r in item]
+            missing = [r for r in refs if r not in board_fps]
+            if missing:
+                warnings.append(f"crossBoardNets: {', '.join(missing)} not on the board")
+            seen: Dict[str, set] = {}
+            for r in refs:
+                for pad in (board_fps.get(r) or {}).get("pads", []):
+                    if pad["net"] and not pad["net"].startswith("unconnected-"):
+                        seen.setdefault(pad["net"], set()).add(r)
+            nets = sorted(n for n, rs in seen.items() if len(rs) >= 2)
+            if not nets and not missing:
+                warnings.append(f"crossBoardNets: {'/'.join(refs)} share no net")
+            patterns += nets
+        elif isinstance(item, dict) and item.get("connectors"):
+            p, w = cross_board_nets([item["connectors"]], board_fps)
+            patterns += p
+            warnings += w
+    return sorted(set(patterns)), warnings
+
+
+_ITEM_NET = re.compile(r"\[([^\]]*)\]")
+
+
+def accept_violation(
+    v: Dict[str, Any], net_patterns: List[str], mechanical: List[str]
+) -> Optional[str]:
+    """Why a DRC violation is accepted (not a blocker), or None.
+
+    * ``unconnected_items`` whose every item is on an expected-unconnected /
+      cross-board net -> ``"cross-board net"``;
+    * ``schematic_parity`` findings that only name mechanical footprints ->
+      ``"mechanical footprint"``.
+    """
+    from utils.standards_profile import net_matches_any
+
+    texts = [it.get("description", "") for it in v.get("items") or []] or [v.get("message", "")]
+    if v.get("category") == "unconnected_items" and net_patterns:
+        nets = [m for t in texts for m in _ITEM_NET.findall(t)]
+        if nets and len(nets) >= len(texts) and all(net_matches_any(n, net_patterns) for n in nets):
+            return "cross-board net"
+    if v.get("category") == "schematic_parity" and mechanical:
+        rx = re.compile(r"(?<![\w.])(" + "|".join(re.escape(r) for r in mechanical) + r")(?![\w.])")
+        if all(rx.search(t) for t in texts):
+            return "mechanical footprint"
+    return None
+
+
+#: Key of the per-project persisted fab settings in ``<project>.kicad_mcp.json``.
+SETTINGS_ROTATION_KEY = "jlcRotationOverrides"
+SETTINGS_FAB_KEY = "fabPackage"
+_PERSISTED_FAB_OPTIONS = ("expectedUnconnected", "crossBoardNets", "parityIgnorePrefixes")
+
+
+def merged_settings(
+    board: Path, opts: Dict[str, Any], persist: bool
+) -> Tuple[Dict[str, float], Dict[str, Any], Optional[str], List[str]]:
+    """(rotation overrides, fab options, settings file written or None, errors).
+
+    Overrides stored in ``<project>.kicad_mcp.json`` (``jlcRotationOverrides``) are
+    reused on every run; ``options.rotationOverrides`` adds to them (a ``null``
+    value removes a stored one) and, with *persist*, is saved back. The same goes
+    for ``expectedUnconnected`` / ``crossBoardNets`` / ``parityIgnorePrefixes``
+    (stored under ``fabPackage``; a given list replaces the stored one).
+    """
+    from utils import mcp_project_settings
+
+    stored = mcp_project_settings.load(str(board))
+    errors: List[str] = []
+    rot_raw = stored.get(SETTINGS_ROTATION_KEY) or {}
+    overrides: Dict[str, float] = {}
+    if isinstance(rot_raw, dict):
+        for k, v in rot_raw.items():
+            try:
+                overrides[str(k)] = float(v)
+            except (TypeError, ValueError):
+                continue
+    given = opts.get("rotationOverrides")
+    changed = False
+    if given is not None:
+        if not isinstance(given, dict):
+            errors.append("rotationOverrides must be {ref: degrees}")
+        else:
+            for k, v in given.items():
+                if v is None:
+                    changed |= overrides.pop(str(k), None) is not None
+                    continue
+                try:
+                    val = float(v)
+                except (TypeError, ValueError):
+                    errors.append("rotationOverrides must be {ref: degrees}")
+                    break
+                changed |= overrides.get(str(k)) != val
+                overrides[str(k)] = val
+    fab_stored = (
+        stored.get(SETTINGS_FAB_KEY) if isinstance(stored.get(SETTINGS_FAB_KEY), dict) else {}
+    )
+    fab_opts = dict(fab_stored)
+    for key in _PERSISTED_FAB_OPTIONS:
+        if opts.get(key) is not None:
+            if fab_opts.get(key) != opts[key]:
+                changed = True
+            fab_opts[key] = opts[key]
+    written = None
+    if persist and changed and not errors:
+        data = mcp_project_settings.load(str(board))
+        data[SETTINGS_ROTATION_KEY] = {k: overrides[k] for k in sorted(overrides, key=_sort_key)}
+        if fab_opts:
+            data[SETTINGS_FAB_KEY] = fab_opts
+        try:
+            written = mcp_project_settings.save(str(board), data)
+        except OSError as exc:
+            errors.append(f"could not save project settings: {exc}")
+    return overrides, fab_opts, written, errors
+
+
 # --------------------------------------------------------------------------- #
 # Checks
 # --------------------------------------------------------------------------- #
@@ -322,8 +654,17 @@ def _summary(normalized: List[Dict[str, Any]], top: int = 10) -> Dict[str, Any]:
     }
 
 
-def run_drc(cli: str, board: Path, project: Optional[str], timeout: int) -> Dict[str, Any]:
+def run_drc(
+    cli: str,
+    board: Path,
+    project: Optional[str],
+    timeout: int,
+    accept: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
+) -> Dict[str, Any]:
+    """kicad-cli DRC summary. *accept(v)* returns why a violation is accepted (or None):
+    accepted ones are reported under ``accepted`` and left out of the counts."""
     from commands.design_rules import DesignRuleCommands
+
     from utils import check_summary
 
     check_file, stage, rules = DesignRuleCommands._resolve_drc_project(
@@ -344,9 +685,26 @@ def run_drc(cli: str, board: Path, project: Optional[str], timeout: int) -> Dict
             for raw in (data.get(category, []) or [])
         ]
         check_summary.record_run("drc", str(board), normalized)
-        out = {"ran": True, "rules": rules, **_summary(normalized)}
-        out["unconnected"] = sum(1 for v in normalized if v.get("category") == "unconnected_items")
-        out["parityIssues"] = sum(1 for v in normalized if v.get("category") == "schematic_parity")
+        accepted: List[Tuple[str, Dict[str, Any]]] = []
+        active = []
+        for v in normalized:
+            why = accept(v) if accept else None
+            if why:
+                accepted.append((why, v))
+            else:
+                active.append(v)
+        out = {"ran": True, "rules": rules, **_summary(active)}
+        out["unconnected"] = sum(1 for v in active if v.get("category") == "unconnected_items")
+        out["parityIssues"] = sum(1 for v in active if v.get("category") == "schematic_parity")
+        if accepted:
+            by_reason: Dict[str, int] = {}
+            for why, _v in accepted:
+                by_reason[why] = by_reason.get(why, 0) + 1
+            out["accepted"] = {
+                "count": len(accepted),
+                "byReason": by_reason,
+                "top": [dict(check_summary.compact(v), acceptedAs=why) for why, v in accepted[:10]],
+            }
         return out
     finally:
         try:
@@ -414,7 +772,10 @@ def stored_connectivity(root_sch: Path) -> List[Dict[str, Any]]:
     return out
 
 
-def parity(root_sch: Path, board: Path) -> Dict[str, Any]:
+def parity(root_sch: Path, board: Path, mechanical: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Schematic/board reference parity. *mechanical* board-only refs (holes, mouse
+    bites: ``mechanical_refs``) are not expected in the schematic and are reported
+    as ``ignoredMechanical`` instead of ``missingInSchematic``."""
     from commands.project_status import (
         _sorted_refs,
         board_inventory_from_file,
@@ -425,18 +786,172 @@ def parity(root_sch: Path, board: Path) -> Dict[str, Any]:
     brd = board_inventory_from_file(str(board))
     missing_on_board = sch["boardRefs"] - brd["refs"]
     missing_in_sch = brd["refs"] - sch["refs"]
-    return {
+    ignored = missing_in_sch & set(mechanical or [])
+    missing_in_sch -= ignored
+    out = {
         "ok": not missing_on_board and not missing_in_sch,
         "schematicParts": len(sch["refs"]),
         "boardFootprints": brd["footprints"],
         "missingOnBoard": _sorted_refs(missing_on_board)[:50],
         "missingInSchematic": _sorted_refs(missing_in_sch)[:50],
     }
+    if ignored:
+        out["ignoredMechanical"] = _sorted_refs(ignored)[:50]
+    return out
 
 
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
+
+
+def _board_footprints(board_text: str, warnings: List[str]) -> Dict[str, Dict[str, Any]]:
+    from utils.board_footprints import footprints_by_ref
+
+    try:
+        return footprints_by_ref(board_text)
+    except Exception as exc:  # pragma: no cover - a malformed board still exports
+        warnings.append(f"Board footprints not read ({exc}): EasyEDA/mechanical checks skipped")
+        return {}
+
+
+def write_assembly_files(
+    parts: List[Dict[str, Any]],
+    pos_csv: str,
+    board_fps: Dict[str, Dict[str, Any]],
+    hand: List[str],
+    excluded: List[str],
+    rules: List[Tuple[re.Pattern, float]],
+    overrides: Dict[str, float],
+    out: Path,
+    stem: str,
+) -> Dict[str, Any]:
+    """Plan assembly and write the BOM, CPL and hand-solder CSVs; returns plan + warnings."""
+    from commands.jlc_sourcing import conflict_message
+
+    plan = plan_assembly(parts, hand, excluded)
+    files: Dict[str, str] = {}
+    warnings: List[str] = []
+    bom_path = out / f"{stem}_BOM_JLCPCB.csv"
+    write_csv(bom_path, ["Comment", "Designator", "Footprint", "LCSC Part #"], bom_rows(plan))
+    files["bom"] = str(bom_path)
+    easyeda = easyeda_refs({r: board_fps[r] for r in plan["placed"] if r in board_fps})
+    cpl_rows, corrections, missing_pos = build_cpl(
+        pos_csv, plan["placed"], rules, overrides, easyeda
+    )
+    cpl_path = out / f"{stem}_CPL_JLCPCB.csv"
+    write_csv(cpl_path, ["Designator", "Mid X", "Mid Y", "Layer", "Rotation"], cpl_rows)
+    files["cpl"] = str(cpl_path)
+    hand_path = out / f"{stem}_HAND_SOLDER_parts.csv"
+    if plan["handGroups"]:
+        write_csv(
+            hand_path,
+            ["Comment", "Designator", "Footprint", "LCSC Part #", "Qty per board", "Note"],
+            hand_rows(plan),
+        )
+        files["handSolder"] = str(hand_path)
+    elif hand_path.is_file():
+        hand_path.unlink()  # a stale list from an earlier run would be misleading
+    if plan["missingLcsc"]:
+        warnings.append(
+            f"{len(plan['missingLcsc'])} BOM part(s) have no LCSC number and were left "
+            "out of the JLC BOM/CPL: " + ", ".join(p["ref"] for p in plan["missingLcsc"][:20])
+        )
+    if plan["unknownHandSolder"]:
+        warnings.append(
+            "handSolder names refs that are not in the design (not in the hand-solder file): "
+            + ", ".join(plan["unknownHandSolder"])
+        )
+    unknown_excl = [r for r in plan["unknownRefs"] if r not in plan["unknownHandSolder"]]
+    if unknown_excl:
+        warnings.append(
+            "excludeFromAssembly names refs not in the design: " + ", ".join(unknown_excl)
+        )
+    if plan["handSolderDnp"]:
+        warnings.append(
+            f"{len(plan['handSolderDnp'])} handSolder ref(s) are DNP and are listed in the "
+            "hand-solder file marked DNP: " + ", ".join(plan["handSolderDnp"][:20])
+        )
+    if plan["lcscConflicts"]:
+        warnings.append(conflict_message(plan["lcscConflicts"]))
+    if missing_pos:
+        warnings.append(
+            f"{len(missing_pos)} assembled part(s) have no footprint on the board: "
+            + ", ".join(missing_pos[:20])
+        )
+    if corrections:
+        warnings.append(
+            f"{len(corrections)} CPL rotation(s) were corrected for JLC "
+            "(see rotationCorrections); check the placement preview before ordering."
+        )
+    verify = rotation_verify_list(plan["placed"], pos_csv, board_fps)
+    if verify:
+        multi = [v["ref"] for v in verify if v["reason"].startswith("multi")]
+        polar = [v["ref"] for v in verify if not v["reason"].startswith("multi")]
+        bits = []
+        if multi:
+            bits.append(f"QFN/DFN/BGA/QFP/LGA: {', '.join(multi[:15])}")
+        if polar:
+            bits.append(f"polarised 2-pin: {', '.join(polar[:15])}")
+        warnings.append(
+            f"Verify in JLC's placement preview ({len(verify)} part(s), see rotationVerify): "
+            + "; ".join(bits)
+            + ". Fix any wrong one with options.rotationOverrides {ref: degrees} (saved for "
+            "the next run)."
+        )
+    if easyeda:
+        warnings.append(
+            f"{len(easyeda)} EasyEDA/LCSC footprint(s) kept their KiCad rotation (already in "
+            "JLC orientation, no table correction): "
+            + ", ".join(sorted(easyeda, key=_sort_key)[:15])
+        )
+    return {
+        "plan": plan,
+        "files": files,
+        "warnings": warnings,
+        "corrections": corrections,
+        "missingPos": missing_pos,
+        "cplRows": cpl_rows,
+        "verify": verify,
+        "easyeda": easyeda,
+    }
+
+
+def standard_only_parts(
+    plan: Dict[str, Any],
+    fees: Optional[Dict[str, Any]],
+    board_fps: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Assembled BOM lines JLC Economic PCBA will not place (``jlc_assembly_class``).
+
+    Uses the fee report's catalog classification when there is one, otherwise the
+    footprint name and the board's THT attribute.
+    """
+    from commands.jlc_assembly_class import classify
+
+    by_lcsc: Dict[str, Dict[str, Any]] = {}
+    for line in (fees or {}).get("lines") or []:
+        if line.get("assemblyClass"):
+            by_lcsc[str(line.get("lcsc") or "").upper()] = line["assemblyClass"]
+    have_catalog = bool(fees and fees.get("totals"))
+    out = []
+    for g in plan["groups"].values():
+        cls = by_lcsc.get(g["lcsc"])
+        if cls is None and not have_catalog:
+            attrs = set((board_fps.get(g["refs"][0]) or {}).get("attrs") or [])
+            smd = False if "through_hole" in attrs else None
+            cls = classify(None, g["footprint"], smd=smd)
+        if cls:
+            out.append({"lcsc": g["lcsc"], "refs": g["refs"], "value": g["value"], **cls})
+    return out
+
+
+def _standard_only_warning(items: List[Dict[str, Any]]) -> str:
+    names = "; ".join(f"{i['lcsc']} {i['label']} ({','.join(i['refs'][:4])})" for i in items[:8])
+    return (
+        f"{len(items)} BOM line(s) need JLC Standard PCBA (Economic refuses them): {names}. "
+        "Hand-solder them (options.handSolder) or order Standard PCBA."
+    )
 
 
 def _resolve_inputs(params: Dict[str, Any]) -> Tuple[Path, Optional[Path], Optional[str]]:
@@ -478,11 +993,11 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
         rules = rotation_rules(opts.get("rotationTable", "default"))
     except (ValueError, FileNotFoundError, OSError) as exc:
         return {"success": False, "message": str(exc)}
-    overrides_raw = opts.get("rotationOverrides") or {}
-    try:
-        overrides = {str(k): float(v) for k, v in overrides_raw.items()}
-    except (AttributeError, TypeError, ValueError):
-        return {"success": False, "message": "rotationOverrides must be {ref: degrees}"}
+    overrides, fab_opts, settings_written, errors = merged_settings(
+        board, opts, persist=bool(opts.get("persist", True))
+    )
+    if errors:
+        return {"success": False, "message": "; ".join(errors)}
     hand = _refs(opts.get("handSolder"))
     excluded = _refs(opts.get("excludeFromAssembly"))
     make_zip = bool(opts.get("zip", True))
@@ -592,76 +1107,62 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
         plan = None
         corrections: List[Dict[str, Any]] = []
         missing_pos: List[str] = []
+        asm: Dict[str, Any] = {}
+        board_fps = _board_footprints(board_text, warnings)
         if root_sch is None:
             warnings.append("No schematic found next to the board: BOM and CPL were not written.")
         else:
             parts = parse_netlist_parts(export_netlist_xml(cli, root_sch, timeout))
-            plan = plan_assembly(parts, hand, excluded)
-            bom_rows = [
-                [val, ",".join(refs), fp, lcsc] for (val, fp, lcsc), refs in plan["groups"].items()
-            ]
-            bom_rows.sort(key=lambda r: _sort_key(r[1].split(",")[0]))
-            bom_path = out / f"{stem}_BOM_JLCPCB.csv"
-            write_csv(bom_path, ["Comment", "Designator", "Footprint", "LCSC Part #"], bom_rows)
-            files["bom"] = str(bom_path)
-            cpl_rows, corrections, missing_pos = build_cpl(
-                pos_csv, plan["placed"], rules, overrides
+            asm = write_assembly_files(
+                parts, pos_csv, board_fps, hand, excluded, rules, overrides, out, stem
             )
-            cpl_path = out / f"{stem}_CPL_JLCPCB.csv"
-            write_csv(cpl_path, ["Designator", "Mid X", "Mid Y", "Layer", "Rotation"], cpl_rows)
-            files["cpl"] = str(cpl_path)
-            if plan["handGroups"]:
-                hand_rows = [
-                    [val, ",".join(refs), fp, lcsc, len(refs)]
-                    for (val, fp, lcsc), refs in plan["handGroups"].items()
-                ]
-                hand_path = out / f"{stem}_HAND_SOLDER_parts.csv"
-                write_csv(
-                    hand_path,
-                    ["Comment", "Designator", "Footprint", "LCSC Part #", "Qty per board"],
-                    hand_rows,
-                )
-                files["handSolder"] = str(hand_path)
-            if plan["missingLcsc"]:
-                warnings.append(
-                    f"{len(plan['missingLcsc'])} BOM part(s) have no LCSC number and were left "
-                    "out of the JLC BOM/CPL: "
-                    + ", ".join(p["ref"] for p in plan["missingLcsc"][:20])
-                )
-            if plan["unknownRefs"]:
-                warnings.append(
-                    "handSolder/excludeFromAssembly name refs not in the design: "
-                    + ", ".join(plan["unknownRefs"])
-                )
-            if missing_pos:
-                warnings.append(
-                    f"{len(missing_pos)} assembled part(s) have no footprint on the board: "
-                    + ", ".join(missing_pos[:20])
-                )
-            if corrections:
-                warnings.append(
-                    f"{len(corrections)} CPL rotation(s) were corrected for JLC "
-                    "(see rotationCorrections); check the placement preview before ordering."
-                )
+            plan = asm["plan"]
+            corrections, missing_pos = asm["corrections"], asm["missingPos"]
+            files.update(asm["files"])
+            warnings.extend(asm["warnings"])
 
-        # 5. Fee / stock report
+        # 5. Fee / stock report, Economic-PCBA compatibility
         fees = None
         if plan is not None:
             fees = _fee_report(plan, boards, opts)
             if fees.get("error"):
                 warnings.append(fees["error"])
+            asm["standardOnly"] = standard_only_parts(plan, fees, board_fps)
+            if asm["standardOnly"]:
+                warnings.append(_standard_only_warning(asm["standardOnly"]))
+            sides = {row[3] for row in asm.get("cplRows", [])}
+            if len(sides) > 1:
+                warnings.append(
+                    "Parts are assembled on both sides: JLC Economic PCBA places one side "
+                    "only, so this order needs Standard PCBA (or move/hand-solder one side)."
+                )
 
         # 6. Checks
         checks: Dict[str, Any] = {}
+        net_patterns, net_warnings = cross_board_nets(
+            list(fab_opts.get("expectedUnconnected") or [])
+            + list(fab_opts.get("crossBoardNets") or []),
+            board_fps,
+        )
+        warnings.extend(net_warnings)
+        mechanical = mechanical_refs(board_fps, fab_opts.get("parityIgnorePrefixes"))
         if run_checks:
-            checks["drc"] = run_drc(cli, board, project, timeout)
+            checks["drc"] = run_drc(
+                cli,
+                board,
+                project,
+                timeout,
+                accept=lambda v: accept_violation(v, net_patterns, mechanical),
+            )
+            if net_patterns:
+                checks["drc"]["crossBoardNets"] = net_patterns[:50]
             if root_sch is not None:
                 checks["erc"] = run_erc(cli, root_sch, timeout)
                 try:
                     checks["connectivity"] = stored_connectivity(root_sch)
                 except Exception as exc:  # pragma: no cover - reported, not fatal
                     checks["connectivity"] = [{"error": str(exc)}]
-                checks["parity"] = parity(root_sch, board)
+                checks["parity"] = parity(root_sch, board, mechanical)
     except subprocess.TimeoutExpired as exc:
         return {"success": False, "message": f"kicad-cli timed out after {exc.timeout}s"}
     except (RuntimeError, OSError, ET.ParseError) as exc:
@@ -678,18 +1179,25 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
             assembledParts=len(plan["placed"]),
             cplRows=len(plan["placed"]) - len(missing_pos),
             handSolderLines=len(plan["handGroups"]),
-            handSolderParts=sum(len(r) for r in plan["handGroups"].values()),
+            handSolderParts=sum(len(g["refs"]) for g in plan["handGroups"].values()),
             dnp=len(plan["dnp"]),
             notInBom=len(plan["notInBom"]),
             missingLcsc=len(plan["missingLcsc"]),
+            lcscConflicts=len(plan["lcscConflicts"]),
+            standardOnlyLines=len(asm.get("standardOnly") or []),
+            rotationVerify=len(asm.get("verify") or []),
+            easyedaFootprints=len(asm.get("easyeda") or {}),
         )
-    report = {
+    report: Dict[str, Any] = {
         "board": str(board),
         "schematic": str(root_sch) if root_sch else None,
         "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "files": files,
         "counts": counts,
         "rotationCorrections": corrections,
+        "rotationOverrides": overrides,
+        "rotationVerify": asm.get("verify") or [],
+        "easyedaFootprints": asm.get("easyeda") or {},
         "fees": fees,
         "checks": checks,
         "blockers": blockers,
@@ -701,10 +1209,21 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
                 "dnp": plan["dnp"],
                 "notInBom": plan["notInBom"],
                 "missingLcsc": plan["missingLcsc"],
+                "handSolderDnp": plan["handSolderDnp"],
+                "unknownHandSolder": plan["unknownHandSolder"],
+                "lcscConflicts": plan["lcscConflicts"],
+                "standardOnly": asm.get("standardOnly") or [],
             }
             if plan is not None
             else None
         ),
+        "settings": {
+            "file": settings_written,
+            "expectedUnconnected": fab_opts.get("expectedUnconnected") or [],
+            "crossBoardNets": fab_opts.get("crossBoardNets") or [],
+            "parityIgnorePrefixes": fab_opts.get("parityIgnorePrefixes") or [],
+            "mechanicalRefs": mechanical[:50],
+        },
     }
     report_path = out / f"{stem}_fab_report.json"
     tmp = report_path.with_name(report_path.name + ".tmp")
@@ -728,7 +1247,7 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
         + ("; READY" if not blockers else f"; {len(blockers)} blocker(s)")
         + f" ({time.time() - started:.0f}s)"
     )
-    result = dict(report)
+    result: Dict[str, Any] = dict(report)
     result.update(
         {
             "success": True,
@@ -781,6 +1300,14 @@ def compact_fab_reply(result: Dict[str, Any], limit: int = 10) -> Dict[str, Any]
     corrections = result.get("rotationCorrections") or []
     out["rotationCorrectionsCount"] = len(corrections)
     out["rotationCorrections"] = corrections[:limit]
+    verify = result.get("rotationVerify") or []
+    out["rotationVerify"] = verify[:limit]
+    if result.get("rotationOverrides"):
+        out["rotationOverrides"] = result["rotationOverrides"]
+    if result.get("settings"):
+        out["settings"] = {
+            k: (v[:limit] if isinstance(v, list) else v) for k, v in result["settings"].items()
+        }
     fees = result.get("fees")
     if isinstance(fees, dict):
         lines = fees.get("lines") or []
@@ -799,6 +1326,10 @@ def compact_fab_reply(result: Dict[str, Any], limit: int = 10) -> Dict[str, Any]
             c["top"] = (chk.get("top") or [])[: min(limit, 3)]
             if isinstance(chk.get("rules"), dict):
                 c["rules"] = chk["rules"].get("source")
+            if isinstance(chk.get("accepted"), dict):
+                c["accepted"] = dict(chk["accepted"], top=chk["accepted"].get("top", [])[:3])
+            if isinstance(chk.get("crossBoardNets"), list):
+                c["crossBoardNets"] = chk["crossBoardNets"][:limit]
             checks[name] = c
         elif name == "parity" and isinstance(chk, dict):
             checks[name] = {k: (v[:limit] if isinstance(v, list) else v) for k, v in chk.items()}
@@ -813,6 +1344,16 @@ def compact_fab_reply(result: Dict[str, Any], limit: int = 10) -> Dict[str, Any]
         missing = assembly.get("missingLcsc") or []
         if missing:
             out["assembly"]["missingLcscRefs"] = [m.get("ref") for m in missing[:limit]]
+        for key in ("handSolderDnp", "unknownHandSolder"):
+            if assembly.get(key):
+                out["assembly"][key + "Refs"] = assembly[key][:limit]
+        if assembly.get("lcscConflicts"):
+            out["assembly"]["lcscConflictsList"] = assembly["lcscConflicts"][:limit]
+        if assembly.get("standardOnly"):
+            out["assembly"]["standardOnlyList"] = [
+                {k: i.get(k) for k in ("lcsc", "refs", "label", "suggest")}
+                for i in assembly["standardOnly"][:limit]
+            ]
     out["detailHint"] = (
         "Summary view: lists cut to the first "
         f"{limit} items. The full report is files.report; detail:'full' returns it inline."
@@ -824,13 +1365,24 @@ def _fee_report(plan: Dict[str, Any], boards: int, opts: Dict[str, Any]) -> Dict
     from commands.jlc_sourcing import DEFAULT_EXTENDED_FEE, PartsDB, build_report
 
     lines: Dict[str, Dict[str, Any]] = {}
-    for (val, fp, lcsc), refs in plan["groups"].items():
-        key = lcsc.upper()
+    for g in plan["groups"].values():
+        key = g["lcsc"].upper()
         line = lines.setdefault(
-            key, {"lcsc": key, "refs": [], "qtyPerBoard": 0, "value": val, "footprint": fp}
+            key,
+            {
+                "lcsc": key,
+                "refs": [],
+                "qtyPerBoard": 0,
+                "value": g["value"],
+                "footprint": g["footprint"],
+                "values": [],
+                "footprints": [],
+            },
         )
-        line["refs"].extend(refs)
-        line["qtyPerBoard"] += len(refs)
+        line["refs"].extend(g["refs"])
+        line["qtyPerBoard"] += len(g["refs"])
+        line["values"] += [v for v in g["values"] if v not in line["values"]]
+        line["footprints"] += [f for f in g["footprints"] if f not in line["footprints"]]
     try:
         db = PartsDB.open(opts.get("dbPath"))
     except Exception as exc:

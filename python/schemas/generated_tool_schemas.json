@@ -1095,35 +1095,63 @@
               "minItems": 3
             },
             {
-              "type": "object",
-              "properties": {
-                "x1": {
-                  "type": "number"
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
                 },
-                "y1": {
-                  "type": "number"
-                },
-                "x2": {
-                  "type": "number"
-                },
-                "y2": {
-                  "type": "number"
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "x1",
-                "y1",
-                "x2",
-                "y2"
-              ],
-              "additionalProperties": false
+              ]
             },
             {
               "type": "string",
               "const": "board"
             }
           ],
-          "description": "Polygon [[x, y], ...] (mm), a box {x1, y1, x2, y2}, or \"board\" for the board outline"
+          "description": "Polygon [[x, y], ...] (mm), a box {x1, y1, x2, y2} or {x0, y0, x1, y1} (mm, any two opposite corners), or \"board\" for the board outline"
         },
         "forbid": {
           "type": "array",
@@ -2215,6 +2243,84 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "attach_lcsc_models": {
+    "name": "attach_lcsc_models",
+    "description": "Attach EasyEDA's STEP model to footprints by their LCSC number. The model is placed by matching the EasyEDA land pattern's pads to the KiCad footprint's pads BY NUMBER (rotation in 90 deg steps + offset; numbers break symmetric outlines such as a 2x8 header that matches itself rotated 180 deg); a fit worse than tolerance, too few common pad numbers or an ambiguous fit is reported, not guessed.\nLibrary mode (footprintPath: a .kicad_mod or a .pretty folder): downloads the STEP into <library>.3dshapes (or modelDir) and writes the model into each footprint file; the LCSC number comes from the footprint's LCSC property, lcsc (one file) or lcsc {footprintName: 'C123'}. Board mode (boardPath + refs): computes offset/rotate for placed footprints and downloads the STEP into <project>/LCSC.3dshapes, without editing the board (apply with add_component_3d_model). onlyMissing (default true) skips footprints whose model already resolves. EasyEDA requests are cached and paced like import_lcsc_footprint. Check the result in the 3D viewer.\nReturns {counts{footprints, done, skipped, failed}, results:[{footprint|ref, lcsc, status, match{matched, theta, residual}, offset, rotate, model, error?}]}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "footprintPath": {
+          "type": "string",
+          "description": "A .kicad_mod file or a .pretty folder (library mode: writes the files)"
+        },
+        "boardPath": {
+          "type": "string",
+          "description": ".kicad_pcb (board mode: computes only, never edits the board)"
+        },
+        "projectPath": {
+          "type": "string",
+          "description": "Project directory/.kicad_pro (model paths are written relative to it)"
+        },
+        "refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Board mode: only these references"
+        },
+        "lcsc": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "LCSC number for a single footprint file, or {footprint name or ref: LCSC} (default: each footprint's LCSC property)"
+        },
+        "modelDir": {
+          "type": "string",
+          "description": "Folder for the downloaded STEP files"
+        },
+        "onlyMissing": {
+          "type": "boolean",
+          "description": "Skip footprints whose 3D model already resolves (default true)"
+        },
+        "replaceExisting": {
+          "type": "boolean",
+          "description": "Remove the footprint's other model entries (default false: keep them)"
+        },
+        "tolerance": {
+          "type": "number",
+          "description": "Largest pad-centre mismatch accepted, mm (default 0.3)"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Compute the placement only: no download, no write"
+        },
+        "refresh": {
+          "type": "boolean",
+          "description": "Ignore the EasyEDA cache and fetch again"
+        },
+        "maxWaitSeconds": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Longest wait for a free EasyEDA request slot, seconds (default 65)"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Results listed (default 20)"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "audit_via_nets": {
     "name": "audit_via_nets",
     "description": "Compare every via's net in the saved board with a reference board (a .kicad_pcb file or a git revision such as HEAD) and list vias whose net changed, plus vias added, removed or moved. KiCad can silently change a via's net on save (e.g. to a surrounding zone's net, or after an autorouter import), and DRC does not flag it because the board stays self-consistent. Run after saving, autorouting or importing a session.",
@@ -2268,7 +2374,7 @@
   },
   "autoroute": {
     "name": "autoroute",
-    "description": "Run Freerouting autorouter on the current PCB. Exports to Specctra DSN, runs Freerouting CLI, and imports the routed SES result. Requires freerouting.jar and the Java version it was built for (21+; Freerouting 2.4.x needs 25), or Docker/Podman (see check_freerouting). Set `attempts` > 1 to run best-of-N: Freerouting is invoked multiple times with varied `--max-passes`, each result is scored by (nets_routed * 1000 + segments, +50000 bonus when every `targetNets` entry routed), and the winning SES is imported. Single-attempt behaviour is unchanged when `attempts` is omitted. Orchestrated mode (any of async, nets, lockExisting, stripRuleAreas, forbidRegionsForNets, region, passes, stallTimeout, importMode, evaluate, lockRouted; signalLayers, layerTraceCosts, routerSettings and jobTimeout work in both modes). With the fast Freerouting build, attempts that differ only in passes run as one run (deterministic, best board kept), job_cancel stops Freerouting gracefully and keeps its best result so far (apply it with job_apply), and the result lists Freerouting's clearance violations (freerouting.violations / freeroutingViolations). In orchestrated mode the in-memory board is staged to a temp copy, the DSN is exported from that disk copy and rewritten (pour-only keepouts stripped, subset/locking), Freerouting's log is streamed (stall detection), the SES is imported into a copy, zones are refilled and KiCad DRC evaluates it; the board file is replaced only if accepted (importMode) and unchanged since the start. Returns {pipeline:'orchestrated', freerouting:{attempts:[{unroutedReportedByFreerouting, stopReason,...}]}, kicad:{before:{unconnected, unconnectedByNet, drcErrors}, after:{...}}, drcDelta:{newCount, resolvedCount, new, resolved}, decision:{import, reason}, applied, logTail, dsn:{ruleAreas, netFilter, lockedWiring}} or, with async, {jobId}. Long-running (can take minutes): pass async:true to get a jobId at once, then follow it with job_status (waitSeconds).",
+    "description": "Run Freerouting autorouter on the current PCB. Exports to Specctra DSN, runs Freerouting CLI, and imports the routed SES result. Requires freerouting.jar and the Java version it was built for (21+; Freerouting 2.4.x needs 25), or Docker/Podman (see check_freerouting). Set `attempts` > 1 to run best-of-N: Freerouting is invoked multiple times with varied `--max-passes`, each result is scored by (nets_routed * 1000 + segments, +50000 bonus when every `targetNets` entry routed), and the winning SES is imported. Single-attempt behaviour is unchanged when `attempts` is omitted. Orchestrated mode (any of async, nets, lockExisting, stripRuleAreas, forbidRegionsForNets, region, passes, stallTimeout, importMode, evaluate, lockRouted; signalLayers, layerTraceCosts, routerSettings and jobTimeout work in both modes). With the fast Freerouting build, attempts that differ only in passes run as one run (deterministic, best board kept), job_cancel stops Freerouting gracefully and keeps its best result so far (apply it with job_apply), and the result lists Freerouting's clearance violations (freerouting.violations / freeroutingViolations). In orchestrated mode the in-memory board is staged to a temp copy, the DSN is exported from that disk copy and rewritten (pour-only keepouts stripped, subset/locking), Freerouting's log is streamed (stall detection), the SES is imported into a copy, zones are refilled and KiCad DRC evaluates it; the board file is replaced only if accepted (importMode) and unchanged since the start. Returns {pipeline:'orchestrated', freerouting:{attempts:[{unroutedReportedByFreerouting, stopReason,...}]}, kicad:{before:{unconnected, unconnectedByNet, drcErrors}, after:{...}}, drcDelta:{newCount, resolvedCount, new, resolved}, decision:{import, reason}, applied, logTail, dsn:{ruleAreas, netFilter, lockedWiring}} or, with async, {jobId}. Long-running (can take minutes): pass async:true to get a jobId at once, then follow it with job_status (waitSeconds) or wait for notifyFile.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2370,6 +2476,10 @@
           "type": "boolean",
           "description": "Pass the board's .kicad_dru (custom design rules: isolation, per-area clearances) and .kicad_pro (minimum track width) to Freerouting, which a DSN does not carry (default: true; a board without them is unaffected). Freerouting master after 2.5.0 applies them; 2.2 to 2.5.0 log them as unknown and 2.0/2.1 skip them silently, and both route with net-class clearances only. The reply's kicad_rules says which: applied, ignored (logged as unknown), unconfirmed (not mentioned in the log, so not used), and the rules Freerouting could only approximate (warnings, e.g. creepage applied as its clearance). false leaves them out."
         },
+        "dedupeTracks": {
+          "type": "boolean",
+          "description": "After the routed result is written, merge duplicate/collinear track fragments (default true; dedupe_tracks)"
+        },
         "keepArtifacts": {
           "type": "boolean",
           "description": "Keep the intermediate .dsn/.ses files next to the board after the run (default: false). Artifacts are staged in a temporary directory and removed on every exit — success, failure, or crash — unless this is set."
@@ -2412,6 +2522,12 @@
               "region": {
                 "type": "object",
                 "properties": {
+                  "x0": {
+                    "type": "number"
+                  },
+                  "y0": {
+                    "type": "number"
+                  },
                   "x1": {
                     "type": "number"
                   },
@@ -2445,7 +2561,7 @@
                   }
                 },
                 "additionalProperties": false,
-                "description": "Rectangle {x1,y1,x2,y2} or {polygon} in mm"
+                "description": "Rectangle {x1,y1,x2,y2} or {x0,y0,x1,y1}, or {polygon}, in mm"
               },
               "layers": {
                 "type": "array",
@@ -2469,6 +2585,12 @@
         "region": {
           "type": "object",
           "properties": {
+            "x0": {
+              "type": "number"
+            },
+            "y0": {
+              "type": "number"
+            },
             "x1": {
               "type": "number"
             },
@@ -2502,7 +2624,7 @@
             }
           },
           "additionalProperties": false,
-          "description": "Route only inside this region (rectangle {x1,y1,x2,y2} or {polygon}, mm): only nets whose pads all lie inside are routed (includePartialNets: nets with >= 2 pads inside), the board outside the region's bounding box becomes a keepout, and with lockOutside (default true) existing wiring that leaves the region stays fixed. The result is applied atomically like every orchestrated run."
+          "description": "Route only inside this region (rectangle {x1,y1,x2,y2} or {x0,y0,x1,y1}, or {polygon}, mm): only nets whose pads all lie inside are routed (includePartialNets: nets with >= 2 pads inside), the board outside the region's bounding box becomes a keepout, and with lockOutside (default true) existing wiring that leaves the region stays fixed. The result is applied atomically like every orchestrated run."
         },
         "lockOutside": {
           "type": "boolean",
@@ -2549,6 +2671,18 @@
             "type": "string"
           },
           "description": "Copper layers tracks may use, e.g. [\"F.Cu\", \"In2.Cu\", \"B.Cu\"] when In1 is a plane; canonical names or the board's own (a renamed F.Cu is found either way), and a name the board lacks is refused. The other copper layers get (active off) in a Freerouting rules file (autoroute_settings layer_rule, passed with -dr): no tracks there, vias still pass through, so a plane is not cut into islands. Nothing else is written to the file, so Freerouting's own per-layer defaults stay in force. The reply lists the restricted layers by the board's names in tracksKeptOffLayers. Default: all layers."
+        },
+        "notifyFile": {
+          "type": "string",
+          "description": "Absolute path of a file to write when the work ends (succeeded, failed or cancelled), so a client can wait on the file instead of polling job_status. Its folder must exist. The file is JSON {jobId, tool, state, elapsedSeconds, finishedAt, message, result or resultFile, next}, written atomically (temp file + rename) with LF line endings; an existing file is replaced. Jobs live in server memory: a restart forgets them, and no file is written for them."
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "additionalProperties": false,
@@ -3155,6 +3289,49 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "check_3d_models": {
+    "name": "check_3d_models",
+    "description": "Audit the board's 3D models (read-only; reads the saved board, the loaded one by default). Per footprint: no model, a model path that resolves to a file the way KiCad resolves it (KICAD10_3DMODEL_DIR and older KICADn_3DMODEL_DIR/KISYS3DMOD variables -> KiCad's 3dmodels folder, KIPRJMOD, kicad_common.json path variables, environment variables, project-relative paths; a missing .wrl with a .step of the same name counts), or a model file that is missing / uses an undefined variable. Many KiCad 10 stock footprints reference STEP files the stock library does not ship (e.g. Jack_3.5mm_PJ320D_Horizontal, USB_C_Receptacle_HRO_TYPE-C-31-M-12).\nSummary first: {counts{footprints, ok, missing, unresolved, none, hidden}, missing:[{footprint, model, expected?, unresolvedVariables?, count, refs}], noModel:[{footprint, count, refs}]} grouped by model/footprint, first limit groups; detail:'full' adds every footprint.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "boardPath": {
+          "type": "string",
+          "description": ".kicad_pcb (default: the loaded board)"
+        },
+        "projectPath": {
+          "type": "string",
+          "description": ".kicad_pro or project directory"
+        },
+        "refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only these references"
+        },
+        "includeBoardOnly": {
+          "type": "boolean",
+          "description": "Include board-only footprints (logos, fiducials; default false)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "full: list every footprint"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Groups listed per section (default 10)"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "check_clearance": {
     "name": "check_clearance",
     "description": "Check the actual clearance between two PCB items (track, via, pad, zone or component) and report whether it meets the design rules.",
@@ -3565,7 +3742,7 @@
   },
   "check_standards": {
     "name": "check_standards",
-    "description": "Check the board against the project's standards profile (standards.yaml/.yml/.json next to the project; MCP_ISSUES §2.9): fab minimums (track, drill, annular ring, silkscreen, board rules looser than the fab), region intrusion (allowed_nets/forbidden_nets, forbid_regions), plane-split crossings for no_plane_split_crossing classes (from the zones on the plane layers), class width and preferred layer, GND SMD pads without a nearby via, exposed pads without vias, decoupling distance. Compact like run_drc: counts, first `limit` items, and a delta against the previous check. run_drc appends the same summary when a profile exists.",
+    "description": "Check the board against the project's standards profile (standards.yaml/.yml/.json next to the project; MCP_ISSUES §2.9): fab minimums (track, drill, annular ring, silkscreen, board rules looser than the fab), region intrusion (allowed_nets/forbidden_nets, forbid_regions), plane-split crossings for no_plane_split_crossing classes (from the zones on the plane layers), class width and preferred layer, GND SMD pads without a nearby via, exposed pads without vias, decoupling distance. Compact like run_drc: counts, first `limit` items, and a delta against the previous check. run_drc appends the same summary when a profile exists. Reviewed findings can be waived in the profile (waivers: [{rule, ref?, pin?, net?, reason}]; rule/ref are globs): they are reported under `waived` (count, byRule, items with the reason, unusedWaivers) and never counted as warnings. addWaiver appends one to the profile file.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3592,6 +3769,33 @@
         "record": {
           "type": "boolean",
           "description": "Record this run as the baseline for the next delta (default true)"
+        },
+        "addWaiver": {
+          "type": "object",
+          "properties": {
+            "rule": {
+              "type": "string",
+              "description": "Violation type (glob), e.g. 'decoupling_too_far'"
+            },
+            "ref": {
+              "type": "string",
+              "description": "Footprint reference (glob), e.g. 'U3' or 'J*'"
+            },
+            "pin": {
+              "type": "string",
+              "description": "Pad number, e.g. '7'"
+            },
+            "net": {
+              "type": "string",
+              "description": "Net (glob)"
+            },
+            "reason": {
+              "type": "string",
+              "description": "Why the finding is acceptable (reported)"
+            }
+          },
+          "additionalProperties": false,
+          "description": "Append this waiver to the profile file (standards.yaml/.json; needs rule or ref) before checking"
         },
         "detail": {
           "type": "string",
@@ -3629,28 +3833,56 @@
           "description": "Only violations naming these references"
         },
         "region": {
-          "type": "object",
-          "properties": {
-            "x1": {
-              "type": "number"
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                },
+                "x2": {
+                  "type": "number"
+                },
+                "y2": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x1",
+                "y1",
+                "x2",
+                "y2"
+              ],
+              "additionalProperties": false
             },
-            "y1": {
-              "type": "number"
-            },
-            "x2": {
-              "type": "number"
-            },
-            "y2": {
-              "type": "number"
+            {
+              "type": "object",
+              "properties": {
+                "x0": {
+                  "type": "number"
+                },
+                "y0": {
+                  "type": "number"
+                },
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x0",
+                "y0",
+                "x1",
+                "y1"
+              ],
+              "additionalProperties": false
             }
-          },
-          "required": [
-            "x1",
-            "y1",
-            "x2",
-            "y2"
           ],
-          "additionalProperties": false,
           "description": "Only violations inside this box (mm)"
         },
         "severity": {
@@ -3669,7 +3901,7 @@
   },
   "check_support_proximity": {
     "name": "check_support_proximity",
-    "description": "Audit: decoupling caps, charge-pump/bootstrap (flying) caps and other support parts that are too far from the IC pin they serve. Lists (part, IC, net, pin, distance) worst first, plus counts per IC. The IC is inferred from the nets (same schematic sheet preferred); distance is from the part's pad to the nearest IC pin on the same net (for a flying cap, the worse leg). Runs automatically at the end of place_supporting_parts, resolve_overlaps and transform_group.",
+    "description": "Audit: decoupling caps, charge-pump/bootstrap (flying) caps and other support parts that are too far from the IC pin they serve. Lists (part, IC, net, pin, distance, ownerBasis) worst first, plus counts per IC. The IC is inferred from the nets (same schematic sheet preferred); on a rail shared by several ICs the owner is the IC whose supply pin the cap is within the limit of, else the nearest IC (respectCurrentOwner), else schematic numbering. Distance is from the part's pad to the owner's nearest supply pin on the same net (power_in or VCC-like pins; for a flying cap, the worse leg). It is per cap: decap_coverage finds IC supply pins with no cap of their own. Runs automatically at the end of place_supporting_parts, resolve_overlaps and transform_group.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3721,6 +3953,18 @@
           },
           "description": "Extra ground net names (GND/AGND/VSS... are recognised already)"
         },
+        "respectCurrentOwner": {
+          "type": "boolean",
+          "description": "Which IC a cap on a rail shared by several ICs serves: true (default) = the IC nearest the cap now (within ownerRadiusMm), as the designer placed it; false = by schematic numbering only (same sheet, same 1xx block, closest number: C125 -> U104). Either way a cap already within the limit of an IC's supply pin is that IC's"
+        },
+        "ownerRadiusMm": {
+          "type": "number",
+          "description": "With respectCurrentOwner: the nearest IC owns a shared-rail cap only within this distance (default 3 x the limit); farther caps go by schematic numbering"
+        },
+        "useSchematic": {
+          "type": "boolean",
+          "description": "Read pin types (power_in) and names from the project's schematic when the board pads do not carry them (default true)"
+        },
         "limit": {
           "type": "number",
           "description": "Items per list in the reply (default 10)"
@@ -3740,7 +3984,7 @@
   },
   "cleanup_dangling": {
     "name": "cleanup_dangling",
-    "description": "Trim dangling track stubs back to their last junction (pad, via, track or zone contact) instead of deleting whole segments, repeating along a stub chain, and remove vias that connect to nothing or only to one stub track (stitching vias inside a same-net zone are kept). Dangling ends are the ones KiCad's DRC reports (track_dangling). The result is checked against KiCad connectivity: if any net has more separate pad groups or the unconnected count rose, every change is rolled back (success=false, rolledBack=true). Units mm. Returns {removedTracks, trimmedTracks, removedVias, unresolved, connectivity:{unconnectedBefore,unconnectedAfter,netsWorse}, actions (first `limit`), saved}.",
+    "description": "Trim dangling track stubs back to their last junction (pad, via, track or zone contact) instead of deleting whole segments, repeating along a stub chain, and remove vias that connect to nothing or only to one stub track (stitching vias inside a same-net zone are kept). Vias connected on one layer only (DRC via_dangling: the tracks enter and leave on the same layer, no pad, no same-net zone) are replaced by a plain joint of those tracks (replaceCornerVias, default true: nothing changes electrically and the via only cost a hole). Stale fan-out (staleFanout): tracks/vias, often locked, that overlap another net's pad and touch no pad of their own net (their pad moved away; KiCad does not call them dangling because the end sits in pad copper, yet they are a short) are listed by default ('report'); 'remove' deletes the fan-out ones (vias, and tracks ending on a same-net via or at most 2 mm long), 'ignore' skips the check. Dangling ends are the ones KiCad's DRC reports (track_dangling). The result is checked against KiCad connectivity: if any net has more separate pad groups or the unconnected count rose, every change is rolled back (success=false, rolledBack=true). Units mm. Returns {removedTracks, trimmedTracks, removedVias, replacedCornerVias, unresolved, staleFanout:{count, removed, items}, connectivity:{unconnectedBefore,unconnectedAfter,netsWorse}, actions (first `limit`), saved}.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3752,33 +3996,74 @@
           "description": "Only these nets (default: all)"
         },
         "region": {
-          "type": "object",
-          "properties": {
-            "x1": {
-              "type": "number"
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                },
+                "x2": {
+                  "type": "number"
+                },
+                "y2": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x1",
+                "y1",
+                "x2",
+                "y2"
+              ],
+              "additionalProperties": false
             },
-            "y1": {
-              "type": "number"
-            },
-            "x2": {
-              "type": "number"
-            },
-            "y2": {
-              "type": "number"
+            {
+              "type": "object",
+              "properties": {
+                "x0": {
+                  "type": "number"
+                },
+                "y0": {
+                  "type": "number"
+                },
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x0",
+                "y0",
+                "x1",
+                "y1"
+              ],
+              "additionalProperties": false
             }
-          },
-          "required": [
-            "x1",
-            "y1",
-            "x2",
-            "y2"
           ],
-          "additionalProperties": false,
           "description": "Only items with a point inside this rectangle (mm)"
         },
         "removeVias": {
           "type": "boolean",
           "description": "Also remove orphan/stub vias (default true)"
+        },
+        "replaceCornerVias": {
+          "type": "boolean",
+          "description": "Replace vias connected on one layer only with a direct track joint (default true)"
+        },
+        "staleFanout": {
+          "type": "string",
+          "enum": [
+            "report",
+            "remove",
+            "ignore"
+          ],
+          "description": "Copper whose pad moved away and that now overlaps another net's pad: report (default), remove the fan-out ones, or ignore"
         },
         "maxIterations": {
           "type": "integer",
@@ -4863,6 +5148,206 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "decap_coverage": {
+    "name": "decap_coverage",
+    "description": "Read-only audit per IC supply pin: the nearest capacitor on the same net (one pad on the net, the other on ground) and its distance, worst first (pins with no cap on their net at all first). Supply pins: pin type power_in (board pads, else the project's schematic), else a VCC/VDD/VIN/AVDD/VBAT-like pin name, else a power-like net name. capNearerTo names another IC whose supply pin is nearer that cap: an IC whose only cap sits in another IC's cluster, which check_support_proximity (per cap) does not flag.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only these ICs (default: every IC)"
+        },
+        "maxDecapDistanceMm": {
+          "type": "number",
+          "description": "A pin is uncovered when its nearest cap is farther than this, in mm (default 4)"
+        },
+        "onlyUncovered": {
+          "type": "boolean",
+          "description": "List only the uncovered pins"
+        },
+        "icPrefixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Reference prefixes of ICs (default U, IC)"
+        },
+        "capPrefixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Reference prefixes of capacitors (default C)"
+        },
+        "groundNets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra ground net names (GND/AGND/VSS... are recognised already)"
+        },
+        "useSchematic": {
+          "type": "boolean",
+          "description": "Read pin types and names from the project's schematic when the pads lack them (default true)"
+        },
+        "limit": {
+          "type": "number",
+          "description": "Items per list in the reply (default 10)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "full: every item of every list"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "dedupe_tracks": {
+    "name": "dedupe_tracks",
+    "description": "Merge the debris a Freerouting import leaves: exact duplicate and overlapping collinear track fragments of one net on one layer (e.g. three identical 0.075 mm pieces with widths 0.1874/0.125/0.15 plus a chain of 0.03-0.1 mm pieces) become the fewest segments covering the same path, and duplicate vias (same net, position and layers) are dropped. A merged chain keeps a segment end wherever another track end or a via joins it; arcs are not changed. Width rule (width): 'widest' (default) = the widest of the replaced fragments' widths and the net-class width (each at least the board minimum track width) that keeps clearance to other-net copper (per-pair clearance incl. .kicad_dru rules), else the narrowest (listed as clearanceLimited); 'netclass'; or a width in mm. A merged segment is locked if any fragment was. Runs automatically after import_ses / autoroute / an autoroute job_apply (dedupeTracks: false there skips it). Returns {counts: {groups, segmentsRemoved, groupsResized, duplicateVias, clearanceLimited}, byNet, merged[]: {net, layer, fragments, segments, widthsBefore, widthsAfter, from, to}}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only these nets (names/globs)"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 2,
+                "maxItems": 2,
+                "description": "[x, y] in mm"
+              },
+              "minItems": 3
+            },
+            {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          ],
+          "description": "Only fragment groups with an end inside this window"
+        },
+        "width": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "widest",
+                "netclass"
+              ]
+            },
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          ],
+          "description": "Width of merged segments: 'widest' (default), 'netclass' or mm"
+        },
+        "vias": {
+          "type": "boolean",
+          "description": "Also drop duplicate vias (default true)"
+        },
+        "toleranceMm": {
+          "type": "number",
+          "description": "Collinearity / overlap tolerance (default 0.001 mm)"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max items per list (default 10)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "full: list every item"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Report the would-be change; write nothing"
+        },
+        "drcDelta": {
+          "type": "boolean",
+          "description": "Save now and run DRC to report the violations this edit added/resolved"
+        },
+        "projectPath": {
+          "type": "string",
+          "description": ".kicad_pro whose rules DRC uses (default: the board's project)"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "delete_component": {
     "name": "delete_component",
     "description": "Remove a component from the PCB by its reference designator.",
@@ -5065,7 +5550,7 @@
   },
   "delete_trace": {
     "name": "delete_trace",
-    "description": "Delete traces from the PCB. Can delete by UUID, position, or bulk-delete all traces on a net.",
+    "description": "Delete traces from the PCB. Can delete by UUID, position, or bulk-delete all traces on a net. By position it deletes the one track/arc/via whose copper edge is nearest, within tolerance (default 0.5 mm), and names it (deleted: {uuid, kind, net, layer, start, end}); it refuses when nothing is that close (nearest says what is) or when several items are equally near (candidates; pick one by traceUuid).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -5096,7 +5581,12 @@
             "y"
           ],
           "additionalProperties": false,
-          "description": "Delete trace nearest to this position"
+          "description": "Delete the track/via whose copper is nearest to this point (unit default mm)"
+        },
+        "tolerance": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Position delete: farthest copper edge distance in mm (default 0.5)"
         },
         "net": {
           "type": "string",
@@ -5104,11 +5594,55 @@
         },
         "layer": {
           "type": "string",
-          "description": "Filter by layer when using net-based deletion"
+          "description": "Filter by layer for net-based and position deletion"
         },
         "includeVias": {
           "type": "boolean",
           "description": "Include vias in net-based deletion"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "detour_report": {
+    "name": "detour_report",
+    "description": "Read-only: per net, routed copper length (tracks and arcs on every layer) against the minimum spanning tree of its pad centres, worst ratio first, e.g. BT_RTS 72 mm routed for 10 mm of pad distance = ratio 7.2. Nets with a copper zone (planes) are skipped unless includeZoneNets; nets with no copper are counted as unrouted. Summary-first: counts, a ratio histogram and the first limit nets (default 20). Returns {counts: {nets, overThreshold, unroutedNets, zoneNetsSkipped}, histogram, nets[]: {net, lengthMm, mstMm, ratio, extraMm, pads, vias, unroutedConnections?}}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only these nets (names/globs)"
+        },
+        "ratioThreshold": {
+          "type": "number",
+          "minimum": 1,
+          "description": "Ratio counted as a detour in the summary (default 2)"
+        },
+        "minMstMm": {
+          "type": "number",
+          "description": "Skip nets whose pads lie closer together than this (default 1 mm)"
+        },
+        "includeZoneNets": {
+          "type": "boolean",
+          "description": "Also nets that own a copper zone"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Nets listed (default 20)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "full: list every net"
         }
       },
       "additionalProperties": false,
@@ -5375,28 +5909,56 @@
               "minItems": 3
             },
             {
-              "type": "object",
-              "properties": {
-                "x1": {
-                  "type": "number"
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
                 },
-                "y1": {
-                  "type": "number"
-                },
-                "x2": {
-                  "type": "number"
-                },
-                "y2": {
-                  "type": "number"
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "x1",
-                "y1",
-                "x2",
-                "y2"
-              ],
-              "additionalProperties": false
+              ]
             }
           ],
           "description": "Only items inside this window"
@@ -5825,35 +6387,63 @@
               "minItems": 3
             },
             {
-              "type": "object",
-              "properties": {
-                "x1": {
-                  "type": "number"
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
                 },
-                "y1": {
-                  "type": "number"
-                },
-                "x2": {
-                  "type": "number"
-                },
-                "y2": {
-                  "type": "number"
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "x1",
-                "y1",
-                "x2",
-                "y2"
-              ],
-              "additionalProperties": false
+              ]
             },
             {
               "type": "string",
               "const": "board"
             }
           ],
-          "description": "Polygon [[x, y], ...] (mm), a box {x1, y1, x2, y2}, or \"board\" for the board outline"
+          "description": "Polygon [[x, y], ...] (mm), a box {x1, y1, x2, y2} or {x0, y0, x1, y1} (mm, any two opposite corners), or \"board\" for the board outline"
         },
         "rename": {
           "type": "string",
@@ -5976,7 +6566,7 @@
   },
   "escape_audit": {
     "name": "escape_audit",
-    "description": "Read-only, run before (and between) routing passes: for each power/GND pin of a fine-pitch part, is there still a way out? Escapes: already connected (track/via/pour), a straight corridor outward along the pad axis, a corridor inward under the body to a legal via spot, or an adjacent same-net pin with one of these. Pins with none are 'boxed' and list the nets/items blocking them (e.g. 'U103.6 boxed by BST_EN, SYS_SW'). Returns {counts: {parts, pins, ok, boxed}, boxed[], blockingNets, byEscape}.",
+    "description": "Read-only, run before (and between) routing passes: for each power/GND pin of a fine-pitch part, is there still a way out? Escapes: already connected (a track/via touches it, or the pad touches a filled same-net pour on its own layer, thermal spokes included), a straight corridor outward along the pad axis, a corridor inward under the body to a legal via spot, or an adjacent same-net pin with one of these. Pins with none are 'boxed' and list the nets/items blocking them (e.g. 'U103.6 boxed by BST_EN, SYS_SW'). Returns {counts: {parts, pins, ok, boxed}, boxed[], blockingNets, byEscape}.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -6236,6 +6826,14 @@
         "modelsRelative": {
           "type": "boolean",
           "description": "Use relative model paths with modelsDir (VRML only)"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "required": [
@@ -6372,6 +6970,14 @@
         "gerberPrecision": {
           "type": "number",
           "description": "Gerber coordinate precision (5 or 6) when format=gerber"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "required": [
@@ -6440,6 +7046,14 @@
         "storeOriginCoord": {
           "type": "boolean",
           "description": "Save the origin coordinates in the file"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "required": [
@@ -6584,6 +7198,14 @@
         "precision": {
           "type": "number",
           "description": "Gerber coordinate precision: 5 or 6 (default 6)"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "required": [
@@ -6691,6 +7313,14 @@
         "precision": {
           "type": "number",
           "description": "Gerber coordinate precision: 5 or 6 (default 6)"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "required": [
@@ -6764,6 +7394,14 @@
         "bomColDist": {
           "type": "string",
           "description": "Value to insert into the BOM Distributor column"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "required": [
@@ -6786,6 +7424,14 @@
         "boardPath": {
           "type": "string",
           "description": "Path to the .kicad_pcb (default: current board)"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "required": [
@@ -6873,6 +7519,14 @@
             "in"
           ],
           "description": "Units (default mm)"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "required": [
@@ -6980,6 +7634,14 @@
         "modeMulti": {
           "type": "boolean",
           "description": "Multi output; output path is a directory (GUI-like plotting)"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "required": [
@@ -7091,6 +7753,14 @@
         "modeMultipage": {
           "type": "boolean",
           "description": "Plot the layers to a single multi-page PDF"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "required": [
@@ -7198,6 +7868,14 @@
         "modeMulti": {
           "type": "boolean",
           "description": "Multi output; output path is a directory (GUI-like plotting)"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "required": [
@@ -7317,6 +7995,14 @@
         "gerberBoardEdge": {
           "type": "boolean",
           "description": "Include board edge layer (Gerber only)"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "required": [
@@ -7882,7 +8568,7 @@
   },
   "fab_package": {
     "name": "fab_package",
-    "description": "One-call JLCPCB fabrication package (MCP_ISSUES F3). Writes into outputDir: gerbers/ (all copper, mask, paste, silk, Edge.Cuts, job file, Excellon PTH/NPTH + Gerber X2 drill maps) and <board>_gerbers_JLCPCB.zip; <board>_BOM_JLCPCB.csv (Comment, Designator, Footprint, LCSC Part #); <board>_CPL_JLCPCB.csv (Designator, Mid X, Mid Y, Layer, Rotation, from kicad-cli pos, mm) with the JLC rotation-correction table applied (SOT-23 +180, QFN/SOIC/TSSOP +270, ...; configurable, every correction is listed); <board>_HAND_SOLDER_parts.csv (handSolder refs: not assembled, still listed with LCSC); <board>-pos.csv; <board>_fab_report.json.\nAlso runs the fee/stock report (jlc_bom_report), DRC (project rules, schematic parity, saved zone fills) and ERC, re-checks stored assert_connectivity sets and schematic/board parity. Reads the SAVED board and schematic; never modifies the design. Takes up to a few minutes on large boards.\nReturns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerberFiles, bom, cpl, handSolder, pos, report}, counts{bomLines, assembledParts, cplRows, handSolderLines, gerberFiles, drillFiles, missingLcsc}, rotationCorrections[{ref, package, kicad, jlc, rule}] (first limit), fees{totals, byStatus, lines}, checks{drc, erc, connectivity, parity}, assembly (counts)}; detail:'full' for the whole report.",
+    "description": "One-call JLCPCB fabrication package (MCP_ISSUES F3). Writes into outputDir: gerbers/ (all copper, mask, paste, silk, Edge.Cuts, job file, Excellon PTH/NPTH + Gerber X2 drill maps) and <board>_gerbers_JLCPCB.zip; <board>_BOM_JLCPCB.csv (Comment, Designator, Footprint, LCSC Part #; one row per LCSC number, with a warning when one number appears under several values/footprints); <board>_CPL_JLCPCB.csv (Designator, Mid X, Mid Y, Layer, Rotation, from kicad-cli pos, mm) with the JLC rotation-correction table applied (SOT-23 +180, QFN/SOIC/TSSOP +270, ...; configurable, every correction is listed; footprints imported from EasyEDA/LCSC are already in JLC orientation and get no table correction); <board>_HAND_SOLDER_parts.csv (every handSolder ref: not assembled, still listed with LCSC; DNP ones marked DNP; unknown refs warned about); <board>-pos.csv; <board>_fab_report.json.\nWarnings list every QFN/DFN/BGA/QFP/LGA and polarised 2-pin part (diodes, LEDs, polarised caps, marked inductors) to verify in JLC's placement preview (rotationVerify), and parts Economic PCBA refuses (SMD aluminium electrolytics, THT; parts on both sides). rotationOverrides, expectedUnconnected, crossBoardNets and parityIgnorePrefixes are saved in <project>.kicad_mcp.json and reused on later runs (persist:false to not save).\nAlso runs the fee/stock report (jlc_bom_report), DRC (project rules, schematic parity, saved zone fills) and ERC, re-checks stored assert_connectivity sets and schematic/board parity. Unconnected items on cross-board nets and parity findings on mechanical footprints (exclude_from_bom + exclude_from_pos_files, or parityIgnorePrefixes) are reported as accepted, not blockers. Reads the SAVED board and schematic; never modifies the design. Takes up to a few minutes on large boards.\nReturns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerberFiles, bom, cpl, handSolder, pos, report}, counts{bomLines, assembledParts, cplRows, handSolderLines, gerberFiles, drillFiles, missingLcsc, lcscConflicts, standardOnlyLines, rotationVerify, easyedaFootprints}, rotationCorrections[{ref, package, kicad, jlc, rule}] (first limit), rotationVerify[{ref, package, reason}], rotationOverrides, settings, fees{totals, byStatus, lines}, checks{drc{..., accepted, crossBoardNets}, erc, connectivity, parity{..., ignoredMechanical}}, assembly (counts)}; detail:'full' for the whole report.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -7929,9 +8615,57 @@
             "rotationOverrides": {
               "type": "object",
               "additionalProperties": {
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
-              "description": "Per-ref rotation correction in degrees (replaces the table for that ref)"
+              "description": "Per-ref rotation correction in degrees, e.g. {U7: 0, D3: 180} (replaces the table for that ref). Merged into the overrides saved in <project>.kicad_mcp.json and reused on later runs; null removes a saved one"
+            },
+            "expectedUnconnected": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "description": "Nets (names or globs like '/RIBBON_*') whose DRC unconnected items are expected, e.g. nets joined only by a cable. Accepted and reported, not blockers. Saved for later runs"
+            },
+            "crossBoardNets": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "description": "Cross-board links of a panel: net names/globs, or connector ref groups such as ['J701','J801'] (every net reaching pads of two of them is taken). Their unconnected items are accepted. Saved for later runs"
+            },
+            "parityIgnorePrefixes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Board-only ref prefixes the schematic parity check ignores, e.g. ['H','MB','FID'] (footprints with exclude_from_bom + exclude_from_pos_files are always ignored). Saved for later runs"
+            },
+            "persist": {
+              "type": "boolean",
+              "description": "Save rotationOverrides / expectedUnconnected / crossBoardNets / parityIgnorePrefixes into <project>.kicad_mcp.json (default true)"
             },
             "rotationTable": {
               "anyOf": [
@@ -8011,6 +8745,14 @@
           "type": "integer",
           "minimum": 0,
           "description": "Items per list in the summary view (default 10)"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "required": [
@@ -8132,28 +8874,56 @@
               "items": {
                 "anyOf": [
                   {
-                    "type": "object",
-                    "properties": {
-                      "x1": {
-                        "type": "number"
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "x1": {
+                            "type": "number"
+                          },
+                          "y1": {
+                            "type": "number"
+                          },
+                          "x2": {
+                            "type": "number"
+                          },
+                          "y2": {
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "x1",
+                          "y1",
+                          "x2",
+                          "y2"
+                        ],
+                        "additionalProperties": false
                       },
-                      "y1": {
-                        "type": "number"
-                      },
-                      "x2": {
-                        "type": "number"
-                      },
-                      "y2": {
-                        "type": "number"
+                      {
+                        "type": "object",
+                        "properties": {
+                          "x0": {
+                            "type": "number"
+                          },
+                          "y0": {
+                            "type": "number"
+                          },
+                          "x1": {
+                            "type": "number"
+                          },
+                          "y1": {
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "x0",
+                          "y0",
+                          "x1",
+                          "y1"
+                        ],
+                        "additionalProperties": false
                       }
-                    },
-                    "required": [
-                      "x1",
-                      "y1",
-                      "x2",
-                      "y2"
-                    ],
-                    "additionalProperties": false
+                    ]
                   },
                   {
                     "type": "array",
@@ -8310,28 +9080,56 @@
         "zone": {
           "anyOf": [
             {
-              "type": "object",
-              "properties": {
-                "x1": {
-                  "type": "number"
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
                 },
-                "y1": {
-                  "type": "number"
-                },
-                "x2": {
-                  "type": "number"
-                },
-                "y2": {
-                  "type": "number"
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "x1",
-                "y1",
-                "x2",
-                "y2"
-              ],
-              "additionalProperties": false
+              ]
             },
             {
               "type": "array",
@@ -8422,7 +9220,7 @@
   },
   "find_panel_tabs": {
     "name": "find_panel_tabs",
-    "description": "Panel tab finder: list the spans along a seam where a mouse-bite tab of tabWidthMm fits, i.e. where both board edges are present and nothing lies within courtyardClearanceMm (courtyards: parts, mounting holes, overhanging dials) or within hole diameter + copperClearanceMm of the edge (tracks, vias, pads) on either side; also suggests evenly spread tab centres and lists the blocking items. Works on the loaded board, on panelPath, or on boards [{path,x,y,rotation}] merged in memory as panelize would (nothing is written). seam: a horizontal/vertical line in the gap {x1,y1,x2,y2}; default: every gap between separate board outlines.",
+    "description": "Panel tab finder: list the spans along a seam where a mouse-bite tab of tabWidthMm fits, i.e. where both board edges are present and nothing lies within courtyardClearanceMm (courtyards: parts, mounting holes, overhanging dials) or within hole diameter + copperClearanceMm of the edge (tracks, vias, pads) on either side; also suggests evenly spread tab centres and lists the blocking items. Works on the loaded board, on panelPath, or on boards [{path,x,y,rotation}] merged in memory as panelize would (nothing is written). seam: a horizontal/vertical line in the gap {x1,y1,x2,y2}; default: every pair of facing outline edges up to maxSeamGapMm apart with an empty gap between them, also on a finished panel whose boards are already joined into one Edge.Cuts contour by tabs. Existing tabs are listed per seam (existingTabs: clear, or blockedBy) and count as edge; the panel's own mouse-bite footprints (MB*, MouseBite footprints, BOM-excluded rows of small NPTH holes) are not obstacles. ignoreNets: tracks and vias of those nets (e.g. GND stitching vias near the edge) do not block, and the ones a suggested tab would hit are listed in wouldRemove with their uuids (pads always block).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -8532,6 +9330,13 @@
           "type": "number",
           "description": "Widest gap counted as a seam (default 10)"
         },
+        "ignoreNets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Nets whose tracks/vias do not block a tab (e.g. ['GND'] for stitching vias; wildcards allowed; a panel's B<n>_ prefixed copies match too); the ones in the way are listed in wouldRemove"
+        },
         "limit": {
           "type": "number",
           "description": "Items per list in the reply (default 10)"
@@ -8563,6 +9368,26 @@
       "required": [
         "schematicPath"
       ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "fix_duplicate_uuids": {
+    "name": "fix_duplicate_uuids",
+    "description": "Give a fresh UUID to every item that shares its UUID with another (a footprint cloned with pcbnew FOOTPRINT(src) keeps the source's UUIDs for itself and all its pads and graphics, so DRC messages and uuid lookups name the wrong copy). The first holder keeps the UUID. run_drc and project_status warn when a board has shared UUIDs. Returns {sharedUuids, reassigned, byKind, items[]: {kind, item, oldUuid, newUuid, keptBy}}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Items listed (default 10)"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Report what would change; write nothing"
+        }
+      },
       "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
@@ -8689,28 +9514,56 @@
           "description": "\"inline\" (default): image returned directly; \"file\": written to disk, filePath returned"
         },
         "region": {
-          "type": "object",
-          "properties": {
-            "x0": {
-              "type": "number"
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                },
+                "x2": {
+                  "type": "number"
+                },
+                "y2": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x1",
+                "y1",
+                "x2",
+                "y2"
+              ],
+              "additionalProperties": false
             },
-            "y0": {
-              "type": "number"
-            },
-            "x1": {
-              "type": "number"
-            },
-            "y1": {
-              "type": "number"
+            {
+              "type": "object",
+              "properties": {
+                "x0": {
+                  "type": "number"
+                },
+                "y0": {
+                  "type": "number"
+                },
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x0",
+                "y0",
+                "x1",
+                "y1"
+              ],
+              "additionalProperties": false
             }
-          },
-          "required": [
-            "x0",
-            "y0",
-            "x1",
-            "y1"
           ],
-          "additionalProperties": false,
           "description": "Crop window in mm (KiCad board coordinates). Default: board outline + 1 mm"
         },
         "scale": {
@@ -9009,6 +9862,14 @@
             "all"
           ],
           "description": "Filter violations by severity"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "additionalProperties": false,
@@ -9698,13 +10559,29 @@
   },
   "import_lcsc_footprint": {
     "name": "import_lcsc_footprint",
-    "description": "Fetch an LCSC part's EasyEDA footprint (the land pattern JLCPCB places against) and write it as a KiCad .kicad_mod into a footprint library, registering the library in the project's fp-lib-table if needed.\nConverts rect/oval/round pads, polygon pads (as KiCad custom pads), SMD top/bottom, plated and non-plated holes, slots, pad rotation, silkscreen/fab/document lines, circles, arcs and polygons, and adds a courtyard. EasyEDA's repeated pad numbers ('1' and '1`') become one KiCad pad number. Optional STEP 3D model. API answers are cached (cache/easyeda); requests are rate limited (6 per minute) and a 403 pauses them.\nFootprints come from the JLCEDA/EasyEDA official library; the footprint description names that source. Check the result against the datasheet before ordering.",
+    "description": "Fetch an LCSC part's EasyEDA footprint (the land pattern JLCPCB places against) and write it as a KiCad .kicad_mod into a footprint library, registering the library in the project's fp-lib-table if needed.\nConverts rect/oval/round pads, polygon pads (as KiCad custom pads), SMD top/bottom, plated and non-plated holes, slots, pad rotation, silkscreen/fab/document lines, circles, arcs and polygons, and adds a courtyard. EasyEDA's repeated pad numbers ('1' and '1`') become one KiCad pad number. Optional STEP 3D model. A package whose EasyEDA origin is far from its pads is re-centred on the pad bounding box (pads, graphics and model together; reply.origin says so). Every footprint gets an 'EasyEDA Footprint' property, so fab_package knows it is already in JLC orientation.\nAPI answers are cached (cache/easyeda); requests are rate limited to 6 per minute: further requests WAIT for a free slot (up to maxWaitSeconds each) instead of failing. lcsc may be a list: the parts are imported one after another with that pacing and reported per part ({imported, failed, results:[{lcsc, success, footprint, message}]}). A 403 pauses requests.\nFootprints come from the JLCEDA/EasyEDA official library; the footprint description names that source. Check the result against the datasheet before ordering.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "lcsc": {
-          "type": "string",
-          "description": "LCSC part number, e.g. 'C165948'"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1
+            }
+          ],
+          "description": "LCSC part number, e.g. 'C165948', or a list of them to import in one paced call"
+        },
+        "maxWaitSeconds": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Longest wait for a free EasyEDA request slot per request, seconds (default 65: one rate-limit window). 0 fails at once instead of waiting"
         },
         "name": {
           "type": "string",
@@ -9801,7 +10678,7 @@
   },
   "import_ses": {
     "name": "import_ses",
-    "description": "Import a Specctra SES (session) file into the current PCB. Use after running Freerouting externally.",
+    "description": "Import a Specctra SES (session) file into the current PCB. Use after running Freerouting externally. Duplicate and overlapping collinear track fragments the import leaves are merged afterwards (dedupe_tracks; counts in dedupeTracks).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -9812,6 +10689,10 @@
         "boardPath": {
           "type": "string",
           "description": "Path to .kicad_pcb file (default: current board)"
+        },
+        "dedupeTracks": {
+          "type": "boolean",
+          "description": "Merge duplicate/collinear fragments after the import (default true)"
         }
       },
       "required": [
@@ -9928,7 +10809,7 @@
   },
   "jlc_bom_report": {
     "name": "jlc_bom_report",
-    "description": "JLCPCB assembly cost/stock review of a BOM (MCP_ISSUES S5). Groups parts by LCSC number and, per line, reports basic / preferred / extended, stock vs qtyPerBoard x boards, unit price at that quantity, the extended-part loading fee, and fee-free (basic/preferred) alternatives in the same package whose parameters are compatible (value equal; tolerance, voltage, power, current, dielectric equal or better). ICs and other parts without a parametric class get no automatic suggestion. Reads the local JLC catalog read-only (run download_jlcpcb_database first).\nSource: schematicPath (DNP / not-in-BOM parts skipped, 'exclude' refs left out as hand-soldered) or bom rows [{lcsc, refs?, qty?, value?, footprint?}].\nReturns {totals:{lines, parts, boards, basicLines, preferredLines, extendedLines, loadingFee ($), partsCost ($), stockShort, notFound, potentialFeeSaving}, lines:[{lcsc, refs, qtyTotal, libraryType, fee, stock, stockOk, unitPrice, status, alternatives:[{lcsc, libraryType, mfr, stock, unitPrice, attributes}]}], missingLcsc}. detail=summary (default) lists only lines needing attention.",
+    "description": "JLCPCB assembly cost/stock review of a BOM (MCP_ISSUES S5). Groups parts by LCSC number and, per line, reports basic / preferred / extended, stock vs qtyPerBoard x boards, unit price at that quantity, the extended-part loading fee, and fee-free (basic/preferred) alternatives in the same package whose parameters are compatible (value equal; tolerance, voltage, power, current, dielectric equal or better). ICs and other parts without a parametric class get no automatic suggestion. Reads the local JLC catalog read-only (run download_jlcpcb_database first).\nAlso warns when one LCSC number appears under different values/footprints (JLC matches BOM rows by LCSC number; split rows show Qty 0 and are not placed), and flags parts JLC Economic PCBA refuses (status 'standard_only': SMD aluminium electrolytic caps, through-hole parts) with the suggestion to hand-solder them or order Standard PCBA.\nSource: schematicPath (DNP / not-in-BOM parts skipped, 'exclude' refs left out as hand-soldered) or bom rows [{lcsc, refs?, qty?, value?, footprint?}].\nReturns {totals:{lines, parts, boards, basicLines, preferredLines, extendedLines, loadingFee ($), partsCost ($), stockShort, notFound, potentialFeeSaving, standardOnlyLines, lcscConflicts}, lines:[{lcsc, refs, qtyTotal, libraryType, fee, stock, stockOk, unitPrice, status, assemblyClass?, alternatives:[{lcsc, libraryType, mfr, stock, unitPrice, attributes}]}], lcscConflicts:[{lcsc, values, footprints, refs}], warnings?, missingLcsc}. detail=summary (default) lists only lines needing attention.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -10098,6 +10979,10 @@
         "importAnyway": {
           "type": "boolean",
           "description": "Apply even though the if_better evaluation rejected the result"
+        },
+        "dedupeTracks": {
+          "type": "boolean",
+          "description": "autoroute jobs: merge duplicate/collinear track fragments after writing (default true)"
         }
       },
       "required": [
@@ -10149,7 +11034,7 @@
   },
   "job_status": {
     "name": "job_status",
-    "description": "State of a background job: one started by a long tool called with async:true, a call that was still running when the server answered with a jobId, or autoroute's own async job. Pass waitSeconds (up to 20) to wait for it to finish before answering, instead of polling in a tight loop. For a background call (jobId bg-...) the reply is {jobId, tool, state: running|succeeded|failed, elapsedSeconds, message} followed by the tool's own reply once finished. For autoroute jobs: {jobId, kind, state: queued|running|succeeded|failed|cancelled, progress 0..1, message, elapsedSeconds, secondsSinceProgress, stalled, logTail, result, applyStep:{required, applied}}. Results are summary-first: lists cut to `limit` (default 10) with truncatedLists; detail:'full' for everything; a result over ~20 KB is saved to a file (fullResultFile). Never changes the board.",
+    "description": "State of a background job: one started by a long tool called with async:true, a call that was still running when the server answered with a jobId, or autoroute's own async job. Pass waitSeconds (up to 600) to wait for it to finish before answering, instead of polling in a tight loop. Use a wait your client allows (many stop a call after 60 s); over HTTP the wait is capped at the deferral threshold (KICAD_MCP_DEFER_AFTER_MS). With a progressToken on the request, progress notifications (the job's fraction and message, or elapsed seconds) are sent while waiting. To avoid polling altogether, pass notifyFile to the tool that starts the job and wait for that file. For a background call (jobId bg-...) the reply is {jobId, tool, state: running|succeeded|failed, elapsedSeconds, message} followed by the tool's own reply once finished. For autoroute jobs: {jobId, kind, state: queued|running|succeeded|failed|cancelled, progress 0..1, message, elapsedSeconds, secondsSinceProgress, stalled, logTail, result, applyStep:{required, applied}}. Results are summary-first: lists cut to `limit` (default 10) with truncatedLists; detail:'full' for everything; a result over ~20 KB is saved to a file (fullResultFile). Never changes the board.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -10160,8 +11045,8 @@
         "waitSeconds": {
           "type": "number",
           "minimum": 0,
-          "maximum": 20,
-          "description": "Wait up to this many seconds (max 20) for the job to finish before answering (default 0: answer at once)"
+          "maximum": 600,
+          "description": "Wait up to this many seconds (max 600) for the job to finish before answering (default 0: answer at once). When the server has a deferral threshold (HTTP), the wait is capped at it and the reply has waitCapped."
         },
         "logLines": {
           "type": "number",
@@ -10194,7 +11079,7 @@
   },
   "kicad_execute": {
     "name": "kicad_execute",
-    "description": "Run a short Python program in the KiCad worker that chains many operations in one call (find them with kicad_search first). In the program:\n- kicad.<operation>(**params) runs an operation and returns its result dict; a failure raises KicadToolError (kicad.call(name, params, check=False) returns the failure dict instead). Parameter names that are Python keywords take a trailing underscore: from_=...\n- board is the live pcbnew BOARD, pcbnew the module; mm(1.2) -> internal units, to_mm(v), footprint('U1'), save(). kicad.wait(jobId) waits for a worker job; kicad.search('words').\n- print() output comes back (trimmed to maxResultChars); assign result = ... (or end with an expression) to return a value as JSON. Images from view operations are returned as images.\n- Board changes are saved once at the end (save:false keeps them in memory only) and automatically before operations that read the file (run_drc, exports, renders, reloads).\nExample, route nets and collect failures:\nfailed = {}\nfor net in ['SDA', 'SCL', 'INT']:\n    r = kicad.call('route_connection', {'net': net}, check=False)\n    if not r['success']: failed[net] = r['message']\nresult = {'failed': failed}\nExample, DRC summarised by net:\nd = kicad.run_drc(detail='items')\nnets = collections.Counter(n for v in d['items'] for it in v.get('items', []) for n in re.findall(r'\\[([^\\]]+)\\]', it))\nresult = {'byType': d['summary']['by_type'], 'topNets': nets.most_common(8)}\nThe program runs with full access to the worker process (like run_pcbnew_script); only available in write mode.",
+    "description": "Run a short Python program in the KiCad worker that chains many operations in one call (find them with kicad_search first). In the program:\n- kicad.<operation>(**params) runs an operation and returns its result dict; a failure raises KicadToolError (kicad.call(name, params, check=False) returns the failure dict instead). Parameter names that are Python keywords take a trailing underscore: from_=...\n- board is the live pcbnew BOARD, pcbnew the module; mm(1.2) -> internal units, to_mm(v), footprint('U1'), save(). kicad.wait(jobId) waits for a worker job; kicad.search('words').\n- print() output comes back (trimmed to maxResultChars); assign result = ... (or end with an expression) to return a value as JSON. Images from view operations are returned as images.\n- Board changes are saved once at the end (save:false keeps them in memory only) and automatically before operations that read the file (run_drc, exports, renders, reloads). With save:false, run_drc, kicad-cli exports, fab_package and autoroute refuse to run on the stale file: pass saveFirst=True (save first) or allowStale=True (use the saved file).\n- async:true (with notifyFile) runs the whole program in the background (see job_status).\nExample, route nets and collect failures:\nfailed = {}\nfor net in ['SDA', 'SCL', 'INT']:\n    r = kicad.call('route_connection', {'net': net}, check=False)\n    if not r['success']: failed[net] = r['message']\nresult = {'failed': failed}\nExample, DRC summarised by net:\nd = kicad.run_drc(detail='items')\nnets = collections.Counter(n for v in d['items'] for it in v.get('items', []) for n in re.findall(r'\\[([^\\]]+)\\]', it))\nresult = {'byType': d['summary']['by_type'], 'topNets': nets.most_common(8)}\nThe program runs with full access to the worker process (like run_pcbnew_script); only available in write mode.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -10211,7 +11096,7 @@
         },
         "save": {
           "type": "boolean",
-          "description": "Save board changes at the end (default true); false keeps them in memory"
+          "description": "Save board changes at the end (default true); false keeps them in memory, and then operations that read the board file refuse unless given saveFirst or allowStale"
         },
         "maxResultChars": {
           "type": "integer",
@@ -11099,28 +11984,56 @@
               "minItems": 3
             },
             {
-              "type": "object",
-              "properties": {
-                "x1": {
-                  "type": "number"
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
                 },
-                "y1": {
-                  "type": "number"
-                },
-                "x2": {
-                  "type": "number"
-                },
-                "y2": {
-                  "type": "number"
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "x1",
-                "y1",
-                "x2",
-                "y2"
-              ],
-              "additionalProperties": false
+              ]
             }
           ],
           "description": "Only vias inside this window"
@@ -11185,31 +12098,59 @@
               "minItems": 3
             },
             {
-              "type": "object",
-              "properties": {
-                "x1": {
-                  "type": "number"
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
                 },
-                "y1": {
-                  "type": "number"
-                },
-                "x2": {
-                  "type": "number"
-                },
-                "y2": {
-                  "type": "number"
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "x1",
-                "y1",
-                "x2",
-                "y2"
-              ],
-              "additionalProperties": false
+              ]
             }
           ],
-          "description": "Box {x1, y1, x2, y2} or polygon [[x, y], ...] (mm)"
+          "description": "Box {x1, y1, x2, y2} or {x0, y0, x1, y1} (mm, any two opposite corners) or polygon [[x, y], ...] (mm)"
         },
         "regionMode": {
           "type": "string",
@@ -11648,7 +12589,7 @@
   },
   "net_report": {
     "name": "net_report",
-    "description": "Per-net routing report in one call: track length per layer, via count and sizes, layers used, track width min/max, island count / fully-connected flag (from KiCad's connectivity), plane-split crossings and reference voids under the net's tracks, and named regions the net enters. Units: mm, KiCad board coordinates (absolute positions as stored in the .kicad_pcb, +y down; not relative to a grid or aux origin). Split crossings: for each track the nearest copper layers above/below that carry zones are its reference planes; a crossing is where the zone net under the track changes (e.g. GND -> +3V3 on In2.Cu); a void is a stretch of at least minVoidMm with no plane copper under the track. Returns {netCount, notFullyConnected, planeLayers, netsWithSplitCrossings, nets:[{net, pads, tracks, vias, zones, lengthMm, islands, fullyConnected, unroutedConnections, splitCrossings, referenceVoids, lengthByLayer?, layers?, zoneLayers?, widthMm?, viaSizes?, crossings?:[{at,layer,refLayer,from,to}], voids?, regions?}], warnings?}. With nets: default detail is items (crossing lists capped at 5 per net; full = all). Without nets: every net, detail summary, problems first, limit 25.",
+    "description": "Per-net routing report in one call: track length per layer, via count and sizes, layers used, track width min/max, island count / fully-connected flag (from KiCad's connectivity), plane-split crossings and reference voids under the net's tracks, and named regions the net enters. Units: mm, KiCad board coordinates (absolute positions as stored in the .kicad_pcb, +y down; not relative to a grid or aux origin). Split crossings: for each track the nearest copper layers above/below that carry zones are its reference planes; a crossing is where the zone net under the track changes (e.g. GND -> +3V3 on In2.Cu); a void is a stretch of at least minVoidMm with no plane copper under the track. Each net with split crossings is tagged by edge rate: speed fast (serdes, USB/Ethernet, clocks, memory, I2S/SPI) or low (I2C, UART, GPIO, resets, LEDs...) or unknown, edgeRank (1 = fastest), speedClass and speedReason, from glob patterns on the net name and its net class (a non-default net class wins). speedPatterns {fast, low} puts your own globs first (replaceSpeedDefaults drops the built-in ones). The reply adds crossingNetsBySpeed and splitCrossingsBySpeed (crossing nets ranked fastest first). Returns {netCount, notFullyConnected, planeLayers, netsWithSplitCrossings, nets:[{net, pads, tracks, vias, zones, lengthMm, islands, fullyConnected, unroutedConnections, splitCrossings, referenceVoids, lengthByLayer?, layers?, zoneLayers?, widthMm?, viaSizes?, crossings?:[{at,layer,refLayer,from,to}], voids?, regions?}], warnings?}. With nets: default detail is items (crossing lists capped at 5 per net; full = all). Without nets: every net, detail summary, problems first, limit 25.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -11688,6 +12629,29 @@
           "type": "number",
           "description": "Shortest plane-free stretch reported as a void (default 1.0 mm)"
         },
+        "speedPatterns": {
+          "type": "object",
+          "properties": {
+            "fast": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "low": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "description": "Net-name / net-class globs classed fast or low before the built-in patterns, e.g. {fast: ['*BT_PCM*'], low: ['*_SLOW']}"
+        },
+        "replaceSpeedDefaults": {
+          "type": "boolean",
+          "description": "Use only speedPatterns, not the built-in edge-rate patterns"
+        },
         "regions": {
           "type": "object",
           "additionalProperties": {
@@ -11704,28 +12668,56 @@
                 }
               },
               {
-                "type": "object",
-                "properties": {
-                  "x0": {
-                    "type": "number"
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "x1": {
+                        "type": "number"
+                      },
+                      "y1": {
+                        "type": "number"
+                      },
+                      "x2": {
+                        "type": "number"
+                      },
+                      "y2": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "x1",
+                      "y1",
+                      "x2",
+                      "y2"
+                    ],
+                    "additionalProperties": false
                   },
-                  "y0": {
-                    "type": "number"
-                  },
-                  "x1": {
-                    "type": "number"
-                  },
-                  "y1": {
-                    "type": "number"
+                  {
+                    "type": "object",
+                    "properties": {
+                      "x0": {
+                        "type": "number"
+                      },
+                      "y0": {
+                        "type": "number"
+                      },
+                      "x1": {
+                        "type": "number"
+                      },
+                      "y1": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "x0",
+                      "y0",
+                      "x1",
+                      "y1"
+                    ],
+                    "additionalProperties": false
                   }
-                },
-                "required": [
-                  "x0",
-                  "y0",
-                  "x1",
-                  "y1"
-                ],
-                "additionalProperties": false
+                ]
               }
             ]
           },
@@ -12301,7 +13293,7 @@
   },
   "place_supporting_parts": {
     "name": "place_supporting_parts",
-    "description": "Place passives next to the IC pin they serve (BC_Player tools/place.py + fix_support.py). For each part: find the IC net it serves (decoupling: cap from GND to an IC net; flying: cap across two nets of the IC; local: part on a net only it and the IC share), pick the IC pin on that net (decaps one per power pin, round-robin, counting caps already in place), then spiral-search outward from the pin for the nearest spot whose courtyard clears every other courtyard on that side, inside zone (or the board outline), trying rotations 0/90/180/270 and keeping the one whose pad lands closest to the pin. refs: 'auto' (default) = the 2-pad support parts whose preferred owner is this IC (signal net > same schematic sheet > larger part) and that are farther than the limit; or a list. Moved parts leave their old copper behind (reported as danglingTrackEnds: run cleanup_dangling). Ends with a support-proximity audit of the IC.",
+    "description": "Place passives next to the IC pin they serve (BC_Player tools/place.py + fix_support.py). For each part: find the IC net it serves (decoupling: cap from GND to an IC net; flying: cap across two nets of the IC; local: part on a net only it and the IC share), pick the IC pin on that net -- for a decap a supply pin (pin type power_in from the board pads or the schematic, else a VCC/VDD/VIN/AVDD/VBAT-like pin name), not an address strap tied to the same rail; one decap per supply pin, round-robin, counting caps already in place; or the pin you pass -- then spiral-search outward from the pin for the nearest spot whose courtyard clears every other courtyard on that side, inside zone (or the board outline), trying rotations 0/90/180/270 and keeping the one whose pad lands closest to the pin. refs: 'auto' (default) = the 2-pad support parts this IC owns that are farther than the limit. Owner of a cap on a rail shared by several ICs: the IC whose supply pin it is already within the limit of (never taken away), else the nearest IC (respectCurrentOwner, default), else schematic numbering (C125 -> U104); a list of refs skips parts already within the limit of another IC unless respectCurrentOwner is false. Moved parts leave their old copper behind (reported as danglingTrackEnds: run cleanup_dangling). Ends with a support-proximity audit of the IC (ownership as at call time).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -12324,31 +13316,66 @@
           ],
           "description": "'auto' (default) or the parts to place (wildcards allowed)"
         },
+        "pin": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Anchor every part to this IC pin number (e.g. '24', a TCA9555's VCC) instead of the automatic supply-pin choice; with 'auto' only parts on that pin's net are placed, and listed refs on its net are anchored even when the net is shared"
+        },
         "zone": {
           "anyOf": [
             {
-              "type": "object",
-              "properties": {
-                "x1": {
-                  "type": "number"
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
                 },
-                "y1": {
-                  "type": "number"
-                },
-                "x2": {
-                  "type": "number"
-                },
-                "y2": {
-                  "type": "number"
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "x1",
-                "y1",
-                "x2",
-                "y2"
-              ],
-              "additionalProperties": false
+              ]
             },
             {
               "type": "array",
@@ -12458,6 +13485,18 @@
           },
           "description": "Extra ground net names (GND/AGND/VSS... are recognised already)"
         },
+        "respectCurrentOwner": {
+          "type": "boolean",
+          "description": "Which IC a cap on a rail shared by several ICs serves: true (default) = the IC nearest the cap now (within ownerRadiusMm), as the designer placed it; false = by schematic numbering only (same sheet, same 1xx block, closest number: C125 -> U104). Either way a cap already within the limit of an IC's supply pin is that IC's"
+        },
+        "ownerRadiusMm": {
+          "type": "number",
+          "description": "With respectCurrentOwner: the nearest IC owns a shared-rail cap only within this distance (default 3 x the limit); farther caps go by schematic numbering"
+        },
+        "useSchematic": {
+          "type": "boolean",
+          "description": "Read pin types (power_in) and names from the project's schematic when the board pads do not carry them (default true)"
+        },
         "limit": {
           "type": "number",
           "description": "Items per list in the reply (default 10)"
@@ -12548,19 +13587,27 @@
       "properties": {
         "x0": {
           "type": "number",
-          "description": "Window corner X (mm)"
+          "description": "Window corner X (mm), with x1/y1 as the opposite corner"
         },
         "y0": {
           "type": "number",
-          "description": "Window corner Y (mm)"
+          "description": "Window corner Y (mm), with x1/y1 as the opposite corner"
         },
         "x1": {
           "type": "number",
-          "description": "Opposite corner X (mm)"
+          "description": "Corner X (mm): opposite x0, or first corner when x2 is given"
         },
         "y1": {
           "type": "number",
-          "description": "Opposite corner Y (mm)"
+          "description": "Corner Y (mm): opposite y0, or first corner when y2 is given"
+        },
+        "x2": {
+          "type": "number",
+          "description": "Opposite corner X (mm), instead of x0"
+        },
+        "y2": {
+          "type": "number",
+          "description": "Opposite corner Y (mm), instead of y0"
         },
         "layers": {
           "type": "array",
@@ -12614,8 +13661,6 @@
         }
       },
       "required": [
-        "x0",
-        "y0",
         "x1",
         "y1"
       ],
@@ -12907,28 +13952,56 @@
                   "minItems": 3
                 },
                 {
-                  "type": "object",
-                  "properties": {
-                    "x1": {
-                      "type": "number"
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "x1": {
+                          "type": "number"
+                        },
+                        "y1": {
+                          "type": "number"
+                        },
+                        "x2": {
+                          "type": "number"
+                        },
+                        "y2": {
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "x1",
+                        "y1",
+                        "x2",
+                        "y2"
+                      ],
+                      "additionalProperties": false
                     },
-                    "y1": {
-                      "type": "number"
-                    },
-                    "x2": {
-                      "type": "number"
-                    },
-                    "y2": {
-                      "type": "number"
+                    {
+                      "type": "object",
+                      "properties": {
+                        "x0": {
+                          "type": "number"
+                        },
+                        "y0": {
+                          "type": "number"
+                        },
+                        "x1": {
+                          "type": "number"
+                        },
+                        "y1": {
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "x0",
+                        "y0",
+                        "x1",
+                        "y1"
+                      ],
+                      "additionalProperties": false
                     }
-                  },
-                  "required": [
-                    "x1",
-                    "y1",
-                    "x2",
-                    "y2"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               ],
               "description": "Polygon or box (mm)"
@@ -13409,28 +14482,56 @@
         "region": {
           "anyOf": [
             {
-              "type": "object",
-              "properties": {
-                "x1": {
-                  "type": "number"
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
                 },
-                "y1": {
-                  "type": "number"
-                },
-                "x2": {
-                  "type": "number"
-                },
-                "y2": {
-                  "type": "number"
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "x1",
-                "y1",
-                "x2",
-                "y2"
-              ],
-              "additionalProperties": false
+              ]
             },
             {
               "type": "array",
@@ -13532,6 +14633,18 @@
           },
           "description": "Extra ground net names (GND/AGND/VSS... are recognised already)"
         },
+        "respectCurrentOwner": {
+          "type": "boolean",
+          "description": "Which IC a cap on a rail shared by several ICs serves: true (default) = the IC nearest the cap now (within ownerRadiusMm), as the designer placed it; false = by schematic numbering only (same sheet, same 1xx block, closest number: C125 -> U104). Either way a cap already within the limit of an IC's supply pin is that IC's"
+        },
+        "ownerRadiusMm": {
+          "type": "number",
+          "description": "With respectCurrentOwner: the nearest IC owns a shared-rail cap only within this distance (default 3 x the limit); farther caps go by schematic numbering"
+        },
+        "useSchematic": {
+          "type": "boolean",
+          "description": "Read pin types (power_in) and names from the project's schematic when the board pads do not carry them (default true)"
+        },
         "limit": {
           "type": "number",
           "description": "Items per list in the reply (default 10)"
@@ -13545,6 +14658,183 @@
           "description": "full: every item of every list"
         }
       },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "restore_region": {
+    "name": "restore_region",
+    "description": "Put a region back the way a reference board copy has it, in one step (what move_components + merge_routes from a pre-resize copy did by hand): every footprint whose position in fromBoard lies inside region moves back to its position, rotation and side there (collisions reported as move_components does), then the region's copper is replaced with fromBoard's (merge_routes: UUIDs kept, nets matched by name, footprints untouched). Locked parts stay put unless includeLocked. Reports moved parts, parts already in place, merged copper counts (removed/added by kind) and track ends the moves left outside the region. dryRun reports the plan and changes nothing; if the merge fails the moves are undone.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "fromBoard": {
+          "type": "string",
+          "description": "Reference .kicad_pcb (e.g. the copy saved before the resize)"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "x": {
+                    "type": "number"
+                  },
+                  "y": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "x",
+                  "y"
+                ],
+                "additionalProperties": false,
+                "description": "Point in mm"
+              }
+            }
+          ],
+          "description": "Area to restore (board coordinates, mm)"
+        },
+        "refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only these footprints (wildcards allowed; default every footprint in the region)"
+        },
+        "moveParts": {
+          "type": "boolean",
+          "description": "Move the footprints back (default true)"
+        },
+        "mergeRouting": {
+          "type": "boolean",
+          "description": "Replace the region's tracks/vias with fromBoard's (default true)"
+        },
+        "includeLocked": {
+          "type": "boolean",
+          "description": "Also move locked footprints (default false)"
+        },
+        "checkCollisions": {
+          "type": "boolean",
+          "description": "Report courtyard collisions of the moved parts (default true)"
+        },
+        "regionMode": {
+          "type": "string",
+          "enum": [
+            "inside",
+            "touching"
+          ],
+          "description": "Copper selection as in merge_routes: wholly inside (default) or touching the region"
+        },
+        "nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Merge only these nets (wildcards allowed)"
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Merge only these copper layers"
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "track",
+              "arc",
+              "via"
+            ]
+          },
+          "description": "Merge only these item kinds"
+        },
+        "includeZones": {
+          "type": "boolean",
+          "description": "Also replace copper zones wholly inside the region (default false)"
+        },
+        "keepLocked": {
+          "type": "boolean",
+          "description": "Keep locked tracks/vias of this board in the region (default false)"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Report the plan only; change nothing"
+        },
+        "limit": {
+          "type": "number",
+          "description": "Items per list in the reply (default 10)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "full: every item of every list"
+        }
+      },
+      "required": [
+        "fromBoard",
+        "region"
+      ],
       "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
@@ -13822,6 +15112,12 @@
         "corridor": {
           "type": "object",
           "properties": {
+            "x0": {
+              "type": "number"
+            },
+            "y0": {
+              "type": "number"
+            },
             "x1": {
               "type": "number"
             },
@@ -13852,7 +15148,7 @@
                 ],
                 "additionalProperties": false
               },
-              "description": "Polygon vertices in mm (instead of x1..y2)"
+              "description": "Polygon vertices in mm (instead of a rectangle)"
             },
             "layers": {
               "type": "array",
@@ -13975,7 +15271,7 @@
   },
   "route_connection": {
     "name": "route_connection",
-    "description": "Route one connection of a net with a grid A* router (R3): 45-degree moves on the allowed copper layers, layer changes through vias, obstacles = other-net pads/tracks/vias inflated by clearance + half width, rule areas that forbid tracks/vias, the board edge, and avoidRegions. Same-net copper is free, so the route may start/end anywhere on the copper already connected to each end. from/to are {ref,pad} or {x,y,layer}; to:{plane:'In1.Cu'} routes from the pad to the nearest spot where a via lands inside the net's zone on that layer and places the via. Omit from/to to route a missing connection of the net (prefer: 'easiest' = closest pair (default), 'hardest' = the most crowded pad, or 'U7.44'). Layer names may be canonical (In1.Cu) or the board's own (In1.Cu.GND). Hard time limit maxSeconds (default 60); searchMargin is a hard bound when given. Unrouted pads' escape corridors are avoided (avoidPinEscapes). A neck-down width near the pads comes from neckDown or the project's neckDown setting for the net class. The path is re-checked with exact geometry before writing; maxLengthFactor and the net tags keepShort / switching (project netTags) refuse absurd detours. ripupRadius rips up unlocked other-net copper near a boxed-in end, routes, then re-routes the ripped nets. Units mm. Default reply: {success, net, from, to, lengthMm, segments, vias, layersUsed, written, warnings?, neckDown?, planeVia?, ripup?}; on failure {errorDetails, diagnostics:{closest, blockers:{byNet, byRef, nearStart, nearGoal}, timedOut?}}; detail:'full' adds path, stats and options. Nothing is written with dryRun; the board is unchanged on failure.",
+    "description": "Route one connection of a net with a grid A* router (R3): 45-degree moves on the allowed copper layers, layer changes through vias, obstacles = other-net pads/tracks/vias inflated by clearance + half width, rule areas that forbid tracks/vias, the board edge, and avoidRegions. Same-net copper is free, so the route may start/end anywhere on the copper already connected to each end. Tracks keep the board's min_hole_clearance (.kicad_pro rules, raised by unconditional .kicad_dru hole_clearance rules) from other nets' via and plated-pad drills; new vias keep min_hole_to_hole from every drill, and no via goes into an SMD pad of the net (allowViaInPad). from/to are {ref,pad} or {x,y,layer}; from alone routes to the nearest copper of the net that is not already connected to it (a pad, track, via or filled zone; reply to = what was reached, nearest:true); to:{plane:'In1.Cu'} routes from the pad to the nearest spot where a via lands inside the net's zone on that layer and places the via. Omit from/to to route a missing connection of the net (prefer: 'easiest' = closest pair (default), 'hardest' = the most crowded pad, or 'U7.44'). Layer names may be canonical (In1.Cu) or the board's own (In1.Cu.GND). Hard time limit maxSeconds (default 60); searchMargin is a hard bound when given. Unrouted pads' escape corridors are avoided (avoidPinEscapes). A neck-down width near the pads comes from neckDown or the project's neckDown setting for the net class. The path is re-checked with exact geometry before writing; maxLengthFactor and the net tags keepShort / switching (project netTags) refuse absurd detours. ripupRadius rips up unlocked other-net copper near a boxed-in end, routes, then re-routes the ripped nets. keepIf makes the write transactional (kept only if the affected nets got better). Units mm. Default reply: {success, net, from, to, lengthMm, segments, vias, layersUsed, written, warnings?, neckDown?, planeVia?, ripup?, keepIf?, nearest?}; on failure {errorDetails, diagnostics:{closest, blockers:{byNet, byRef, nearStart, nearGoal}, timedOut?}}; detail:'full' adds path, stats and options. Nothing is written with dryRun; the board is unchanged on failure.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -14008,7 +15304,7 @@
             }
           },
           "additionalProperties": false,
-          "description": "Either {ref, pad} or {x, y, layer?} (mm)"
+          "description": "Start {ref, pad} or {x, y, layer?} (mm). Alone (no to): route to the nearest copper of the net not already connected to it"
         },
         "to": {
           "type": "object",
@@ -14071,6 +15367,12 @@
           "items": {
             "type": "object",
             "properties": {
+              "x0": {
+                "type": "number"
+              },
+              "y0": {
+                "type": "number"
+              },
               "x1": {
                 "type": "number"
               },
@@ -14101,7 +15403,7 @@
                   ],
                   "additionalProperties": false
                 },
-                "description": "Polygon vertices in mm (instead of x1..y2)"
+                "description": "Polygon vertices in mm (instead of a rectangle)"
               },
               "layers": {
                 "type": "array",
@@ -14223,6 +15525,18 @@
           "type": "boolean",
           "description": "Warn when the route cuts another net's filled pour into islands (default true)"
         },
+        "allowViaInPad": {
+          "type": "boolean",
+          "description": "Allow a via whose annulus overlaps an SMD pad of the net (via-in-pad; default false: a layer change at a pad fans out to just outside the pad first)"
+        },
+        "keepIf": {
+          "type": "string",
+          "enum": [
+            "fewerUnconnected",
+            "shorter"
+          ],
+          "description": "Transactional write: measure the affected nets (unconnected connections, total routed track length) before and after, and revert unless better. 'fewerUnconnected': fewer unconnected connections (on a tie, shorter). 'shorter': shorter total length without more unconnected connections (for re-routing existing copper). The reply's keepIf {before, after, kept} says what happened; a revert answers success:false with the board unchanged. With dryRun: keepIf.wouldKeep"
+        },
         "detail": {
           "type": "string",
           "enum": [
@@ -14241,7 +15555,7 @@
   },
   "route_diff_pair": {
     "name": "route_diff_pair",
-    "description": "Route a differential pair as one coupled object between pad pairs (A*): one centreline is routed with the obstacle inflation widened to the whole pair, P and N are offset from it at +-(gap + width)/2 with miter joins (fixed edge-to-edge gap), short A* legs join each pad to its trace, and the result is checked exactly (P-to-N clearance = gap) before an all-or-nothing write. If P and N swap sides between the ends the legs must cross: pass allowCrossingVia. Width/gap default to the net class (or are solved for targetImpedance from the stackup). Omit from/to to route each net's missing connection. For two straight parallel segments between given points use route_differential_pair. Units mm. Returns {positive:{net,from,to,lengthMm,vias}, negative:{...}, skewMm, widthMm, gapMm, layer, coupledFraction, impedance?, notes?, written}.",
+    "description": "Route a differential pair as one coupled object between pad pairs (A*): one centreline is routed with the obstacle inflation widened to the whole pair, P and N are offset from it at +-(gap + width)/2 with miter joins (fixed edge-to-edge gap), short A* legs join each pad to its trace, and the result is checked exactly (P-to-N clearance = gap) before an all-or-nothing write. If P and N swap sides between the ends the legs must cross: pass allowCrossingVia. Width/gap default to the net class (or are solved for targetImpedance from the stackup). Omit from/to to route each net's missing connection. neckDown lets the fan-in/fan-out legs narrow near the pads for fine-pitch pins (e.g. 0.4 mm pitch), as in route_connection. For two straight parallel segments between given points use route_differential_pair. Units mm. Returns {positive:{net,from,to,lengthMm,vias}, negative:{...}, skewMm, widthMm, gapMm, layer, coupledFraction, impedance?, neckDown?:{width, withinMm, nets}, notes?, written}.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -14343,6 +15657,48 @@
           "exclusiveMinimum": 0,
           "description": "Time budget in seconds (default 60)"
         },
+        "neckDown": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "width": {
+                  "type": "number",
+                  "description": "Narrow track width in mm near the end pads"
+                },
+                "withinMm": {
+                  "type": "number",
+                  "description": "Distance from the end pads where the narrow width applies (default 1)"
+                },
+                "clearance": {
+                  "type": "number",
+                  "description": "Clearance in mm inside the neck-down zone"
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "auto",
+                    "always"
+                  ],
+                  "description": "'auto' (default): only when the full width finds no path; 'always'"
+                }
+              },
+              "required": [
+                "width"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "boolean",
+              "const": false
+            }
+          ],
+          "description": "Narrow the fan-in/fan-out legs near their pads (fine-pitch pins): {width, withinMm?, clearance?, mode?} as in route_connection ('auto' = only when the full width finds no leg). Default: the project's neckDown setting for the positive net's class; false disables"
+        },
+        "allowViaInPad": {
+          "type": "boolean",
+          "description": "Allow a via whose annulus overlaps an SMD pad of the net (via-in-pad; default false: a layer change at a pad fans out to just outside the pad first)"
+        },
         "clearance": {
           "type": "number",
           "description": "Clearance to other-net copper in mm (default: the larger of the two nets' net-class clearances; .kicad_dru custom rules are not applied, run DRC after)"
@@ -14359,6 +15715,12 @@
           "items": {
             "type": "object",
             "properties": {
+              "x0": {
+                "type": "number"
+              },
+              "y0": {
+                "type": "number"
+              },
               "x1": {
                 "type": "number"
               },
@@ -14389,7 +15751,7 @@
                   ],
                   "additionalProperties": false
                 },
-                "description": "Polygon vertices in mm (instead of x1..y2)"
+                "description": "Polygon vertices in mm (instead of a rectangle)"
               },
               "layers": {
                 "type": "array",
@@ -14547,7 +15909,7 @@
   },
   "route_nets": {
     "name": "route_nets",
-    "description": "Route a set of nets together with negotiated congestion (PathFinder rip-up and reroute on the A* grid of route_connection): every net is routed as a tree over its unconnected copper clusters; existing copper is a hard obstacle, the other nets' new routes are soft (a present-congestion cost that grows each iteration plus a history cost on cells that keep colliding), and every iteration reroutes every net so later nets push earlier ones. Stops when no routes collide, after `patience` iterations without improvement, after `iterations`, or at maxSeconds. The best iteration is re-checked with the exact clearance check against the board and written (nets that still collide or fail are reported, not written). async:true runs the search as a Python job (job_status, then job_apply writes the result). Units mm. Returns {statusCounts:{routed,partial,rejected,failed}, bestIteration, stopReason, iterations:[{iteration, cleanNets, connectionsFound, connectionsMissing, collisions, lengthMm}], nets:[{net, status, connections, found, lengthMm, vias, reason?}], written}.",
+    "description": "Route a set of nets together with negotiated congestion (PathFinder rip-up and reroute on the A* grid of route_connection): every net is routed as a tree over its unconnected copper clusters; existing copper is a hard obstacle, the other nets' new routes are soft (a present-congestion cost that grows each iteration plus a history cost on cells that keep colliding), and every iteration reroutes every net so later nets push earlier ones. Stops when no routes collide, after `patience` iterations without improvement, after `iterations`, or at maxSeconds. The best iteration is re-checked with the exact clearance check against the board and written (nets that still collide or fail are reported, not written). Every requested net is reported with a status: routed / partial / rejected / failed (with reason), alreadyConnected, or nothingToRoute (reason: a single pad, no pads, or connected only through locked copper). includeLocked rips the requested nets' locked tracks/vias and re-routes them in the same call (a net that does not end up completely routed gets its old copper back). first routes the listed nets before the rest, with priority. keepIf makes the whole write transactional. async:true runs the search as a Python job (job_status, then job_apply writes the result; includeLocked rips at job_apply). Units mm. Returns {statusCounts:{routed,partial,rejected,failed,alreadyConnected,nothingToRoute}, netsByStatus:{status:[nets]}, bestIteration, stopReason, iterations:[{iteration, cleanNets, connectionsFound, connectionsMissing, collisions, lengthMm}], nets:[{net, status, connections, found, lengthMm, vias, reason?, lockedRestored?}], lockedRipped?, keepIf?, routingOrder?, written}.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -14557,6 +15919,33 @@
             "type": "string"
           },
           "description": "Nets to route together (their missing connections)"
+        },
+        "first": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Order hint: these nets (a subset of nets, in this order) are routed before the rest in every iteration; their new routes cost the other nets 4x the congestion, and once one is complete without collisions it is not ripped up again (later nets go around it)"
+        },
+        "includeLocked": {
+          "type": "boolean",
+          "description": "Rip the locked tracks/vias of the requested nets and route those nets again in this call (default false: a net connected through locked copper is reported as nothingToRoute). A net that does not end up completely routed gets its locked copper back"
+        },
+        "ripLocked": {
+          "type": "boolean",
+          "description": "Alias of includeLocked"
+        },
+        "keepIf": {
+          "type": "string",
+          "enum": [
+            "fewerUnconnected",
+            "shorter"
+          ],
+          "description": "Transactional write: measure the affected nets (unconnected connections, total routed track length) before and after, and revert unless better. 'fewerUnconnected': fewer unconnected connections (on a tie, shorter). 'shorter': shorter total length without more unconnected connections (for re-routing existing copper). The reply's keepIf {before, after, kept} says what happened; a revert answers success:false with the board unchanged. With dryRun: keepIf.wouldKeep"
+        },
+        "allowViaInPad": {
+          "type": "boolean",
+          "description": "Allow a via whose annulus overlaps an SMD pad of the net (via-in-pad; default false: a layer change at a pad fans out to just outside the pad first)"
         },
         "iterations": {
           "type": "integer",
@@ -14610,6 +15999,12 @@
           "items": {
             "type": "object",
             "properties": {
+              "x0": {
+                "type": "number"
+              },
+              "y0": {
+                "type": "number"
+              },
               "x1": {
                 "type": "number"
               },
@@ -14640,7 +16035,7 @@
                   ],
                   "additionalProperties": false
                 },
-                "description": "Polygon vertices in mm (instead of x1..y2)"
+                "description": "Polygon vertices in mm (instead of a rectangle)"
               },
               "layers": {
                 "type": "array",
@@ -14694,6 +16089,10 @@
             "full"
           ],
           "description": "'full' lists every net"
+        },
+        "notifyFile": {
+          "type": "string",
+          "description": "Absolute path of a file to write when the work ends (succeeded, failed or cancelled), so a client can wait on the file instead of polling job_status. Its folder must exist. The file is JSON {jobId, tool, state, elapsedSeconds, finishedAt, message, result or resultFile, next}, written atomically (temp file + rename) with LF line endings; an existing file is replaced. Jobs live in server memory: a restart forgets them, and no file is written for them."
         }
       },
       "required": [
@@ -14826,7 +16225,7 @@
   },
   "run_drc": {
     "name": "run_drc",
-    "description": "Run the KiCAD Design Rule Check (DRC) on the saved PCB with kicad-cli, against the project's own .kicad_pro/.kicad_dru (`rules` says which were used). Includes unconnected items and, on request, schematic-parity issues. Compact by default (detail summary): counts by type/severity, byType {type: {count, severity, message, first:[{at, items}]}}, unconnected {total, byNet, real:{count, byNet}, pourDependent:{count, byNet, reasons}, pairs} and a `delta` (new/resolved) against the previous run on this board. Pour-dependent = a fine-pitch pad of a ground/zone net whose outer-layer pour is missing or unfilled (closes when poured), kept apart from real leftovers. Use `ignore`/`nets`/`refs`/`region` to narrow, detail='full' for everything. The full list is also saved to `violationsFile`. Zones are refilled first by default, as in KiCad's DRC dialog.",
+    "description": "Run the KiCAD Design Rule Check (DRC) on the saved PCB with kicad-cli, against the project's own .kicad_pro/.kicad_dru (`rules` says which were used). Needs no board in memory: boardPath (or projectPath) names the saved file to check. Warns (duplicateUuids) when items share a UUID, since DRC then names the wrong copy (fix_duplicate_uuids). A zone/pad violation such as starved_thermal is placed at the pad. Includes unconnected items and, on request, schematic-parity issues. Compact by default (detail summary): counts by type/severity, byType {type: {count, severity, message, first:[{at, items}]}}, unconnected {total, byNet, real:{count, byNet}, pourDependent:{count, byNet, reasons}, pairs} and a `delta` (new/resolved) against the previous run on this board. Pour-dependent = a fine-pitch pad of a ground/zone net whose outer-layer pour is missing or unfilled (closes when poured), kept apart from real leftovers. Use `ignore`/`nets`/`refs`/`region` to narrow, detail='full' for everything. The full list is also saved to `violationsFile`. Zones are refilled first by default, as in KiCad's DRC dialog.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -14844,7 +16243,11 @@
         },
         "projectPath": {
           "type": "string",
-          "description": ".kicad_pro (or its directory) whose rules to apply. Default: the board's own project, else the only .kicad_pro next to the board."
+          "description": ".kicad_pro (or its directory) whose rules to apply. Default: the board's own project, else the only .kicad_pro next to the board. With no board loaded and no boardPath, its board is checked."
+        },
+        "boardPath": {
+          "type": "string",
+          "description": "Saved .kicad_pcb to check (default: the loaded board's file). No board needs to be loaded."
         },
         "standards": {
           "type": "boolean",
@@ -14888,28 +16291,56 @@
         "region": {
           "anyOf": [
             {
-              "type": "object",
-              "properties": {
-                "x1": {
-                  "type": "number"
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
                 },
-                "y1": {
-                  "type": "number"
-                },
-                "x2": {
-                  "type": "number"
-                },
-                "y2": {
-                  "type": "number"
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "x1",
-                "y1",
-                "x2",
-                "y2"
-              ],
-              "additionalProperties": false
+              ]
             },
             {
               "type": "string"
@@ -14951,6 +16382,14 @@
           "type": "number",
           "minimum": 0,
           "description": "...and both ends are at most this far apart (default 5 mm)"
+        },
+        "allowStale": {
+          "type": "boolean",
+          "description": "Run even though the loaded board has unsaved edits (e.g. after kicad_execute with save:false): this tool reads the board file from disk and then works on the saved state without them. Without allowStale or saveFirst such a call is refused."
+        },
+        "saveFirst": {
+          "type": "boolean",
+          "description": "When the loaded board has unsaved edits, save it first (the guarded auto-save; refused if the file changed on disk), then run on the saved file."
         }
       },
       "additionalProperties": false,
@@ -15003,28 +16442,56 @@
           "description": "Only violations naming one of these references, e.g. ['U3', 'C12']"
         },
         "region": {
-          "type": "object",
-          "properties": {
-            "x1": {
-              "type": "number"
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                },
+                "x2": {
+                  "type": "number"
+                },
+                "y2": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x1",
+                "y1",
+                "x2",
+                "y2"
+              ],
+              "additionalProperties": false
             },
-            "y1": {
-              "type": "number"
-            },
-            "x2": {
-              "type": "number"
-            },
-            "y2": {
-              "type": "number"
+            {
+              "type": "object",
+              "properties": {
+                "x0": {
+                  "type": "number"
+                },
+                "y0": {
+                  "type": "number"
+                },
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x0",
+                "y0",
+                "x1",
+                "y1"
+              ],
+              "additionalProperties": false
             }
-          },
-          "required": [
-            "x1",
-            "y1",
-            "x2",
-            "y2"
           ],
-          "additionalProperties": false,
           "description": "Only violations with an item inside this box (mm)"
         },
         "timeoutSec": {
@@ -16494,35 +17961,63 @@
                     "minItems": 3
                   },
                   {
-                    "type": "object",
-                    "properties": {
-                      "x1": {
-                        "type": "number"
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "x1": {
+                            "type": "number"
+                          },
+                          "y1": {
+                            "type": "number"
+                          },
+                          "x2": {
+                            "type": "number"
+                          },
+                          "y2": {
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "x1",
+                          "y1",
+                          "x2",
+                          "y2"
+                        ],
+                        "additionalProperties": false
                       },
-                      "y1": {
-                        "type": "number"
-                      },
-                      "x2": {
-                        "type": "number"
-                      },
-                      "y2": {
-                        "type": "number"
+                      {
+                        "type": "object",
+                        "properties": {
+                          "x0": {
+                            "type": "number"
+                          },
+                          "y0": {
+                            "type": "number"
+                          },
+                          "x1": {
+                            "type": "number"
+                          },
+                          "y1": {
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "x0",
+                          "y0",
+                          "x1",
+                          "y1"
+                        ],
+                        "additionalProperties": false
                       }
-                    },
-                    "required": [
-                      "x1",
-                      "y1",
-                      "x2",
-                      "y2"
-                    ],
-                    "additionalProperties": false
+                    ]
                   },
                   {
                     "type": "string",
                     "const": "board"
                   }
                 ],
-                "description": "Polygon [[x, y], ...] (mm), a box {x1, y1, x2, y2}, or \"board\" for the board outline"
+                "description": "Polygon [[x, y], ...] (mm), a box {x1, y1, x2, y2} or {x0, y0, x1, y1} (mm, any two opposite corners), or \"board\" for the board outline"
               }
             },
             {
@@ -16782,28 +18277,56 @@
           "description": "Via geometry in mm (default {size: 0.6, drill: 0.3})"
         },
         "region": {
-          "type": "object",
-          "properties": {
-            "x1": {
-              "type": "number"
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                },
+                "x2": {
+                  "type": "number"
+                },
+                "y2": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x1",
+                "y1",
+                "x2",
+                "y2"
+              ],
+              "additionalProperties": false
             },
-            "y1": {
-              "type": "number"
-            },
-            "x2": {
-              "type": "number"
-            },
-            "y2": {
-              "type": "number"
+            {
+              "type": "object",
+              "properties": {
+                "x0": {
+                  "type": "number"
+                },
+                "y0": {
+                  "type": "number"
+                },
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x0",
+                "y0",
+                "x1",
+                "y1"
+              ],
+              "additionalProperties": false
             }
-          },
-          "required": [
-            "x1",
-            "y1",
-            "x2",
-            "y2"
           ],
-          "additionalProperties": false,
           "description": "Only place vias inside this rectangle (mm)"
         },
         "lock": {
@@ -17362,28 +18885,56 @@
         "region": {
           "anyOf": [
             {
-              "type": "object",
-              "properties": {
-                "x1": {
-                  "type": "number"
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
                 },
-                "y1": {
-                  "type": "number"
-                },
-                "x2": {
-                  "type": "number"
-                },
-                "y2": {
-                  "type": "number"
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "x1",
-                "y1",
-                "x2",
-                "y2"
-              ],
-              "additionalProperties": false
+              ]
             },
             {
               "type": "array",
@@ -17497,6 +19048,18 @@
           },
           "description": "Extra ground net names (GND/AGND/VSS... are recognised already)"
         },
+        "respectCurrentOwner": {
+          "type": "boolean",
+          "description": "Which IC a cap on a rail shared by several ICs serves: true (default) = the IC nearest the cap now (within ownerRadiusMm), as the designer placed it; false = by schematic numbering only (same sheet, same 1xx block, closest number: C125 -> U104). Either way a cap already within the limit of an IC's supply pin is that IC's"
+        },
+        "ownerRadiusMm": {
+          "type": "number",
+          "description": "With respectCurrentOwner: the nearest IC owns a shared-rail cap only within this distance (default 3 x the limit); farther caps go by schematic numbering"
+        },
+        "useSchematic": {
+          "type": "boolean",
+          "description": "Read pin types (power_in) and names from the project's schematic when the board pads do not carry them (default true)"
+        },
         "limit": {
           "type": "number",
           "description": "Items per list in the reply (default 10)"
@@ -17540,28 +19103,56 @@
           "description": "Source net -> target net; entries not given are derived from pad correspondence"
         },
         "region": {
-          "type": "object",
-          "properties": {
-            "x1": {
-              "type": "number"
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                },
+                "x2": {
+                  "type": "number"
+                },
+                "y2": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x1",
+                "y1",
+                "x2",
+                "y2"
+              ],
+              "additionalProperties": false
             },
-            "y1": {
-              "type": "number"
-            },
-            "x2": {
-              "type": "number"
-            },
-            "y2": {
-              "type": "number"
+            {
+              "type": "object",
+              "properties": {
+                "x0": {
+                  "type": "number"
+                },
+                "y0": {
+                  "type": "number"
+                },
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x0",
+                "y0",
+                "x1",
+                "y1"
+              ],
+              "additionalProperties": false
             }
-          },
-          "required": [
-            "x1",
-            "y1",
-            "x2",
-            "y2"
           ],
-          "additionalProperties": false,
           "description": "Area to copy (mm). Default: source anchor courtyard grown by regionMargin"
         },
         "regionFrame": {
@@ -17736,6 +19327,12 @@
         "region": {
           "type": "object",
           "properties": {
+            "x0": {
+              "type": "number"
+            },
+            "y0": {
+              "type": "number"
+            },
             "x1": {
               "type": "number"
             },
@@ -17766,7 +19363,7 @@
                 ],
                 "additionalProperties": false
               },
-              "description": "Polygon vertices in mm (instead of x1..y2)"
+              "description": "Polygon vertices in mm (instead of a rectangle)"
             },
             "layers": {
               "type": "array",
@@ -17836,31 +19433,59 @@
               "minItems": 3
             },
             {
-              "type": "object",
-              "properties": {
-                "x1": {
-                  "type": "number"
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
                 },
-                "y1": {
-                  "type": "number"
-                },
-                "x2": {
-                  "type": "number"
-                },
-                "y2": {
-                  "type": "number"
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "x1",
-                "y1",
-                "x2",
-                "y2"
-              ],
-              "additionalProperties": false
+              ]
             }
           ],
-          "description": "Box {x1, y1, x2, y2} or polygon [[x, y], ...] (mm)"
+          "description": "Box {x1, y1, x2, y2} or {x0, y0, x1, y1} (mm, any two opposite corners) or polygon [[x, y], ...] (mm)"
         },
         "regionMode": {
           "type": "string",
@@ -17912,11 +19537,11 @@
         },
         "keepLocked": {
           "type": "boolean",
-          "description": "Keep locked copper (default true)"
+          "description": "Keep locked copper (default true); what was kept is reported per net"
         },
         "includeLocked": {
           "type": "boolean",
-          "description": "Older spelling of keepLocked=false"
+          "description": "Rip locked copper too (same as keepLocked=false)"
         },
         "keepNets": {
           "type": "array",
@@ -18173,6 +19798,150 @@
       },
       "required": [
         "net"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "widen_tracks": {
+    "name": "widen_tracks",
+    "description": "Widen the straight track segments of some nets toward targetWidth wherever clearance allows. For every other-net pad, track and via near a segment the clearance required for that pair is used (net classes from the .kicad_pro, .kicad_dru clearance rules whose condition matches the pair, KiCad's own per-item clearance), plus hole and board-edge clearance and track keepouts; zones are not obstacles (refill afterwards). Widths are rounded down to stepMm. Each segment ends widened (target reached), limited (wider, but short of the target; limitedBy names the nearest obstacle) or skipped (alreadyWide, blocked, belowMinWidth, locked, arc). Returns {counts: {widened, limited, skipped}, skippedByReason, byNet, limited[], widened[], skipped[]}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "Nets to widen (names/globs)"
+        },
+        "targetWidth": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Wanted width in mm"
+        },
+        "minWidth": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Leave a segment unchanged when it cannot reach at least this width (mm)"
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only these copper layers"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 2,
+                "maxItems": 2,
+                "description": "[x, y] in mm"
+              },
+              "minItems": 3
+            },
+            {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    },
+                    "x2": {
+                      "type": "number"
+                    },
+                    "y2": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "x0": {
+                      "type": "number"
+                    },
+                    "y0": {
+                      "type": "number"
+                    },
+                    "x1": {
+                      "type": "number"
+                    },
+                    "y1": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x0",
+                    "y0",
+                    "x1",
+                    "y1"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          ],
+          "description": "Only segments with an end inside this window"
+        },
+        "includeLocked": {
+          "type": "boolean",
+          "description": "Also widen locked segments (default false)"
+        },
+        "stepMm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Width rounding step (default 0.005)"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max items per list (default 10)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "full: list every item"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Report the would-be change; write nothing"
+        },
+        "drcDelta": {
+          "type": "boolean",
+          "description": "Save now and run DRC to report the violations this edit added/resolved"
+        },
+        "projectPath": {
+          "type": "string",
+          "description": ".kicad_pro whose rules DRC uses (default: the board's project)"
+        }
+      },
+      "required": [
+        "nets",
+        "targetWidth"
       ],
       "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"

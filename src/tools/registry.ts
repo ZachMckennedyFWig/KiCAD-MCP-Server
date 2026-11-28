@@ -321,13 +321,17 @@ export const toolCategories: ToolCategory[] = [
   {
     name: "board_repair",
     description:
-      "Copper repair after routing: plane vias for leftover plane-net gaps, merging close same-net vias, merging a routed board copy back by region (UUIDs kept), pin escape audit and decoupling-cap orientation check",
+      "Copper repair after routing: plane vias for leftover plane-net gaps, merging close same-net vias, merging a routed board copy back by region (UUIDs kept), merging duplicate/collinear track fragments, widening tracks where clearance allows, fresh UUIDs for items sharing one, pin escape audit, decoupling-cap orientation check and routed-length detour report",
     tools: [
       "drop_plane_vias",
       "merge_close_vias",
       "merge_routes",
+      "dedupe_tracks",
+      "widen_tracks",
+      "fix_duplicate_uuids",
       "escape_audit",
       "check_decap_orientation",
+      "detour_report",
     ],
   },
   {
@@ -370,15 +374,17 @@ export const toolCategories: ToolCategory[] = [
   {
     name: "placement",
     description:
-      "Placement workflows: group transforms that carry their copper, supporting-part placement around ICs, overlap resolution, support-part proximity audit, free-space query, connector orientation, mechanical edge/overhang checks",
+      "Placement workflows: group transforms that carry their copper, supporting-part placement around ICs, overlap resolution, support-part proximity audit, per-pin decap coverage, free-space query, connector orientation, mechanical edge/overhang checks, restoring a region from a reference board copy",
     tools: [
       "transform_group",
       "place_supporting_parts",
       "resolve_overlaps",
       "check_support_proximity",
+      "decap_coverage",
       "find_free_space",
       "footprint_orientation",
       "check_mechanical",
+      "restore_region",
     ],
   },
   {
@@ -414,7 +420,7 @@ export const toolCategories: ToolCategory[] = [
   {
     name: "footprint",
     description:
-      "Footprint creation and 3D models: create a footprint, edit its pads, copy a 3D model into the project, attach 3D models to footprint files or to placed footprints",
+      "Footprint creation and 3D models: create a footprint, edit its pads, copy a 3D model into the project, attach 3D models to footprint files or to placed footprints, audit which 3D models are missing, attach EasyEDA STEP models by LCSC number",
     tools: [
       "create_footprint",
       "edit_footprint_pad",
@@ -422,6 +428,8 @@ export const toolCategories: ToolCategory[] = [
       "add_footprint_3d_model",
       "add_component_3d_model",
       "import_lcsc_footprint",
+      "check_3d_models",
+      "attach_lcsc_models",
     ],
   },
   {

@@ -9,15 +9,20 @@ numpy grids (``Shape.distance_grid``).
 
 Per-net rules come from the project's ``.kicad_pro`` net classes (the headless
 board has only the Default class, #302), falling back to the board's own
-Default net class. Custom ``.kicad_dru`` rules are not evaluated; run DRC
+Default net class. The hole rules (``min_hole_clearance``, ``min_hole_to_hole``)
+come from the ``.kicad_pro`` design rules (else the board's design settings),
+raised by unconditional ``hole_clearance`` / ``hole_to_hole`` constraints of the
+``.kicad_dru``. Other custom ``.kicad_dru`` rules are not evaluated; run DRC
 after writing copper.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import json
 import math
 import os
+import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:  # numpy is optional for the scalar paths used by fanout
@@ -301,6 +306,16 @@ class Rules:
                     self.default = self.classes["Default"]
                 self.patterns = list(settings.get("patterns", []))
                 self.assignments = dict(settings.get("assignments", {}))
+            # hole rules: the project's design rules are what DRC (kicad-cli) checks;
+            # a headless LoadBoard leaves the board's design settings at defaults
+            pro_rules = project_hole_rules(pro)
+            if "min_hole_clearance" in pro_rules:
+                self.hole_clearance = pro_rules["min_hole_clearance"]
+            if "min_hole_to_hole" in pro_rules:
+                self.hole_to_hole = pro_rules["min_hole_to_hole"]
+            dru = dru_hole_rules(os.path.splitext(path)[0] + ".kicad_dru")
+            self.hole_clearance = max(self.hole_clearance, dru.get("hole_clearance", 0.0))
+            self.hole_to_hole = max(self.hole_to_hole, dru.get("hole_to_hole", 0.0))
         self._cache: Dict[str, Dict[str, float]] = {}
 
     def for_net(self, net: str) -> Dict[str, float]:
@@ -344,6 +359,82 @@ def _safe_mm(fn, fallback: float) -> float:
         return fallback
 
 
+def project_hole_rules(pro_path: str) -> Dict[str, float]:
+    """``min_hole_clearance`` / ``min_hole_to_hole`` (mm) from a ``.kicad_pro``'s board rules."""
+    try:
+        with open(pro_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        rules = data["board"]["design_settings"]["rules"]
+    except Exception:
+        return {}
+    out: Dict[str, float] = {}
+    for key in ("min_hole_clearance", "min_hole_to_hole"):
+        val = rules.get(key) if isinstance(rules, dict) else None
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            out[key] = float(val)
+    return out
+
+
+_DRU_UNITS = {"mm": 1.0, "mil": 0.0254, "mils": 0.0254, "in": 25.4, "um": 0.001}
+
+
+def _dru_length(text: str) -> Optional[float]:
+    m = re.fullmatch(r"\s*([0-9]*\.?[0-9]+)\s*([a-z]*)\s*", str(text))
+    if not m or m.group(2) not in _DRU_UNITS:
+        return None
+    return float(m.group(1)) * _DRU_UNITS[m.group(2)]
+
+
+def dru_hole_rules(dru_path: str) -> Dict[str, float]:
+    """Largest unconditional ``hole_clearance`` / ``hole_to_hole`` minimum (mm) in a
+    ``.kicad_dru``. Rules with a condition are not evaluated (they apply to some items
+    only); run DRC after routing."""
+    if not dru_path or not os.path.exists(dru_path):
+        return {}
+    try:
+        from utils.kicad_dru import parse_rules_file, read_dru
+
+        parsed = parse_rules_file(read_dru(dru_path))
+    except Exception:
+        return {}
+    out: Dict[str, float] = {}
+    for rule in parsed.get("rules") or []:
+        if rule.get("condition"):
+            continue
+        for c in rule.get("constraints") or []:
+            if c.get("type") in ("hole_clearance", "hole_to_hole") and c.get("min"):
+                val = _dru_length(c["min"])
+                if val is not None:
+                    out[c["type"]] = max(out.get(c["type"], 0.0), val)
+    return out
+
+
+def drill_shapes(shapes: Iterable[Shape], cu: Sequence[str]) -> List[Shape]:
+    """One ``drill`` circle (the hole, radius = drill / 2, on every copper layer) per via
+    and plated pad hole among ``shapes``, carrying the owner's net. NPTH holes already
+    are ``hole`` shapes and are not repeated."""
+    out: List[Shape] = []
+    seen = set()
+    for s in shapes:
+        d = s.meta.get("drill") if s.meta else None
+        if not d or s.role not in ("via", "pad"):
+            continue
+        if s.role == "via":
+            x, y = s.geom[0], s.geom[1]
+        else:
+            at = s.meta.get("at")
+            if at is None:
+                b = s.bbox
+                at = ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+            x, y = at
+        key = (round(x, 4), round(y, 4))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(Shape("circle", (x, y, d / 2), cu, s.net, "drill", s.ref, meta={"drill": d}))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Board extraction
 # ---------------------------------------------------------------------------
@@ -383,10 +474,12 @@ def pad_shapes(board: Any, pad: Any, pcbnew: Any, cu_names: Dict[int, str]) -> L
         shape = _pad_layer_shape(pad, lid, pcbnew)
         by_layer.setdefault(shape, []).append(name)
     for (kind, geom), names in by_layer.items():
-        meta = {"pth": attrib == getattr(pcbnew, "PAD_ATTRIB_PTH", -2)}
+        meta: Dict[str, Any] = {"pth": attrib == getattr(pcbnew, "PAD_ATTRIB_PTH", -2)}
         if meta["pth"]:
             d = pad.GetDrillSize()
             meta["drill"] = max(mm(d.x), mm(d.y))
+            pos = pad.GetPosition()  # the hole is at the pad position (offset moves the copper)
+            meta["at"] = (mm(pos.x), mm(pos.y))
         out.append(Shape(kind, geom, names, net, "pad", ref, meta=meta))
     return out
 

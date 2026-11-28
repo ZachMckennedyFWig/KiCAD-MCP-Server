@@ -39,6 +39,8 @@ from utils import check_summary
 from utils import poly2d as g
 from utils.standards_profile import (
     ProfileError,
+    append_waiver,
+    apply_waivers,
     find_profile,
     load_profile,
     net_matches,
@@ -945,6 +947,7 @@ def standards_for_drc(
     if profile is None:
         return None
     violations, ran, skipped, notes = evaluate(board, profile)
+    violations, waived, _unused = apply_waivers(violations, profile.get("waivers") or [])
     opts = {
         k: params.get(k)
         for k in ("detail", "limit", "ignore", "nets", "refs", "region", "severity")
@@ -958,6 +961,7 @@ def standards_for_drc(
         "skipped": skipped,
         "notes": notes,
         "counts": compact["counts"],
+        "waived": len(waived),
         "items": compact["items"],
         "itemsTruncated": compact["itemsTruncated"],
         "delta": {
@@ -965,6 +969,29 @@ def standards_for_drc(
             for k in ("firstRun", "newCountAll", "resolvedCountAll", "new", "resolved")
         },
     }
+
+
+def waived_summary(
+    waived: List[Dict[str, Any]], unused: List[Dict[str, Any]], limit: Any = None
+) -> Dict[str, Any]:
+    """Waived findings: counted per rule, listed (first ``limit``) with their reason."""
+    try:
+        n = max(0, int(limit)) if limit is not None else 20
+    except (TypeError, ValueError):
+        n = 20
+    by_rule: Dict[str, int] = {}
+    for v in waived:
+        by_rule[v["type"]] = by_rule.get(v["type"], 0) + 1
+    out: Dict[str, Any] = {
+        "count": len(waived),
+        "byRule": by_rule,
+        "items": [
+            dict(check_summary.compact(v, with_items=False), waiver=v["waiver"]) for v in waived[:n]
+        ],
+    }
+    if unused:
+        out["unusedWaivers"] = [{k: x for k, x in w.items() if x} for w in unused[:n]]
+    return out
 
 
 class StandardsCommands:
@@ -1013,10 +1040,25 @@ class StandardsCommands:
                     "profilePath / profile. See MCP_ISSUES §2.9 for the format."
                 ),
             }
+        added = None
+        if params.get("addWaiver"):
+            if source in (None, "inline") or not os.path.isfile(str(source)):
+                return {
+                    "success": False,
+                    "message": "addWaiver needs a profile file (standards.yaml/.json), not an inline profile",
+                }
+            try:
+                added = append_waiver(str(source), params["addWaiver"])
+                profile = load_profile(str(source))
+            except (ProfileError, ValueError, TypeError, AttributeError) as exc:
+                return {"success": False, "message": f"Invalid waiver: {exc}"}
+            except OSError as exc:
+                return {"success": False, "message": f"Cannot write the standards profile: {exc}"}
         only = params.get("checks")
         if isinstance(only, str):
             only = [only]
         violations, ran, skipped, notes = evaluate(self.board, profile, only)
+        violations, waived, unused = apply_waivers(violations, profile.get("waivers") or [])
         target = board_file or os.path.join(os.getcwd(), "unsaved.kicad_pcb")
         compact = check_summary.build_check_response(
             "standards", target, violations, opts, record=bool(params.get("record", True))
@@ -1025,7 +1067,9 @@ class StandardsCommands:
         message = f"Found {len(violations)} standards violation(s)"
         if not delta.get("firstRun"):
             message += f" ({delta['newCountAll']} new, {delta['resolvedCountAll']} resolved)"
-        return {
+        if waived:
+            message += f"; {len(waived)} waived"
+        out = {
             "success": True,
             "message": message,
             "profile": source,
@@ -1033,4 +1077,8 @@ class StandardsCommands:
             "skipped": skipped,
             "notes": notes,
             **compact,
+            "waived": waived_summary(waived, unused, opts.get("limit")),
         }
+        if added:
+            out["addedWaiver"] = {k: v for k, v in added.items() if v}
+        return out

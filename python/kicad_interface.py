@@ -432,6 +432,7 @@ try:
     from commands.eagle import EagleCommands
     from commands.export import ExportCommands
     from commands.fab_package import fab_package
+    from commands.model3d_tools import check_3d_models
     from commands.find_duplicate_symbols import find_duplicate_symbols
     from commands.finishing import FinishingCommands
     from commands.footprint import FootprintCreator
@@ -653,6 +654,8 @@ class KiCADInterface(SchematicHandlersMixin):
             "assign_lcsc": assign_lcsc,
             **parts_routes(),
             "fab_package": fab_package,
+            # 3D model audit (read-only; reads the saved board, the loaded one by default)
+            "check_3d_models": lambda params: check_3d_models(params, self._current_board_path()),
             "list_snapshots": self.snapshot_commands.list_snapshots,
             "restore_snapshot": self.snapshot_commands.restore_snapshot,
             "diff_snapshots": self.snapshot_commands.diff_snapshots,
@@ -970,7 +973,8 @@ class KiCADInterface(SchematicHandlersMixin):
             # board once at the end (its own save logic; not in _BOARD_MUTATING_COMMANDS).
             **code_mode_routes(self),
             # Copper repair (commands/board_repair.py): drop_plane_vias, merge_close_vias,
-            # merge_routes, escape_audit, check_decap_orientation. Live board via the provider.
+            # merge_routes, escape_audit, check_decap_orientation, dedupe_tracks,
+            # widen_tracks, detour_report, fix_duplicate_uuids. Live board via the provider.
             **board_repair_routes(
                 lambda: self.board,
                 save_board=self._auto_save_board,
@@ -1291,10 +1295,21 @@ class KiCADInterface(SchematicHandlersMixin):
         return result.get("_backend", "swig")
 
     def handle_command(self, command: str, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Run a command inside the .kicad_pro guard (snapshot, diff, restore lost settings)."""
+        """Run a command inside the .kicad_pro guard (snapshot, diff, restore lost settings).
+
+        Per-call options (notifyFile, allowStale, saveFirst; utils/call_options.py) are taken
+        out of ``params`` first: the stale-board guard may refuse the call, and a job the
+        command starts gets its completion file.
+        """
+        from utils.call_options import run_with_call_options
         from utils.project_file_guard import guarded
 
-        return guarded(self, command, params, lambda: self._handle_command(command, params))
+        return run_with_call_options(
+            self,
+            command,
+            params,
+            lambda p: guarded(self, command, p, lambda: self._handle_command(command, p)),
+        )
 
     def _handle_command(self, command: str, params: Dict[str, Any]) -> Dict[str, Any]:
         """Route command to appropriate handler, preferring IPC when available"""
@@ -1410,6 +1425,9 @@ class KiCADInterface(SchematicHandlersMixin):
                 # as the new on-disk baseline -- reloading memory when the file
                 # was written from a separate board -- so the auto-save guard
                 # does not mistake it for an external edit (#5h / #5n).
+                dedupe_flag = (
+                    result.pop("_dedupeAfterImport", None) if isinstance(result, dict) else None
+                )
                 if isinstance(result, dict) and "_boardFileWritten" in result:
                     written = result.pop("_boardFileWritten")
                     if not self._adopt_board_file_write(written):
@@ -1417,6 +1435,8 @@ class KiCADInterface(SchematicHandlersMixin):
                             "The board file was written, but the in-memory board could not "
                             "be reloaded from it. Run open_board before further edits."
                         )
+                    elif dedupe_flag is not False:
+                        self._dedupe_after_route_import(command, params, result, written)
                 # Tell the caller the session moved to boardPath: its next command
                 # without boardPath acts on that board.
                 note = getattr(self, "_board_switch_note", None)
@@ -1682,10 +1702,15 @@ class KiCADInterface(SchematicHandlersMixin):
         "drop_plane_vias",
         "merge_close_vias",
         "merge_routes",
+        "dedupe_tracks",
+        "widen_tracks",
+        "fix_duplicate_uuids",
         # placement (commands/placement_routes.py); dryRun / _skipAutoSave when unchanged
         "transform_group",
         "place_supporting_parts",
         "resolve_overlaps",
+        # restore_region: move_components + merge_routes from a reference board
+        "restore_region",
     }
 
     # Commands that write a .kicad_sch file. They are refused while the target
@@ -2305,6 +2330,67 @@ class KiCADInterface(SchematicHandlersMixin):
         if first is None:
             return True
         return all(hasattr(first, m) for m in self._ITEM_HEALTH_METHODS)
+
+    # Commands that import a Freerouting session into the board. The SES import leaves
+    # duplicate and overlapping collinear track fragments with odd widths (MCP_ISSUES #16);
+    # they are merged right after (commands.track_cleanup.dedupe_tracks), unless the call
+    # passed dedupeTracks: false (the handler then returns _dedupeAfterImport: false).
+    # job_apply counts only for an autoroute job.
+    _DEDUPE_AFTER_IMPORT = {"import_ses", "autoroute", "job_apply"}
+
+    def _dedupe_after_route_import(
+        self, command: str, params: Dict[str, Any], result: Dict[str, Any], written: Any
+    ) -> None:
+        if command not in self._DEDUPE_AFTER_IMPORT or not isinstance(result, dict):
+            return
+        if not result.get("success"):
+            return
+        if command == "job_apply":
+            from utils.jobs import JOBS
+
+            job = JOBS.get(str((params or {}).get("jobId") or ""))
+            if job is None or job.kind != "autoroute":
+                return
+        if getattr(self, "session_backend", None) == "ipc" or not self.board:
+            return
+        current = self._current_board_path()
+        path = written.get("path") if isinstance(written, dict) else None
+        if not current or (
+            path and self._normalize_board_path(path) != self._normalize_board_path(current)
+        ):
+            return
+        try:
+            from commands.track_cleanup import dedupe_tracks
+
+            report = dedupe_tracks(self.board, {"limit": 0})
+        except Exception as exc:
+            logger.warning(f"dedupe_tracks after {command} failed: {exc}")
+            result.setdefault("warnings", []).append(
+                f"Merging duplicate track fragments after the import failed ({exc}); "
+                "run dedupe_tracks"
+            )
+            return
+        counts = report.get("counts") or {}
+        summary = {
+            "groupsMerged": counts.get("groups", 0),
+            "segmentsRemoved": counts.get("segmentsRemoved", 0),
+            "duplicateVias": counts.get("duplicateVias", 0),
+            "clearanceLimited": counts.get("clearanceLimited", 0),
+        }
+        result["dedupeTracks"] = summary
+        if not (summary["groupsMerged"] or summary["duplicateVias"]):
+            return
+        status = self._auto_save_board()
+        self._last_auto_save_status = status
+        if not status.get("saved"):
+            if status.get("warning"):
+                result.setdefault("warnings", []).append(status["warning"])
+            result["autoSave"] = status
+        if summary["clearanceLimited"]:
+            result.setdefault("warnings", []).append(
+                f"{summary['clearanceLimited']} merged segment(s) kept a narrow width for "
+                "clearance; run dedupe_tracks {dryRun: true} for the list"
+            )
 
     def _adopt_board_file_write(self, written: Any) -> bool:
         """Make a command's own write of the ``.kicad_pcb`` the new disk baseline.
@@ -6556,12 +6642,16 @@ print("ok")
                     "success": False,
                     "message": "IPC backend does not support trace deletion on this installation",
                 }
+            kwargs: Dict[str, Any] = {}
+            if params.get("tolerance") is not None:
+                kwargs["tolerance"] = params["tolerance"]
             return self.ipc_board_api.delete_tracks(
                 uuid=params.get("traceUuid"),
                 position=params.get("position"),
                 net_name=params.get("net"),
                 layer=params.get("layer"),
                 include_vias=bool(params.get("includeVias", False)),
+                **kwargs,
             )
         except Exception as e:
             logger.error(f"IPC delete_trace error: {e}")

@@ -24,6 +24,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from utils.rect_params import SPELLINGS as RECT_SPELLINGS
+from utils.rect_params import rect_from_mapping
+
 Box = Tuple[float, float, float, float]
 
 #: Bound used for the open side of a half-plane region (mm); finite so it stays valid JSON.
@@ -117,8 +120,11 @@ def _r(v: float) -> float:
 
 
 def entry_at(v: Dict[str, Any]) -> Optional[List[float]]:
-    for it in v.get("items") or []:
-        p = item_pos(it)
+    from utils.check_summary import anchor_item_pos
+
+    anchor = anchor_item_pos(v.get("items") or [])
+    if anchor is not None:
+        p = item_pos({"pos": anchor})
         if p:
             return [_r(p[0]), _r(p[1])]
     loc = v.get("location")
@@ -164,11 +170,10 @@ def parse_region_spec(spec: Any) -> Optional[Box]:
                     y1 = max(y1, val)
         return (x1, y1, x2, y2)
     if isinstance(spec, dict):
-        keys = ("x1", "y1", "x2", "y2") if "x2" in spec else ("x0", "y0", "x1", "y1")
-        try:
-            vals = [float(spec[k]) for k in keys]
-        except (KeyError, TypeError, ValueError):
-            raise ValueError("region must be {x1, y1, x2, y2} (or {x0, y0, x1, y1}) in mm")
+        box = rect_from_mapping(spec)
+        if box is None:
+            raise ValueError(f"region must be {RECT_SPELLINGS}")
+        return box
     else:
         try:
             vals = [float(v) for v in spec]

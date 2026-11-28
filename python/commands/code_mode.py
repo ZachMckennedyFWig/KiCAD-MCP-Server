@@ -26,6 +26,14 @@ from disk (DRC, exports, renders, reloads, a call naming another board), so thos
 the program's edits. Direct edits through ``board`` (pcbnew) are detected by
 comparing a serialised copy of the board before and after.
 
+With ``save: false`` nothing is flushed, so a command that reads the board file would
+run without the program's edits (MCP_ISSUES #36: autoroute routed the saved board, not
+the program's rip-up, and only a warning said so afterwards). The commands where that
+matters (``utils/stale_board.py``: DRC, kicad-cli exports, fab_package, autoroute) are
+refused instead, unless the call passes ``saveFirst=True`` (save now) or
+``allowStale=True`` (run on the saved file anyway). Other file readers (renders,
+reloads) keep running with a warning.
+
 Safety. The program has the full power of the worker process (pcbnew, the file
 system), like ``run_pcbnew_script``. It is refused unless the server runs in write
 mode (``KICAD_MCP_OPERATING_MODE``).
@@ -53,6 +61,8 @@ import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+from utils.stale_board import ALLOW_STALE_PARAM, SAVE_FIRST_PARAM, STALE_GUARDED_COMMANDS
 
 logger = logging.getLogger("kicad_interface")
 
@@ -373,7 +383,9 @@ kicad_execute runs a Python program in the KiCad worker:
   print(...) is returned (trimmed); `result = ...` or a final expression is returned as JSON.
   kicad.wait(jobId) waits for a background job; kicad.search("query") finds operations.
 Keyword-named params take a trailing underscore (from_). Board edits are saved once at the end
-(save=false keeps them in memory) and before DRC/exports/renders/reloads."""
+(save=false keeps them in memory) and before DRC/exports/renders/reloads. With save=false, DRC,
+kicad-cli exports, fab_package and autoroute refuse to run on the stale file: pass saveFirst=True
+(save now) or allowStale=True (use the saved file anyway)."""
 
 
 class Catalog:
@@ -878,6 +890,48 @@ class _Run:
                     return True
         return False
 
+    def has_unsaved_edits(self) -> bool:
+        """The program changed the board and that change is not on disk yet."""
+        if not self.pending and self.board_changed_directly():
+            self.pending = True
+            self.mutated = True
+        return self.pending
+
+    def before_stale_guarded(
+        self, name: str, args: Dict[str, Any], options: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Flush (or refuse) before a command that reads the board file; returns the
+        options to pass on to the dispatcher's stale-board guard."""
+        save_first = options.get(SAVE_FIRST_PARAM) is True
+        allow_stale = options.get(ALLOW_STALE_PARAM) is True
+        if save_first:
+            # Save the program's edits, and any left unsaved before the program ran.
+            earlier = getattr(self.iface, "_last_auto_save_status", None) or {}
+            if isinstance(earlier, dict) and earlier.get("memChangesUnsaved"):
+                self.pending = True
+            self.flush(name, explicit=True)
+        elif not self.needs_flush(name, args):
+            pass
+        elif self.save_enabled or not self.has_unsaved_edits():
+            self.flush(name)
+        elif allow_stale:
+            self.flush(name)  # save=false: records the "ran without the edits" warning
+        else:
+            raise KicadToolError(
+                name,
+                f"not started: this program runs with save=false and has changed the board, "
+                f"but {name} reads the board file from disk, so it would run without those "
+                f"edits. Pass saveFirst=True to save the board first, or allowStale=True to "
+                f"run on the saved file anyway.",
+                {
+                    "success": False,
+                    "message": f"{name} refused: unsaved edits (save=false)",
+                    "staleBoard": {"reason": "kicad_execute save=false"},
+                },
+            )
+        # The dispatcher's guard still checks edits left unsaved before this program.
+        return {ALLOW_STALE_PARAM: True} if allow_stale else {}
+
     # -- calls ------------------------------------------------------------- #
 
     def validate(self, tool: ToolInfo, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -948,7 +1002,15 @@ class _Run:
                 name,
                 "unknown operation" + (f"; did you mean {', '.join(hint)}?" if hint else ""),
             )
-        args = self.validate(tool, dict(params))
+        params = dict(params)
+        stale_options: Dict[str, Any] = {}
+        if name in STALE_GUARDED_COMMANDS:
+            # Handled here (the deferred save) and by the dispatcher's guard; not in every
+            # catalog schema, so taken out before validation.
+            for key in (ALLOW_STALE_PARAM, SAVE_FIRST_PARAM):
+                if key in params:
+                    stale_options[key] = params.pop(key)
+        args = self.validate(tool, params)
         if name == "job_status":
             # The TypeScript job_status long-polls waitSeconds; here the worker waits.
             wait_sec = args.pop("waitSeconds", None)
@@ -957,7 +1019,15 @@ class _Run:
         adapter = ARGUMENT_ADAPTERS.get(name)
         if adapter is not None:
             args = adapter(args)
-        if self.needs_flush(name, args):
+        if name in STALE_GUARDED_COMMANDS:
+            try:
+                args.update(self.before_stale_guarded(name, args, stale_options))
+            except KicadToolError as exc:
+                self.failed += 1
+                if check:
+                    raise
+                return {**exc.result, "errorDetails": exc.message}
+        elif self.needs_flush(name, args):
             self.flush(name)
         board_before = getattr(self.iface, "board", None)
 
@@ -1250,7 +1320,7 @@ class CodeModeCommands:
                 run.flush("end")
             except Exception as exc:
                 run.warnings.append(f"Final save failed: {exc}")
-            if not run.save_enabled and run.mutated:
+            if not run.save_enabled and run.pending:
                 status = {
                     "saved": False,
                     "memChangesUnsaved": True,

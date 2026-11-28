@@ -1565,7 +1565,8 @@ class IPCBoardAPI(BoardAPI):
             }
 
     # Same pick radius as the SWIG delete_trace: nearest track within 1 mm.
-    _DELETE_PICK_RADIUS_MM = 1.0
+    # delete_trace {position}: farthest copper edge (mm) that may be picked by default.
+    _DELETE_PICK_RADIUS_MM = 0.5
 
     def delete_tracks(
         self,
@@ -1574,6 +1575,7 @@ class IPCBoardAPI(BoardAPI):
         net_name: Optional[str] = None,
         layer: Optional[str] = None,
         include_vias: bool = False,
+        tolerance: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Delete tracks, arc tracks or vias from the live board (#553).
 
@@ -1581,7 +1583,8 @@ class IPCBoardAPI(BoardAPI):
         ``net_name`` bulk-deletes every track on that net (``"*"`` = all nets,
         vias only with ``include_vias``, ``layer`` filters tracks), else
         ``uuid`` deletes one track or via, else ``position`` deletes the track
-        or via nearest to that point within 1 mm. SWIG board.Tracks() holds
+        or via whose copper edge is nearest to that point, within ``tolerance`` mm
+        (default 0.5); a tie between several items is refused with the candidates. SWIG board.Tracks() holds
         tracks, arcs and vias together; kipy lists vias apart, so both lists
         are searched.
 
@@ -1598,6 +1601,7 @@ class IPCBoardAPI(BoardAPI):
             vias = list(board.get_vias())
 
             targets: List[Any] = []
+            picked: Dict[str, Any] = {}
             if net_name:
                 for item in [*tracks, *vias]:
                     item_net = item.net.name if item.net else ""
@@ -1655,6 +1659,18 @@ class IPCBoardAPI(BoardAPI):
                 px = float(position["x"]) * scale
                 py = float(position["y"]) * scale
 
+                pick = self._DELETE_PICK_RADIUS_MM if tolerance is None else float(tolerance)
+
+                def half_width(item: Any) -> float:
+                    for attr in ("width", "diameter"):
+                        try:
+                            val = getattr(item, attr)
+                        except Exception:
+                            continue
+                        if isinstance(val, (int, float)):
+                            return to_mm(val) / 2
+                    return 0.0
+
                 def distance(item: Any) -> float:
                     if isinstance(item, Via):
                         sx = ex = to_mm(item.position.x)
@@ -1670,18 +1686,28 @@ class IPCBoardAPI(BoardAPI):
                         t = max(0.0, min(1.0, ((px - sx) * vx + (py - sy) * vy) / length_sq))
                     return math.hypot(px - (sx + t * vx), py - (sy + t * vy))
 
-                nearest = None
-                best = float("inf")
+                ranked = []
                 for item in [*tracks, *vias]:
-                    d = distance(item)
-                    if d < best:
-                        best, nearest = d, item
-                if nearest is None or best >= self._DELETE_PICK_RADIUS_MM:
+                    centre = distance(item)
+                    ranked.append((max(0.0, centre - half_width(item)), centre, item))
+                ranked.sort(key=lambda r: (r[0], r[1]))
+                if not ranked or ranked[0][0] > pick + 1e-9:
                     return {
                         "success": False,
                         "message": "No track found",
                         "errorDetails": "No track found near specified position",
                     }
+                edge, centre, nearest = ranked[0]
+                ties = [r for r in ranked if r[0] <= edge + 0.001 and r[1] <= centre + 0.001]
+                if len(ties) > 1:
+                    return {
+                        "success": False,
+                        "message": "Several tracks are equally near; nothing was deleted",
+                        "errorDetails": "Delete one by traceUuid.",
+                        "candidates": [self._describe_live_item(r[2]) for r in ties[:5]],
+                    }
+                picked = self._describe_live_item(nearest)
+                picked["distanceMm"] = round(edge, 4)
                 targets.append(nearest)
             else:
                 return {
@@ -1721,17 +1747,24 @@ class IPCBoardAPI(BoardAPI):
 
             deleted = sorted(wanted)
             self._notify("tracks_deleted", {"uuids": deleted})
+            extra: Dict[str, Any] = {}
             if net_name:
                 message = f"Deleted {len(deleted)} traces on net '{net_name}'"
             elif uuid:
                 message = f"Deleted track: {uuid}"
             else:
-                message = "Deleted track at specified position"
+                info = picked
+                message = (
+                    f"Deleted {info.get('kind', 'track')} {info.get('uuid', '')} on net "
+                    f"'{info.get('net', '')}' at the specified position"
+                )
+                extra = {"deleted": info, "uuid": info.get("uuid")}
             return {
                 "success": True,
                 "message": message,
                 "deletedCount": len(deleted),
                 "deletedUuids": deleted,
+                **extra,
             }
         except Exception as e:
             logger.error(f"Failed to delete track: {e}")
@@ -1740,6 +1773,30 @@ class IPCBoardAPI(BoardAPI):
                 "message": "Failed to delete trace",
                 "errorDetails": str(e),
             }
+
+    @staticmethod
+    def _describe_live_item(item: Any) -> Dict[str, Any]:
+        """uuid, kind, net, layer and endpoints of a kipy track/arc/via."""
+        from kipy.board_types import ArcTrack, Via
+        from kipy.util.units import to_mm
+
+        out: Dict[str, Any] = {
+            "uuid": str(item.id.value),
+            "kind": (
+                "via" if isinstance(item, Via) else "arc" if isinstance(item, ArcTrack) else "track"
+            ),
+            "net": item.net.name if getattr(item, "net", None) else "",
+        }
+        try:
+            if isinstance(item, Via):
+                out["at"] = [round(to_mm(item.position.x), 4), round(to_mm(item.position.y), 4)]
+            else:
+                out["layer"] = ipc_layer_name(item.layer)
+                out["start"] = [round(to_mm(item.start.x), 4), round(to_mm(item.start.y), 4)]
+                out["end"] = [round(to_mm(item.end.x), 4), round(to_mm(item.end.y), 4)]
+        except Exception:
+            pass
+        return out
 
     def add_via(
         self,

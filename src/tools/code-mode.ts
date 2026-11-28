@@ -84,7 +84,10 @@ const EXECUTE_DESCRIPTION = [
   "- print() output comes back (trimmed to maxResultChars); assign result = ... (or end with an ",
   "expression) to return a value as JSON. Images from view operations are returned as images.\n",
   "- Board changes are saved once at the end (save:false keeps them in memory only) and ",
-  "automatically before operations that read the file (run_drc, exports, renders, reloads).\n",
+  "automatically before operations that read the file (run_drc, exports, renders, reloads). ",
+  "With save:false, run_drc, kicad-cli exports, fab_package and autoroute refuse to run on the ",
+  "stale file: pass saveFirst=True (save first) or allowStale=True (use the saved file).\n",
+  "- async:true (with notifyFile) runs the whole program in the background (see job_status).\n",
   "Example, route nets and collect failures:\n",
   "failed = {}\n",
   "for net in ['SDA', 'SCL', 'INT']:\n",
@@ -186,7 +189,10 @@ export function registerCodeModeTools(server: McpServer, callKicadScript: CallKi
       save: z
         .boolean()
         .optional()
-        .describe("Save board changes at the end (default true); false keeps them in memory"),
+        .describe(
+          "Save board changes at the end (default true); false keeps them in memory, and then " +
+            "operations that read the board file refuse unless given saveFirst or allowStale",
+        ),
       maxResultChars: z
         .number()
         .int()

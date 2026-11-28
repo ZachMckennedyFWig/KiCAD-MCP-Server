@@ -7,6 +7,11 @@
  * - background calls (`bg-<hex>`, src/background-calls.ts): any long tool
  *   called with async:true, or a call the HTTP transport deferred. Their result
  *   is the tool's own reply; there is nothing to apply.
+ *
+ * job_status can wait (waitSeconds) up to MAX_STATUS_WAIT_SECONDS, capped at the
+ * deferral threshold when one is set (HTTP: every call must answer before Executor's
+ * 30 s limit), and sends progress notifications while it waits when the request
+ * carries a progressToken. notifyFile (background-calls.ts) avoids waiting altogether.
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -14,8 +19,11 @@ import { z } from "zod";
 import {
   BACKGROUND_JOB_PREFIX,
   BackgroundCalls,
+  DEFAULT_PROGRESS_INTERVAL_MS,
   MAX_STATUS_WAIT_SECONDS,
+  statusWaitLimitSeconds,
 } from "../background-calls.js";
+import { ProgressReporter } from "../progress.js";
 import { formatKicadResult } from "./tool-response.js";
 
 const FINISHED = new Set(["succeeded", "failed", "cancelled"]);
@@ -28,17 +36,60 @@ function textReply(payload: Record<string, unknown>, isError = false) {
   };
 }
 
+export interface JobToolOptions {
+  /**
+   * The server's deferral threshold (KICAD_MCP_DEFER_AFTER_MS). When set, job_status waits
+   * at most this long (statusWaitLimitSeconds); default: the BackgroundCalls store's value.
+   */
+  deferAfterMs?: number;
+  /** How often job_status asks the worker about a Python job while waiting (default 2 s). */
+  pythonPollMs?: number;
+  /** Progress heartbeat interval while waiting for a background call (default 5 s). */
+  progressIntervalMs?: number;
+}
+
+/** Resolve after `ms`, or at once when `signal` aborts. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
 export function registerJobTools(
   server: McpServer,
   callKicadScript: Function,
   calls: BackgroundCalls = new BackgroundCalls(),
+  options: JobToolOptions = {},
 ) {
+  const deferAfterMs = options.deferAfterMs ?? calls.deferAfterMs;
+  const waitLimit = statusWaitLimitSeconds(deferAfterMs);
+  const pythonPollMs = options.pythonPollMs ?? PYTHON_POLL_MS;
+  const heartbeatMs = options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS;
+  const capRule =
+    deferAfterMs > 0
+      ? `This server answers every call within ${Math.round(deferAfterMs / 1000)} s ` +
+        "(KICAD_MCP_DEFER_AFTER_MS, set for HTTP clients such as Executor, which cancels " +
+        `calls after 30 s), so a longer wait is cut to ${waitLimit} s and the reply says so ` +
+        "(waitCapped)."
+      : `Use a wait your client allows (many stop a call after 60 s); over HTTP the wait is ` +
+        "capped at the deferral threshold (KICAD_MCP_DEFER_AFTER_MS).";
+
   server.tool(
     "job_status",
     "State of a background job: one started by a long tool called with async:true, a call that " +
       "was still running when the server answered with a jobId, or autoroute's own async job. " +
       `Pass waitSeconds (up to ${MAX_STATUS_WAIT_SECONDS}) to wait for it to finish before ` +
-      "answering, instead of polling in a tight loop. For a background call (jobId bg-...) the " +
+      `answering, instead of polling in a tight loop. ${capRule} With a progressToken on the ` +
+      "request, progress notifications (the job's fraction and message, or elapsed seconds) " +
+      "are sent while waiting. To avoid polling altogether, pass notifyFile to the tool that " +
+      "starts the job and wait for that file. For a background call (jobId bg-...) the " +
       "reply is {jobId, tool, state: running|succeeded|failed, elapsedSeconds, message} followed " +
       "by the tool's own reply once finished. For autoroute jobs: {jobId, kind, state: " +
       "queued|running|succeeded|failed|cancelled, progress 0..1, message, elapsedSeconds, " +
@@ -55,7 +106,8 @@ export function registerJobTools(
         .optional()
         .describe(
           `Wait up to this many seconds (max ${MAX_STATUS_WAIT_SECONDS}) for the job to finish ` +
-            "before answering (default 0: answer at once)",
+            "before answering (default 0: answer at once). When the server has a deferral " +
+            "threshold (HTTP), the wait is capped at it and the reply has waitCapped.",
         ),
       logLines: z.number().optional().describe("Log lines to include (default 20, 0 for none)"),
       includeResult: z
@@ -78,12 +130,44 @@ export function registerJobTools(
         .optional()
         .describe("Items kept per list in the summary view (default 10)"),
     },
-    async (args: any) => {
-      const waitMs =
-        Math.min(Math.max(Number(args.waitSeconds) || 0, 0), MAX_STATUS_WAIT_SECONDS) * 1000;
+    async (args: any, extra: any) => {
+      const requested = Math.min(
+        Math.max(Number(args.waitSeconds) || 0, 0),
+        MAX_STATUS_WAIT_SECONDS,
+      );
+      const waitSeconds = Math.min(requested, waitLimit);
+      const waitMs = waitSeconds * 1000;
+      const capped =
+        requested > waitSeconds
+          ? {
+              waitCapped: {
+                requestedSeconds: requested,
+                waitedUpToSeconds: waitSeconds,
+                reason:
+                  `Calls to this server must answer within ${Math.round(deferAfterMs / 1000)} s ` +
+                  "(KICAD_MCP_DEFER_AFTER_MS; Executor cancels calls after 30 s). Call " +
+                  "job_status again, or pass notifyFile to the tool that starts a job.",
+              },
+            }
+          : {};
+      const signal: AbortSignal | undefined = extra?.signal;
+      const progress = waitMs > 0 ? ProgressReporter.from(extra) : undefined;
+      const started = Date.now();
+      const deadline = started + waitMs;
+
       if (String(args.jobId).startsWith(BACKGROUND_JOB_PREFIX)) {
-        await calls.wait(args.jobId, waitMs);
-        const job = calls.get(args.jobId);
+        let job = calls.get(args.jobId);
+        // Wait in slices so progress heartbeats go out while the call runs.
+        while (job?.state === "running" && Date.now() < deadline && !signal?.aborted) {
+          const slice = progress ? Math.min(heartbeatMs, deadline - Date.now()) : waitMs;
+          await calls.wait(args.jobId, slice);
+          job = calls.get(args.jobId);
+          if (!progress) break;
+          if (job?.state === "running") {
+            const seconds = (Date.now() - job.startedAt) / 1000;
+            await progress.elapsed(seconds, `${job.tool} running for ${Math.round(seconds)} s`);
+          }
+        }
         if (!job) {
           return textReply(
             {
@@ -96,24 +180,40 @@ export function registerJobTools(
             true,
           );
         }
-        return calls.statusReply(job, args.includeResult !== false, {
-          detail: args.detail,
-          limit: args.limit,
-        });
+        return calls.statusReply(
+          job,
+          args.includeResult !== false,
+          { detail: args.detail, limit: args.limit },
+          capped,
+        );
       }
+
       // A Python job: poll its status until it finishes or the wait runs out.
       const pythonArgs = { ...args };
       delete pythonArgs.waitSeconds;
-      const deadline = Date.now() + waitMs;
       let result = await callKicadScript("job_status", pythonArgs);
+      const report = async () => {
+        if (!progress || result?.success === false) return;
+        const message = [result?.kind, result?.state, result?.message].filter(Boolean).join(": ");
+        if (typeof result?.progress === "number") {
+          await progress.fraction(result.progress, message);
+        } else {
+          await progress.elapsed(Number(result?.elapsedSeconds) || undefined, message);
+        }
+      };
       while (
         waitMs > 0 &&
         result?.success !== false &&
         !FINISHED.has(String(result?.state)) &&
-        Date.now() + PYTHON_POLL_MS <= deadline
+        Date.now() + pythonPollMs <= deadline &&
+        !signal?.aborted
       ) {
-        await new Promise((resolve) => setTimeout(resolve, PYTHON_POLL_MS));
+        await report();
+        await sleep(pythonPollMs, signal);
         result = await callKicadScript("job_status", pythonArgs);
+      }
+      if (result && typeof result === "object" && Object.keys(capped).length > 0) {
+        result = { ...result, ...capped };
       }
       return formatKicadResult(result);
     },
@@ -203,6 +303,12 @@ export function registerJobTools(
         .boolean()
         .optional()
         .describe("Apply even though the if_better evaluation rejected the result"),
+      dedupeTracks: z
+        .boolean()
+        .optional()
+        .describe(
+          "autoroute jobs: merge duplicate/collinear track fragments after writing (default true)",
+        ),
     },
     async (args: any) => {
       if (String(args.jobId).startsWith(BACKGROUND_JOB_PREFIX)) {

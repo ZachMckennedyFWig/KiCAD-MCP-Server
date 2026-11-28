@@ -86,7 +86,9 @@ for (const tool of [...tools].sort((a, b) => a.name.localeCompare(b.name))) {
     asyncProp &&
     String(asyncProp.description ?? "").includes("job_status returns this tool's reply")
   ) {
-    const { async: _bridgeOnly, ...rest } = entry.inputSchema.properties;
+    // notifyFile comes with it: such a call only becomes a job in the bridge. (A tool
+    // whose own async starts a Python job keeps notifyFile: the worker writes the file.)
+    const { async: _bridgeOnly, notifyFile: _bridgeNotify, ...rest } = entry.inputSchema.properties;
     entry.inputSchema = { ...entry.inputSchema, properties: rest };
     entry.description = entry.description.replace(/ Long-running \(can take minutes\):.*$/s, "");
   }

@@ -5,8 +5,8 @@
      in this file are preserved, so improving the wording here is safe. -->
 
 **Version:** 2.9.0
-**Tools registered on the server:** 334
-**Tools indexed for keyword discovery:** 334 in 30 categories
+**Tools registered on the server:** 342
+**Tools indexed for keyword discovery:** 342 in 30 categories
 **Last updated:** 2026-11-28
 
 ## How to read this document
@@ -517,7 +517,7 @@ _Source: `src/tools/board-edit.ts`_
 
 ---
 
-## board-placement.ts (11 tools)
+## board-placement.ts (13 tools)
 
 _Source: `src/tools/board-placement.ts`_
 
@@ -527,6 +527,8 @@ _Source: `src/tools/board-placement.ts`_
 | `place_supporting_parts`  | Place passives next to the IC pin they serve (BC_Player tools/place.py + fix_support.py).                                                              | `placement`    |
 | `resolve_overlaps`        | Resolve courtyard overlaps (BC_Player tools/resolve_overlaps.py): for each overlapping pair on the same side, the smaller movable part (not...         | `placement`    |
 | `check_support_proximity` | Audit: decoupling caps, charge-pump/bootstrap (flying) caps and other support parts that are too far from the IC pin they serve.                       | `placement`    |
+| `decap_coverage`          | Read-only audit per IC supply pin: the nearest capacitor on the same net (one pad on the net, the other on ground) and its distance, worst first...    | `placement`    |
+| `restore_region`          | Put a region back the way a reference board copy has it, in one step (what move_components + merge_routes from a pre-resize copy did by hand):...      | `placement`    |
 | `find_free_space`         | Nearest spot for a width x height rectangle that clears every courtyard on the chosen side by clearanceMm and lies inside zone (or the board outline). | `placement`    |
 | `footprint_orientation`   | Which way a connector's mouth / cable entry, a switch's actuator or a jack's opening faces, now and at rotation 0, inferred from the footprint...      | `placement`    |
 | `check_mechanical`        | Mechanical placement checks.                                                                                                                           | `placement`    |
@@ -550,17 +552,21 @@ _Source: `src/tools/board-query.ts`_
 
 ---
 
-## board-repair.ts (5 tools)
+## board-repair.ts (9 tools)
 
 _Source: `src/tools/board-repair.ts`_
 
-| Tool                      | Description                                                                                                                                         | Discovery      |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
-| `drop_plane_vias`         | Connect leftover plane-net gaps to their plane: for each pad or track end, search a spiral (up to maxDistanceMm) for a via spot that keeps...       | `board_repair` |
-| `merge_close_vias`        | Collapse same-net via pairs whose drills are closer than hole-to-hole spacing: keep the locked (else better-connected) via, move the other via's... | `board_repair` |
-| `merge_routes`            | Copy the routing of a region from a routed copy of this board (e.g.                                                                                 | `board_repair` |
-| `escape_audit`            | Read-only, run before (and between) routing passes: for each power/GND pin of a fine-pitch part, is there still a way out?                          | `board_repair` |
-| `check_decap_orientation` | Read-only: for each pair of adjacent IC pins (one on a supply/ground net) that a nearby 2-pin capacitor connects, flag caps lying along the pin...  | `board_repair` |
+| Tool                      | Description                                                                                                                                           | Discovery      |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| `drop_plane_vias`         | Connect leftover plane-net gaps to their plane: for each pad or track end, search a spiral (up to maxDistanceMm) for a via spot that keeps...         | `board_repair` |
+| `merge_close_vias`        | Collapse same-net via pairs whose drills are closer than hole-to-hole spacing: keep the locked (else better-connected) via, move the other via's...   | `board_repair` |
+| `merge_routes`            | Copy the routing of a region from a routed copy of this board (e.g.                                                                                   | `board_repair` |
+| `dedupe_tracks`           | Merge the debris a Freerouting import leaves: exact duplicate and overlapping collinear track fragments of one net on one layer (e.g.                 | `board_repair` |
+| `widen_tracks`            | Widen the straight track segments of some nets toward targetWidth wherever clearance allows.                                                          | `board_repair` |
+| `detour_report`           | Read-only: per net, routed copper length (tracks and arcs on every layer) against the minimum spanning tree of its pad centres, worst ratio first,... | `board_repair` |
+| `fix_duplicate_uuids`     | Give a fresh UUID to every item that shares its UUID with another (a footprint cloned with pcbnew FOOTPRINT(src) keeps the source's UUIDs for...      | `board_repair` |
+| `escape_audit`            | Read-only, run before (and between) routing passes: for each power/GND pin of a fine-pitch part, is there still a way out?                            | `board_repair` |
+| `check_decap_orientation` | Read-only: for each pair of adjacent IC pins (one on a supply/ground net) that a nearby 2-pin capacitor connects, flag caps lying along the pin...    | `board_repair` |
 
 ---
 
@@ -664,7 +670,7 @@ _Source: `src/tools/jobs.ts`_
 
 ---
 
-## parts-workflows.ts (5 tools)
+## parts-workflows.ts (7 tools)
 
 _Source: `src/tools/parts-workflows.ts`_
 
@@ -673,6 +679,8 @@ _Source: `src/tools/parts-workflows.ts`_
 | `assign_lcsc`           | (no description in source) | `jlcpcb`    |
 | `suggest_divider`       | (no description in source) | `jlcpcb`    |
 | `import_lcsc_footprint` | (no description in source) | `footprint` |
+| `check_3d_models`       | (no description in source) | `footprint` |
+| `attach_lcsc_models`    | (no description in source) | `footprint` |
 | `datasheet_find`        | (no description in source) | `jlcpcb`    |
 | `datasheet_page`        | (no description in source) | `jlcpcb`    |
 
@@ -745,9 +753,9 @@ _Source: `src/tools/toolboxes.ts`_
 | `ui.ts`                    | KiCad UI and Backend                   | 3       |
 | `router.ts`                | Tool Discovery                         | 3       |
 | `board-edit.ts`            | board-edit.ts                          | 13      |
-| `board-placement.ts`       | board-placement.ts                     | 11      |
+| `board-placement.ts`       | board-placement.ts                     | 13      |
 | `board-query.ts`           | board-query.ts                         | 4       |
-| `board-repair.ts`          | board-repair.ts                        | 5       |
+| `board-repair.ts`          | board-repair.ts                        | 9       |
 | `board-setup.ts`           | board-setup.ts                         | 4       |
 | `code-mode.ts`             | code-mode.ts                           | 2       |
 | `digikey-api.ts`           | digikey-api.ts                         | 3       |
@@ -755,15 +763,15 @@ _Source: `src/tools/toolboxes.ts`_
 | `finishing.ts`             | finishing.ts                           | 5       |
 | `gui-driver.ts`            | gui-driver.ts                          | 11      |
 | `jobs.ts`                  | jobs.ts                                | 4       |
-| `parts-workflows.ts`       | parts-workflows.ts                     | 5       |
+| `parts-workflows.ts`       | parts-workflows.ts                     | 7       |
 | `routing-workflows.ts`     | routing-workflows.ts                   | 7       |
 | `schematic-design-file.ts` | schematic-design-file.ts               | 1       |
 | `toolboxes.ts`             | toolboxes.ts                           | 3       |
-| **Total**                  |                                        | **334** |
+| **Total**                  |                                        | **342** |
 
 ## Summary by discovery category
 
-These are the categories `search_tools` searches. They cover 334 of the 334 registered tools.
+These are the categories `search_tools` searches. They cover 342 of the 342 registered tools.
 
 | Category                   | Tools indexed |
 | -------------------------- | ------------- |
@@ -779,17 +787,17 @@ These are the categories `search_tools` searches. They cover 334 of the 334 regi
 | `schematic_layout`         | 13            |
 | `schematic_batch`          | 8             |
 | `routing`                  | 20            |
-| `board_repair`             | 5             |
+| `board_repair`             | 9             |
 | `inspection`               | 4             |
 | `finishing`                | 5             |
 | `autoroute`                | 4             |
 | `routing_workflows`        | 7             |
-| `placement`                | 7             |
+| `placement`                | 9             |
 | `panelization`             | 2             |
 | `jobs`                     | 4             |
 | `variants`                 | 5             |
 | `validation`               | 2             |
-| `footprint`                | 6             |
+| `footprint`                | 8             |
 | `import`                   | 2             |
 | `jlcpcb`                   | 13            |
 | `parts-registry`           | 3             |
@@ -797,6 +805,6 @@ These are the categories `search_tools` searches. They cover 334 of the 334 regi
 | `gui-driver`               | 11            |
 | `snapshots`                | 5             |
 | `code_mode`                | 2             |
-| **Indexed total**          | **334**       |
+| **Indexed total**          | **342**       |
 | Registered but not indexed | 0             |
-| **Registered total**       | **334**       |
+| **Registered total**       | **342**       |

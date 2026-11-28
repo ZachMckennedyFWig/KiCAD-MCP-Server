@@ -18,10 +18,12 @@ Ported from BC_Player ``tools/panelize.py`` (that script panelized one combined 
 file with hard-coded tab spots).
 """
 
+import fnmatch
 import json
 import logging
 import math
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -211,6 +213,133 @@ def seam_from_line(
     return {"axis": axis, "c0": below, "c1": above, "s0": s0, "s1": s1}
 
 
+def _material_slice(contours: List[Tuple[g.Polygon, List[g.Polygon]]], axis: str, at: float):
+    """Intervals of a horizontal (axis h: the line y = at) or vertical line that lie inside
+    the board material (even-odd over every outline and hole)."""
+    xs = []
+    for o, hs in contours:
+        for poly in [o] + list(hs):
+            n = len(poly)
+            for k in range(n):
+                p, q = poly[k], poly[(k + 1) % n]
+                if axis == "h":
+                    (a, ca), (b, cb) = (p[0], p[1]), (q[0], q[1])
+                else:
+                    (a, ca), (b, cb) = (p[1], p[0]), (q[1], q[0])
+                if (ca <= at) != (cb <= at):
+                    xs.append(a + (at - ca) * (b - a) / (cb - ca))
+    xs.sort()
+    return [(xs[i], xs[i + 1]) for i in range(0, len(xs) - 1, 2) if xs[i + 1] - xs[i] > EDGE_TOL]
+
+
+def _inside_material(contours, pt: Tuple[float, float]) -> bool:
+    return any(
+        g.point_in_polygon(pt, o) and not any(g.point_in_polygon(pt, h) for h in hs)
+        for o, hs in contours
+    )
+
+
+def _facing_edges(contours, probe: float = 0.05) -> List[Tuple[str, float, float, float, int]]:
+    """Axis-aligned outline edges with the side the board material is on:
+    ``(axis, coordinate, lo, hi, side)``; side -1 = material at the smaller coordinate
+    (the bottom/right edge of a board facing +y/+x), +1 = at the larger."""
+    out = []
+    for o, hs in contours:
+        for poly in [o] + list(hs):
+            n = len(poly)
+            for k in range(n):
+                p, q = poly[k], poly[(k + 1) % n]
+                if abs(p[1] - q[1]) <= EDGE_TOL and abs(p[0] - q[0]) > EDGE_TOL:
+                    axis, c, lo, hi = "h", (p[1] + q[1]) / 2, min(p[0], q[0]), max(p[0], q[0])
+                    mid = (lo + hi) / 2
+                    neg = _inside_material(contours, (mid, c - probe))
+                    pos = _inside_material(contours, (mid, c + probe))
+                elif abs(p[0] - q[0]) <= EDGE_TOL and abs(p[1] - q[1]) > EDGE_TOL:
+                    axis, c, lo, hi = "v", (p[0] + q[0]) / 2, min(p[1], q[1]), max(p[1], q[1])
+                    mid = (lo + hi) / 2
+                    neg = _inside_material(contours, (c - probe, mid))
+                    pos = _inside_material(contours, (c + probe, mid))
+                else:
+                    continue
+                if neg != pos:
+                    out.append((axis, c, lo, hi, -1 if neg else 1))
+    return out
+
+
+def seams_in_outline(
+    contours: List[Tuple[g.Polygon, List[g.Polygon]]], max_gap: float = 10.0, min_len: float = 1.0
+) -> List[Dict[str, Any]]:
+    """Seams of a panel whose boards may already be joined into one Edge.Cuts contour.
+
+    A seam is a pair of parallel outline edges that face each other across an empty gap
+    of at most ``max_gap`` (a board's bottom edge and the next board's top edge), found
+    in the contour itself rather than between separate outlines, so tabs that join the
+    boards do not hide it. The existing tabs (material across the gap's centre line
+    between the edge pieces) are listed in ``bridges``.
+    """
+    groups: Dict[Tuple[str, int, float], List[pg.Interval]] = {}
+    for axis, c, lo, hi, side in _facing_edges(contours):
+        key = (axis, side, round(c, 2))
+        groups.setdefault(key, []).append((lo, hi))
+    seams = []
+    for (axis, side, c0), lows in sorted(groups.items()):
+        if side != -1:
+            continue
+        lows = pg.merge_intervals(lows)
+        highs = sorted(
+            (c1, pg.merge_intervals(iv))
+            for (ax, sd, c1), iv in groups.items()
+            if ax == axis and sd == 1 and EDGE_TOL < c1 - c0 <= max_gap + EDGE_TOL
+        )
+        claimed: List[pg.Interval] = []  # x ranges already paired with a nearer edge
+        for c1, his in highs:
+            overlap = pg.subtract_intervals(pg.intersect_intervals(lows, his), claimed)
+            mid = (c0 + c1) / 2
+            gaps = []
+            for a, b in overlap:
+                m = (a + b) / 2
+                pt = (m, mid) if axis == "h" else (mid, m)
+                if not _inside_material(contours, pt):
+                    gaps.append((a, b))
+            if not gaps or sum(b - a for a, b in gaps) < min_len:
+                continue
+            claimed += gaps
+            seam: Dict[str, Any] = {
+                "axis": axis,
+                "c0": c0,
+                "c1": c1,
+                "s0": min(a for a, _ in gaps),
+                "s1": max(b for _, b in gaps),
+            }
+            seam["bridges"] = seam_bridges(seam, contours)
+            seams.append(seam)
+    # The slot between two neighbouring tabs of a seam looks like a short seam across it
+    # (the tabs' facing sides); it is part of that seam's gap, not a seam of its own.
+    t = EDGE_TOL * 5
+    return [
+        s
+        for s in seams
+        if not any(
+            o["axis"] != s["axis"]
+            and o["c0"] - t <= s["s0"]
+            and s["s1"] <= o["c1"] + t
+            and o["s0"] - t <= s["c0"]
+            and s["c1"] <= o["s1"] + t
+            for o in seams
+        )
+    ]
+
+
+def seam_bridges(seam: Dict[str, Any], contours) -> List[pg.Interval]:
+    """Existing tabs across a seam: material on the gap's centre line within the span."""
+    mid = (seam["c0"] + seam["c1"]) / 2
+    return [
+        (max(a, seam["s0"]), min(b, seam["s1"]))
+        for a, b in _material_slice(contours, seam["axis"], mid)
+        if b > seam["s0"] + EDGE_TOL and a < seam["s1"] - EDGE_TOL
+    ]
+
+
 def edge_intervals(seam: Dict[str, Any], pieces: List[g.Polygon], which: str) -> List[pg.Interval]:
     c = seam[which]
     out = []
@@ -254,6 +383,7 @@ def seam_blockers(
                 "label": ob["label"],
                 "kind": ob["kind"],
                 "interval": (along[0] - lateral, along[1] + lateral),
+                **{k: ob[k] for k in ("uuid", "net", "at") if ob.get(k)},
             }
         )
     return out
@@ -265,19 +395,27 @@ def analyze_seam(
     obstacles: List[Dict[str, Any]],
     opts: Dict[str, Any],
 ) -> Dict[str, Any]:
+    """Free spans and suggested tabs along one seam.
+
+    Obstacles flagged ``ignored`` (copper of ``ignoreNets``) do not block; the ones a
+    suggested tab would hit are listed in ``wouldRemove``. The seam's ``bridges`` (tabs a
+    joined panel already has) count as edge on both sides and are reported in
+    ``existingTabs`` with what blocks them.
+    """
     tab_w = opts["tabWidthMm"]
     hole_d = opts["holeDiameterMm"]
-    blockers = seam_blockers(
-        seam,
-        obstacles,
+    args = (
         opts["courtyardClearanceMm"],
         hole_d + opts["copperClearanceMm"],
         opts["copperClearanceMm"],
     )
+    blockers = seam_blockers(seam, [o for o in obstacles if not o.get("ignored")], *args)
+    ignored = seam_blockers(seam, [o for o in obstacles if o.get("ignored")], *args)
+    bridges = list(seam.get("bridges") or [])
     res = pg.free_spans(
         (seam["s0"], seam["s1"]),
-        edge_intervals(seam, pieces, "c0"),
-        edge_intervals(seam, pieces, "c1"),
+        pg.merge_intervals(edge_intervals(seam, pieces, "c0") + bridges),
+        pg.merge_intervals(edge_intervals(seam, pieces, "c1") + bridges),
         blockers,
         tab_w,
     )
@@ -295,7 +433,7 @@ def analyze_seam(
         ),
         key=lambda e: (e["fromMm"], e["item"]),
     )
-    return {
+    out = {
         "seam": {
             "axis": "horizontal" if seam["axis"] == "h" else "vertical",
             "edges": [_r(seam["c0"]), _r(seam["c1"])],
@@ -310,18 +448,110 @@ def analyze_seam(
         "blockers": blk,
         "edgeCoverageMm": _r(sum(b - a for a, b in res["edgeSpans"]), 2),
     }
+    if bridges:
+        existing = []
+        for a, b in bridges:
+            hit = sorted(
+                {x["label"] for x in blockers if x["interval"][0] < b and x["interval"][1] > a}
+            )
+            existing.append(
+                {
+                    "fromMm": _r(a, 2),
+                    "toMm": _r(b, 2),
+                    "centreMm": _r((a + b) / 2, 2),
+                    "widthMm": _r(b - a, 2),
+                    "clear": not hit,
+                    **({"blockedBy": hit} if hit else {}),
+                }
+            )
+        out["existingTabs"] = existing
+    if ignored:
+        half = tab_w / 2
+        remove: Dict[str, Dict[str, Any]] = {}
+        for b in ignored:
+            near = [t for t in tabs if b["interval"][0] < t + half and b["interval"][1] > t - half]
+            if not near:
+                continue
+            key = b.get("uuid") or b["label"]
+            entry = remove.setdefault(
+                key,
+                {
+                    "item": b["label"],
+                    **({"uuid": b["uuid"]} if b.get("uuid") else {}),
+                    **({"net": b["net"]} if b.get("net") else {}),
+                    **({"at": b["at"]} if b.get("at") else {}),
+                    "tabs": [],
+                },
+            )
+            entry["tabs"] = sorted(set(entry["tabs"]) | set(near))
+        out["wouldRemove"] = sorted(remove.values(), key=lambda e: (e["tabs"][0], e["item"]))
+    return out
 
 
-def board_obstacles(board: Any) -> List[Dict[str, Any]]:
+MOUSE_BITE_NAMES = ("mousebite", "mouse_bite", "mouse-bite", "mouse bite")
+
+
+def is_mouse_bite(part: Dict[str, Any]) -> bool:
+    """A panel's own mouse-bite footprint: an MB* reference, a MouseBite footprint name,
+    or a courtyard-less, BOM-excluded footprint of nothing but small NPTH holes."""
+    if pg.ref_prefix(part["ref"]) == "MB":
+        return True
+    name = (part.get("fpName") or "").lower()
+    if any(k in name for k in MOUSE_BITE_NAMES):
+        return True
+    pads = part["pads"]
+    return (
+        len(pads) >= 2
+        and all(p["npth"] and max(p["w"], p["h"]) <= 1.0 for p in pads)
+        and part.get("basis") != "courtyard"
+        and pb.excluded_from_bom(part)
+    )
+
+
+def net_ignored(net: str, patterns: List[str]) -> bool:
+    """``net`` matches one of ``patterns`` (exact, leaf name, fnmatch wildcards), also with
+    the ``B<n>_`` prefix panelize gives a later board's colliding nets."""
+    if not net or not patterns:
+        return False
+    names = {net, net.rsplit("/", 1)[-1]}
+    m = re.match(r"^B\d+_(.+)$", net)
+    if m:
+        names |= {m.group(1), m.group(1).rsplit("/", 1)[-1]}
+    return any(fnmatch.fnmatchcase(n, p) for n in names for p in patterns)
+
+
+def board_obstacles(
+    board: Any, ignore_nets: Optional[List[str]] = None, stats: Optional[Dict[str, int]] = None
+) -> List[Dict[str, Any]]:
+    """Courtyards, pads and tracks/vias as tab obstacles. The panel's own mouse-bite
+    footprints are skipped (they sit in the tabs); tracks and vias of ``ignore_nets`` are
+    kept but flagged ``ignored`` (they can be removed; pads cannot)."""
     obs = []
+    skipped = 0
     for p in pb.read_parts(board):
+        if is_mouse_bite(p):
+            skipped += 1
+            continue
         obs.append({"label": f"{p['ref']} courtyard", "kind": "courtyard", "bbox": p["shape"].bbox})
         for pad in p["pads"]:
             kind = "hole" if pad["npth"] else "copper"
             obs.append({"label": f"{p['ref']}.{pad['num']}", "kind": kind, "bbox": pad["bbox"]})
     for it in pb.copper_items(board):
-        obs.append({"label": f"{it['kind']} {it['net'] or '(no net)'}", "kind": "copper",
-                    "bbox": pb.item_bbox(it)})  # fmt: skip
+        ob: Dict[str, Any] = {
+            "label": f"{it['kind']} {it['net'] or '(no net)'}",
+            "kind": "copper",
+            "bbox": pb.item_bbox(it),
+        }
+        if ignore_nets and net_ignored(it["net"], ignore_nets):
+            ob.update(
+                ignored=True,
+                uuid=pb.uuid(it["obj"]),
+                net=it["net"],
+                at=[_r(it["a"][0]), _r(it["a"][1])],
+            )
+        obs.append(ob)
+    if stats is not None:
+        stats["mouseBitesIgnored"] = skipped
     return obs
 
 
@@ -944,21 +1174,38 @@ class PanelCommands:
                 board = self._board()
                 if not board:
                     return _fail("No board is loaded; pass boards or panelPath")
-            pieces = [o for o, _ in pb.outline(board)]
+            contours = pb.outline(board)
+            outers = [o for o, _ in contours]
+            # Edges include the holes: on a joined panel the slot between two tabs is a
+            # hole of the contour, and its long sides are the boards' facing edges.
+            pieces = outers + [h for _, hs in contours for h in hs]
             if params.get("seam"):
-                seams = [seam_from_line(params["seam"], pieces, params.get("gapMm"))]
+                seam = seam_from_line(params["seam"], pieces, params.get("gapMm"))
+                seam["bridges"] = seam_bridges(seam, contours)
+                seams, source = [seam], "given"
             else:
-                seams = seams_between(pieces, opts["maxSeamGapMm"], opts["tabWidthMm"])
+                seams = seams_in_outline(contours, opts["maxSeamGapMm"], opts["tabWidthMm"])
+                source = "outline"
+                if not seams:
+                    seams = seams_between(outers, opts["maxSeamGapMm"], opts["tabWidthMm"])
+                    source = "outlineBoxes"
                 if not seams:
                     return _fail(
-                        "No seam found between separate board outlines; pass seam {x1,y1,x2,y2}"
+                        "No seam found: no facing outline edges at most "
+                        f"{opts['maxSeamGapMm']} mm apart; pass seam {{x1,y1,x2,y2}}"
                     )
-            obstacles = board_obstacles(board)
+            ignore = params.get("ignoreNets") or []
+            if isinstance(ignore, str):
+                ignore = [s.strip() for s in ignore.split(",") if s.strip()]
+            stats: Dict[str, int] = {}
+            obstacles = board_obstacles(board, [str(n) for n in ignore], stats)
             limit = resolve_limit(params)
             reports = []
             for seam in seams:
                 rep = analyze_seam(seam, pieces, obstacles, opts)
                 rep.update(summarize_items(rep.pop("blockers"), limit, "blockers"))
+                if "wouldRemove" in rep:
+                    rep.update(summarize_items(rep.pop("wouldRemove"), limit, "wouldRemove"))
                 reports.append(rep)
         except ValueError as exc:
             return _fail(str(exc))
@@ -966,9 +1213,25 @@ class PanelCommands:
             if tmpdir:
                 shutil.rmtree(tmpdir, ignore_errors=True)
         total = sum(len(r["spans"]) for r in reports)
-        return {
+        existing = [t for r in reports for t in r.get("existingTabs", [])]
+        remove = sum(r.get("wouldRemoveCount", 0) for r in reports)
+        msg = (
+            f"{len(reports)} seam(s): {total} span(s) where a {opts['tabWidthMm']} mm tab fits; "
+            "suggested tab centres in each seam's 'tabs'"
+        )
+        if existing:
+            clear = sum(1 for t in existing if t["clear"])
+            msg += f"; {len(existing)} existing tab(s), {clear} clear"
+        if ignore:
+            msg += (
+                f"; {remove} {'/'.join(ignore)} track/via item(s) to remove for the suggested tabs"
+            )
+        reply: Dict[str, Any] = {
             "success": True,
-            "message": f"{len(reports)} seam(s): {total} span(s) where a "
-            f"{opts['tabWidthMm']} mm tab fits; suggested tab centres in each seam's 'tabs'",
+            "message": msg,
+            "seamSource": source,
             "seams": reports,
         }
+        if stats.get("mouseBitesIgnored"):
+            reply["mouseBitesIgnored"] = stats["mouseBitesIgnored"]
+        return reply

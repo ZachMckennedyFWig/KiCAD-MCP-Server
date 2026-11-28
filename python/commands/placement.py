@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import pcbnew
 from commands import placement_board as pb
 from commands import placement_geom as pg
+from commands import schematic_pin_roles as pin_roles
 from utils import mcp_project_settings
 from utils import poly2d as g
 from utils.summarize import group_counts, resolve_limit, summarize_items
@@ -153,6 +154,7 @@ class CopperIndex:
 class PlacementCommands:
     def __init__(self, board_provider: Callable[[], Any]):
         self._board = board_provider
+        self._pin_source = "none"
 
     # ------------------------------------------------------------ helpers
 
@@ -197,17 +199,57 @@ class PlacementCommands:
             opts["ground_nets"] = tuple(params["groundNets"])
         return opts
 
+    def _read_parts(self, params: Dict[str, Any], with_shape: bool = True) -> List[Dict[str, Any]]:
+        """The board's parts with pad pin types / names (board pads, else the schematic)."""
+        parts = pb.read_parts(self.board, with_shape=with_shape)
+        self._pin_source = "none"
+        if params.get("useSchematic", True):
+            try:
+                self._pin_source = pin_roles.annotate_parts(parts, pb.board_file(self.board))
+            except Exception:
+                logger.warning("pin roles unavailable", exc_info=True)
+        return parts
+
+    @staticmethod
+    def _copy_pin_roles(src: Dict[str, Dict[str, Any]], parts: List[Dict[str, Any]]) -> None:
+        """Carry the pin types / names read at the start of a run onto a fresh read."""
+        for p in parts:
+            old = {pad["num"]: pad for pad in (src.get(p["ref"]) or {}).get("pads", [])}
+            for pad in p["pads"]:
+                o = old.get(pad["num"])
+                if o is not None:
+                    pad["pinType"] = o.get("pinType", "")
+                    pad["pinName"] = o.get("pinName", "")
+
+    @staticmethod
+    def _owner_opts(params: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "respect_current": bool(params.get("respectCurrentOwner", True)),
+            "owner_radius_mm": _num(params, "ownerRadiusMm", None),
+        }
+
+    def _owners(
+        self, params: Dict[str, Any], links: List[Dict[str, Any]], by_ref: Dict[str, Any]
+    ) -> Dict[str, Dict[str, Any]]:
+        max_decap = _float(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
+        max_local = _num(params, "maxSupportDistanceMm", None)
+        return pg.assign_owners(links, by_ref, max_decap, max_local, **self._owner_opts(params))
+
     def _audit(
         self,
         params: Dict[str, Any],
         parts: Sequence[Dict[str, Any]],
         refs: Optional[Sequence[str]] = None,
         limit: Optional[int] = 10,
+        owners: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         max_decap = _float(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
         max_local = _num(params, "maxSupportDistanceMm", None)
         kinds = params.get("kinds") or ("decoupling", "flying")
-        res = pg.audit_support(parts, max_decap, max_local, refs, kinds, **self._audit_opts(params))
+        res = pg.audit_support(
+            parts, max_decap, max_local, refs, kinds, owners=owners,
+            **self._owner_opts(params), **self._audit_opts(params),
+        )  # fmt: skip
         far = res["tooFar"]
         out = {
             "checked": len(res["checked"]),
@@ -243,7 +285,7 @@ class PlacementCommands:
         err = self._no_board()
         if err:
             return err
-        parts = pb.read_parts(self.board, with_shape=False)
+        parts = self._read_parts(params, with_shape=False)
         refs = None
         if params.get("refs"):
             refs, missing = match_refs(params["refs"], [p["ref"] for p in parts])
@@ -263,7 +305,66 @@ class PlacementCommands:
                 else f"All {audit['checked']} support part(s) are within the limit"
             ),
             **audit,
+            "pinRoles": self._pin_source,
         }
+
+    # ================================================================ decap_coverage
+
+    def decap_coverage(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Per IC supply pin: the nearest same-net capacitor and its distance, worst first."""
+        err = self._no_board()
+        if err:
+            return err
+        parts = self._read_parts(params, with_shape=False)
+        refs = None
+        if params.get("refs"):
+            refs, missing = match_refs(params["refs"], [p["ref"] for p in parts])
+            if missing:
+                return _fail(f"Footprint(s) not found: {', '.join(missing)}")
+        try:
+            limit_mm = _float(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
+            opts: Dict[str, Any] = {}
+            if params.get("icPrefixes"):
+                opts["ic_prefixes"] = tuple(params["icPrefixes"])
+            if params.get("capPrefixes"):
+                opts["cap_prefixes"] = tuple(params["capPrefixes"])
+            if params.get("groundNets"):
+                opts["ground_nets"] = tuple(params["groundNets"])
+            rows = pg.decap_coverage(parts, refs=refs, **opts)
+        except (TypeError, ValueError) as exc:
+            return _fail(f"Bad parameter: {exc}")
+        uncovered = [r for r in rows if r["distanceMm"] is None or r["distanceMm"] > limit_mm]
+        n_pins = len(rows)
+        if params.get("onlyUncovered"):
+            rows = uncovered
+        notes = []
+        no_cap = sum(1 for r in uncovered if r["cap"] is None)
+        borrowed = sum(1 for r in uncovered if r.get("capNearerTo"))
+        if no_cap:
+            notes.append(f"{no_cap} with no capacitor on their net")
+        if borrowed:
+            notes.append(f"{borrowed} whose nearest cap sits nearer another IC")
+        if uncovered:
+            msg = f"{len(uncovered)} supply pin(s) have no same-net capacitor within {limit_mm} mm"
+            msg += f" ({'; '.join(notes)})" if notes else ""
+        else:
+            msg = f"Every supply pin has a same-net capacitor within {limit_mm} mm"
+        out: Dict[str, Any] = {
+            "success": True,
+            "message": msg,
+            "maxDecapDistanceMm": limit_mm,
+            "supplyPins": n_pins,
+            "uncoveredCount": len(uncovered),
+            "uncoveredByIc": group_counts(uncovered, lambda r: r["ic"]),
+            "pinRoles": self._pin_source,
+        }
+        out.update(summarize_items(rows, resolve_limit(params), "pins"))
+        if self._pin_source == "none":
+            out["hint"] = (
+                "No pin types or names on the board pads and no schematic found next to the "
+                "board: supply pins were guessed from power-like net names"
+            )
+        return out
 
     # ================================================================ find_free_space
 
@@ -588,7 +689,7 @@ class PlacementCommands:
             region = parse_region(params.get("region"))
         except (TypeError, ValueError) as exc:
             return _fail(f"Bad parameter: {exc}")
-        parts = pb.read_parts(self.board)
+        parts = self._read_parts(params)
         by_ref = {p["ref"]: p for p in parts}
         all_refs = list(by_ref)
         if params.get("refs"):
@@ -620,7 +721,9 @@ class PlacementCommands:
         outlines = [o for o, _ in pb.outline(self.board)]
         area = [region] if region and params.get("stayInRegion", True) else None
         idx = {s: self._index(parts, s) for s in ("F", "B")}
-        links = {link["ref"]: link for link in pg.support_links(parts, **self._audit_opts(params))}
+        link_list = pg.support_links(parts, **self._audit_opts(params))
+        links = {link["ref"]: link for link in link_list}
+        owners = self._owners(params, link_list, by_ref)  # before anything moves
         max_decap = _float(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
         max_local = _float(params, "maxSupportDistanceMm", 2 * max_decap)
         offsets = pg.spiral_offsets(step, max_move)
@@ -654,7 +757,7 @@ class PlacementCommands:
                     spot = self._free_spot(
                         by_ref[mover], idx, offsets, clearance, outlines, area,
                         mover in overhang_ok, links.get(mover), by_ref, max_decap, max_local,
-                        copper,
+                        copper, (owners.get(mover) or {}).get("ic"),
                     )  # fmt: skip
                     if spot is None:
                         unresolved[pair] = (
@@ -700,7 +803,7 @@ class PlacementCommands:
         limit = resolve_limit(params)
         audit_refs = [m["ref"] for m in moves]
         audit = (
-            self._audit(params, list(by_ref.values()), audit_refs, limit)
+            self._audit(params, list(by_ref.values()), audit_refs, limit, owners)
             if audit_refs
             else {"checked": 0, "tooFarCount": 0, "tooFar": []}
         )
@@ -723,7 +826,7 @@ class PlacementCommands:
 
     def _free_spot(
         self, part, idx, offsets, clearance, outlines, area, may_overhang, link, by_ref,
-        max_decap, max_local, copper=None,
+        max_decap, max_local, copper=None, owner=None,
     ):  # fmt: skip
         x0, y0 = part["x"], part["y"]
         shape = part["shape"]
@@ -755,7 +858,7 @@ class PlacementCommands:
             moved_link = dict(
                 link, pads={n: (q[0] + dx, q[1] + dy) for n, q in link["pads"].items()}
             )
-            m = pg.measure_link(moved_link, by_ref)
+            m = pg.measure_link(moved_link, by_ref, owner)
             if m is None or m["distanceMm"] <= limit:
                 return spot
             if fallback is None:
@@ -796,49 +899,96 @@ class PlacementCommands:
         area, aerr = self._area(params)
         if aerr:
             return _fail(aerr)
-        parts = pb.read_parts(self.board)
+        parts = self._read_parts(params)
         by_ref = {p["ref"]: p for p in parts}
         if ic_ref not in by_ref:
             return _fail(f"IC {ic_ref} not found")
         ic = by_ref[ic_ref]
         opts = self._audit_opts(params)
-        links = {link["ref"]: link for link in pg.support_links(parts, **opts)}
+        link_list = pg.support_links(parts, **opts)
+        links = {link["ref"]: link for link in link_list}
         refs_param = params.get("refs", "auto")
         max_decap = _float(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
+        max_local = _float(params, "maxSupportDistanceMm", 2 * max_decap)
+        respect = bool(params.get("respectCurrentOwner", True))
+        pin_param = params.get("pin")
+        anchor_pin = None
+        if pin_param is not None and str(pin_param) != "":
+            anchor_pin = next((p for p in ic["pads"] if p["num"] == str(pin_param)), None)
+            if anchor_pin is None:
+                return _fail(f"{ic_ref} has no pin {pin_param}")
+            if not pg.is_connected_net(anchor_pin["net"]):
+                return _fail(f"{ic_ref} pin {pin_param} is not connected to a net")
+        # Ownership at call time (where the designer put the parts), before anything moves.
+        owners = self._owners(params, link_list, by_ref)
+
+        def limit_of(link: Dict[str, Any]) -> float:
+            return max_local if link["kind"] == "local" else max_decap
+
+        skipped: List[Dict[str, Any]] = []
         if refs_param == "auto" or refs_param is None:
             chosen = []
-            net_ics: Dict[str, int] = {}
-            for link in links.values():
-                net_ics[link["net"]] = len(link["candidates"])
-            for ref, link in sorted(links.items()):
+            for ref, link in sorted(links.items(), key=lambda kv: _natural(kv[0])):
                 if ic_ref not in link["candidates"]:
                     continue
                 if params.get("kinds") and link["kind"] not in params["kinds"]:
                     continue
-                owner = max(
-                    link["candidates"],
-                    key=lambda c: pg.owner_key(
-                        link, by_ref[c], by_ref[ref]["sheet"], net_ics.get(link["net"], 1)
-                    ),
-                )
-                if owner != ic_ref:
+                if anchor_pin is not None and anchor_pin["net"] not in link["nets"]:
+                    continue
+                if (owners.get(ref) or {}).get("ic") != ic_ref:
                     continue
                 if params.get("onlyFar", True):
                     m = pg.measure_link(link, by_ref, ic_ref)
-                    limit = max_decap if link["kind"] != "local" else 2 * max_decap
-                    if m and m["distanceMm"] <= limit:
+                    if m and m["distanceMm"] <= limit_of(link):
                         continue
                 chosen.append(ref)
         else:
             chosen, missing = match_refs(refs_param, list(by_ref))
             if missing:
                 return _fail(f"Footprint(s) not found: {', '.join(missing)}")
+            if anchor_pin is not None:
+                for r in chosen:
+                    if r not in links or ic_ref not in links[r]["candidates"]:
+                        synth = self._pin_link(by_ref[r], ic_ref, anchor_pin["net"], opts)
+                        if synth is not None:
+                            links[r] = synth
+            if respect:
+                # Never take a part that already sits within the limit of another IC's
+                # supply pin on its net: it is that IC's part.
+                keep = []
+                for r in chosen:
+                    lk = links.get(r)
+                    other = (
+                        pg.held_by_other(lk, by_ref, ic_ref, limit_of(lk))
+                        if lk and ic_ref in lk["candidates"]
+                        else None
+                    )
+                    if other is None:
+                        keep.append(r)
+                        continue
+                    skipped.append(
+                        {
+                            "ref": r,
+                            "reason": f"already {other['distanceMm']} mm from {other['ic']} pin "
+                            f"{other['pin']} ({other['net']}); pass respectCurrentOwner: false "
+                            "to take it anyway",
+                        }
+                    )
+                chosen = keep
         not_linked = [r for r in chosen if r not in links or ic_ref not in links[r]["candidates"]]
         if not_linked:
             return _fail(
                 f"{', '.join(not_linked)} share(s) no net with {ic_ref} that the tool can anchor "
-                "to (2-pad parts only: decoupling, flying or local-net parts)"
+                "to (2-pad parts only: decoupling, flying or local-net parts; pass pin to "
+                "anchor a part on a shared net to that pin)"
             )
+        if anchor_pin is not None:
+            off = [r for r in chosen if anchor_pin["net"] not in links[r]["nets"]]
+            if off:
+                return _fail(
+                    f"{', '.join(off)} not on the net of {ic_ref} pin {anchor_pin['num']} "
+                    f"({anchor_pin['net']})"
+                )
         side_param = str(params.get("side", "same")).lower()
         if side_param not in ("same", "top", "bottom"):
             return _fail("side must be same, top or bottom")
@@ -846,7 +996,7 @@ class PlacementCommands:
         kind_order = {"decoupling": 0, "flying": 1, "local": 2}
         chosen.sort(key=lambda r: (kind_order[links[r]["kind"]], _natural(r)))
 
-        # Pin usage: one decap per power pin, round-robin, counting caps already in place.
+        # Pin usage: one decap per supply pin, round-robin, counting caps already in place.
         usage: Dict[str, int] = {}
         for ref, link in links.items():
             if ref in chosen or ic_ref not in link["candidates"]:
@@ -876,10 +1026,11 @@ class PlacementCommands:
             if part["side"] != target_side:
                 pb.flip(fp)
             local = self._local_template(fp)
-            pins = sorted(
-                (p for p in ic["pads"] if p["net"] == link["net"]), key=lambda p: _natural(p["num"])
-            )
-            pin = min(pins, key=lambda p: usage.get(p["num"], 0))
+            if anchor_pin is not None:
+                pin = anchor_pin
+            else:
+                pins = sorted(pg.link_pins(link, ic, link["net"]), key=lambda p: _natural(p["num"]))
+                pin = min(pins, key=lambda p: usage.get(p["num"], 0))
             usage[pin["num"]] = usage.get(pin["num"], 0) + 1
             best = self._best_spot(
                 local, rotations, (pin["x"], pin["y"]), link, ic, offsets, step, idx[target_side],
@@ -906,6 +1057,7 @@ class PlacementCommands:
                     "kind": link["kind"],
                     "net": link["net"],
                     "pin": pin["num"],
+                    **({"pinName": pin["pinName"]} if pin.get("pinName") else {}),
                     "x": _r(x),
                     "y": _r(y),
                     "rotation": rot,
@@ -920,7 +1072,8 @@ class PlacementCommands:
         old_pads = [(p["net"], p["x"], p["y"]) for ref in placed_refs for p in by_ref[ref]["pads"]]
         fresh = pb.read_parts(self.board, with_shape=False)
         reply_limit = resolve_limit(params)
-        audit = self._audit(params, fresh, [ic_ref], reply_limit)
+        self._copy_pin_roles(by_ref, fresh)
+        audit = self._audit(params, fresh, [ic_ref], reply_limit, owners)
         if dry:
             for ref, orig in originals.items():
                 self._restore(by_ref[ref]["fp"], orig, by_ref[ref]["side"])
@@ -933,13 +1086,37 @@ class PlacementCommands:
             **summarize_items(placed, reply_limit, "placed"),
             **summarize_items(unplaced, reply_limit, "unplaced"),
             "supportAudit": audit,
+            "pinRoles": self._pin_source,
         }
+        if skipped:
+            result.update(summarize_items(skipped, reply_limit, "skipped"))
         if dangling:
             result["danglingTrackEnds"] = dangling
             result["hint"] = "Moved parts left track ends behind: run cleanup_dangling and re-route"
         if dry or not placed:
             result["_skipAutoSave"] = True
         return result
+
+    @staticmethod
+    def _pin_link(part, ic_ref, net, opts) -> Optional[Dict[str, Any]]:
+        """A support link for a 2-pad part with a pad on ``net``, anchored to one IC (the
+        ``pin`` override, for a part support_links does not tie to that IC)."""
+        pads = [p for p in part["pads"] if pg.is_connected_net(p["net"])]
+        if len(part["pads"]) != 2 or not any(p["net"] == net for p in pads):
+            return None
+        other = [p["net"] for p in pads if p["net"] != net]
+        grounded = bool(other) and pg.is_ground(other[0], opts.get("ground_nets", ()))
+        kind = "decoupling" if pg.ref_prefix(part["ref"]) == "C" and grounded else "local"
+        xy = next((p["x"], p["y"]) for p in pads if p["net"] == net)
+        return {
+            "ref": part["ref"],
+            "kind": kind,
+            "net": net,
+            "nets": [net],
+            "candidates": [ic_ref],
+            "sameSheet": True,
+            "pads": {net: xy},
+        }
 
     @staticmethod
     def _restore(fp, orig, current_side) -> None:
@@ -1039,7 +1216,7 @@ class PlacementCommands:
             region = parse_region(params.get("region"))
         except (TypeError, ValueError, AttributeError) as exc:
             return _fail(f"Bad parameter: {exc}")
-        parts = pb.read_parts(board)
+        parts = self._read_parts(params)
         by_ref = {p["ref"]: p for p in parts}
         if params.get("refs"):
             group, missing = match_refs(params["refs"], list(by_ref))
@@ -1132,6 +1309,7 @@ class PlacementCommands:
 
         # ---- check
         after_parts = pb.read_parts(board)
+        self._copy_pin_roles({p["ref"]: p for p in parts}, after_parts)
         after_by = {p["ref"]: p for p in after_parts}
         after = self._group_overlaps(after_parts, gset)
         new_ov = sorted(set(after) - set(before))

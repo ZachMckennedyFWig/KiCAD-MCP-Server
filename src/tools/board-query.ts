@@ -12,6 +12,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { rectBox } from "./rect-schema.js";
 
 const COORDS =
   "Units: mm, KiCad board coordinates (absolute positions as stored in the .kicad_pcb, +y down; not relative to a grid or aux origin).";
@@ -54,10 +55,13 @@ export function registerBoardQueryTools(server: McpServer, callKicadScript: Func
       '(a truncated table adds byNet counts of everything in the window); detail "full" adds uuids and extra fields under the same limit.',
     ].join(" "),
     {
-      x0: z.number().describe("Window corner X (mm)"),
-      y0: z.number().describe("Window corner Y (mm)"),
-      x1: z.number().describe("Opposite corner X (mm)"),
-      y1: z.number().describe("Opposite corner Y (mm)"),
+      // The window is {x0, y0, x1, y1} or, like the other region tools, {x1, y1, x2, y2} (#34).
+      x0: z.number().optional().describe("Window corner X (mm), with x1/y1 as the opposite corner"),
+      y0: z.number().optional().describe("Window corner Y (mm), with x1/y1 as the opposite corner"),
+      x1: z.number().describe("Corner X (mm): opposite x0, or first corner when x2 is given"),
+      y1: z.number().describe("Corner Y (mm): opposite y0, or first corner when y2 is given"),
+      x2: z.number().optional().describe("Opposite corner X (mm), instead of x0"),
+      y2: z.number().optional().describe("Opposite corner Y (mm), instead of y0"),
       layers: z
         .array(z.string())
         .optional()
@@ -103,6 +107,11 @@ export function registerBoardQueryTools(server: McpServer, callKicadScript: Func
       "Split crossings: for each track the nearest copper layers above/below that carry zones are its reference planes;",
       "a crossing is where the zone net under the track changes (e.g. GND -> +3V3 on In2.Cu); a void is a stretch of at",
       "least minVoidMm with no plane copper under the track.",
+      "Each net with split crossings is tagged by edge rate: speed fast (serdes, USB/Ethernet, clocks, memory, I2S/SPI)",
+      "or low (I2C, UART, GPIO, resets, LEDs...) or unknown, edgeRank (1 = fastest), speedClass and speedReason, from",
+      "glob patterns on the net name and its net class (a non-default net class wins). speedPatterns {fast, low} puts",
+      "your own globs first (replaceSpeedDefaults drops the built-in ones). The reply adds crossingNetsBySpeed and",
+      "splitCrossingsBySpeed (crossing nets ranked fastest first).",
       "Returns {netCount, notFullyConnected, planeLayers, netsWithSplitCrossings, nets:[{net, pads, tracks, vias, zones,",
       "lengthMm, islands, fullyConnected, unroutedConnections, splitCrossings, referenceVoids, lengthByLayer?, layers?,",
       "zoneLayers?, widthMm?, viaSizes?, crossings?:[{at,layer,refLayer,from,to}], voids?, regions?}], warnings?}.",
@@ -132,13 +141,21 @@ export function registerBoardQueryTools(server: McpServer, callKicadScript: Func
         .number()
         .optional()
         .describe("Shortest plane-free stretch reported as a void (default 1.0 mm)"),
+      speedPatterns: z
+        .object({
+          fast: z.array(z.string()).optional(),
+          low: z.array(z.string()).optional(),
+        })
+        .optional()
+        .describe(
+          "Net-name / net-class globs classed fast or low before the built-in patterns, e.g. {fast: ['*BT_PCM*'], low: ['*_SLOW']}",
+        ),
+      replaceSpeedDefaults: z
+        .boolean()
+        .optional()
+        .describe("Use only speedPatterns, not the built-in edge-rate patterns"),
       regions: z
-        .record(
-          z.union([
-            z.array(z.array(z.number()).length(2)),
-            z.object({ x0: z.number(), y0: z.number(), x1: z.number(), y1: z.number() }),
-          ]),
-        )
+        .record(z.union([z.array(z.array(z.number()).length(2)), rectBox]))
         .optional()
         .describe(
           'Named regions, {"AUDIO": [[x,y],...] or {x0,y0,x1,y1}}; each net reports the regions it enters',

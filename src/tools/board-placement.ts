@@ -2,23 +2,22 @@
  * Placement tools (BC_Player wishlist #5, #8 and the Placement / Verification sections):
  * group transforms that carry their copper, supporting-part placement around an IC,
  * overlap resolution, a support-part proximity audit, a free-space query, connector
- * orientation, mechanical checks, justified DRC exclusions, a mixed-design panel builder
- * and a panel tab finder. Python side: python/commands/placement.py,
+ * orientation, mechanical checks, justified DRC exclusions, a mixed-design panel builder,
+ * a panel tab finder, a per-pin decap coverage audit and a region restore from a reference
+ * board copy (python/commands/restore_region.py). Python side: python/commands/placement.py,
  * python/commands/drc_exclusions.py and python/commands/panelize.py.
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { rectBox, RECT_SPELLINGS } from "./rect-schema.js";
 import { formatKicadResult } from "./tool-response.js";
 
 const point = z.object({ x: z.number(), y: z.number() }).describe("Point in mm");
 
 const polygonOrBox = z
-  .union([
-    z.object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() }),
-    z.array(point),
-  ])
-  .describe("Box {x1,y1,x2,y2} or polygon [{x,y},...] in mm");
+  .union([rectBox, z.array(point)])
+  .describe(`Box ${RECT_SPELLINGS} or polygon [{x,y},...] in mm`);
 
 const refsParam = z
   .array(z.string())
@@ -57,6 +56,24 @@ const supportParams = {
     .array(z.string())
     .optional()
     .describe("Extra ground net names (GND/AGND/VSS... are recognised already)"),
+  respectCurrentOwner: z
+    .boolean()
+    .optional()
+    .describe(
+      "Which IC a cap on a rail shared by several ICs serves: true (default) = the IC nearest the cap now (within ownerRadiusMm), as the designer placed it; false = by schematic numbering only (same sheet, same 1xx block, closest number: C125 -> U104). Either way a cap already within the limit of an IC's supply pin is that IC's",
+    ),
+  ownerRadiusMm: z
+    .number()
+    .optional()
+    .describe(
+      "With respectCurrentOwner: the nearest IC owns a shared-rail cap only within this distance (default 3 x the limit); farther caps go by schematic numbering",
+    ),
+  useSchematic: z
+    .boolean()
+    .optional()
+    .describe(
+      "Read pin types (power_in) and names from the project's schematic when the board pads do not carry them (default true)",
+    ),
 };
 
 const tabParams = {
@@ -146,13 +163,19 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
 
   server.tool(
     "place_supporting_parts",
-    "Place passives next to the IC pin they serve (BC_Player tools/place.py + fix_support.py). For each part: find the IC net it serves (decoupling: cap from GND to an IC net; flying: cap across two nets of the IC; local: part on a net only it and the IC share), pick the IC pin on that net (decaps one per power pin, round-robin, counting caps already in place), then spiral-search outward from the pin for the nearest spot whose courtyard clears every other courtyard on that side, inside zone (or the board outline), trying rotations 0/90/180/270 and keeping the one whose pad lands closest to the pin. refs: 'auto' (default) = the 2-pad support parts whose preferred owner is this IC (signal net > same schematic sheet > larger part) and that are farther than the limit; or a list. Moved parts leave their old copper behind (reported as danglingTrackEnds: run cleanup_dangling). Ends with a support-proximity audit of the IC.",
+    "Place passives next to the IC pin they serve (BC_Player tools/place.py + fix_support.py). For each part: find the IC net it serves (decoupling: cap from GND to an IC net; flying: cap across two nets of the IC; local: part on a net only it and the IC share), pick the IC pin on that net -- for a decap a supply pin (pin type power_in from the board pads or the schematic, else a VCC/VDD/VIN/AVDD/VBAT-like pin name), not an address strap tied to the same rail; one decap per supply pin, round-robin, counting caps already in place; or the pin you pass -- then spiral-search outward from the pin for the nearest spot whose courtyard clears every other courtyard on that side, inside zone (or the board outline), trying rotations 0/90/180/270 and keeping the one whose pad lands closest to the pin. refs: 'auto' (default) = the 2-pad support parts this IC owns that are farther than the limit. Owner of a cap on a rail shared by several ICs: the IC whose supply pin it is already within the limit of (never taken away), else the nearest IC (respectCurrentOwner, default), else schematic numbering (C125 -> U104); a list of refs skips parts already within the limit of another IC unless respectCurrentOwner is false. Moved parts leave their old copper behind (reported as danglingTrackEnds: run cleanup_dangling). Ends with a support-proximity audit of the IC (ownership as at call time).",
     {
       ic: z.string().describe("Reference of the IC, e.g. U201"),
       refs: z
         .union([z.literal("auto"), z.array(z.string())])
         .optional()
         .describe("'auto' (default) or the parts to place (wildcards allowed)"),
+      pin: z
+        .union([z.string(), z.number()])
+        .optional()
+        .describe(
+          "Anchor every part to this IC pin number (e.g. '24', a TCA9555's VCC) instead of the automatic supply-pin choice; with 'auto' only parts on that pin's net are placed, and listed refs on its net are anchored even when the net is shared",
+        ),
       zone: polygonOrBox
         .optional()
         .describe("Keep the parts inside this box/polygon (default: board outline)"),
@@ -225,7 +248,7 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
 
   server.tool(
     "check_support_proximity",
-    "Audit: decoupling caps, charge-pump/bootstrap (flying) caps and other support parts that are too far from the IC pin they serve. Lists (part, IC, net, pin, distance) worst first, plus counts per IC. The IC is inferred from the nets (same schematic sheet preferred); distance is from the part's pad to the nearest IC pin on the same net (for a flying cap, the worse leg). Runs automatically at the end of place_supporting_parts, resolve_overlaps and transform_group.",
+    "Audit: decoupling caps, charge-pump/bootstrap (flying) caps and other support parts that are too far from the IC pin they serve. Lists (part, IC, net, pin, distance, ownerBasis) worst first, plus counts per IC. The IC is inferred from the nets (same schematic sheet preferred); on a rail shared by several ICs the owner is the IC whose supply pin the cap is within the limit of, else the nearest IC (respectCurrentOwner), else schematic numbering. Distance is from the part's pad to the owner's nearest supply pin on the same net (power_in or VCC-like pins; for a flying cap, the worse leg). It is per cap: decap_coverage finds IC supply pins with no cap of their own. Runs automatically at the end of place_supporting_parts, resolve_overlaps and transform_group.",
     {
       refs: refsParam
         .optional()
@@ -234,6 +257,90 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
       ...summaryParams,
     },
     async (args: any) => formatKicadResult(await callKicadScript("check_support_proximity", args)),
+  );
+
+  server.tool(
+    "decap_coverage",
+    "Read-only audit per IC supply pin: the nearest capacitor on the same net (one pad on the net, the other on ground) and its distance, worst first (pins with no cap on their net at all first). Supply pins: pin type power_in (board pads, else the project's schematic), else a VCC/VDD/VIN/AVDD/VBAT-like pin name, else a power-like net name. capNearerTo names another IC whose supply pin is nearer that cap: an IC whose only cap sits in another IC's cluster, which check_support_proximity (per cap) does not flag.",
+    {
+      refs: refsParam.optional().describe("Only these ICs (default: every IC)"),
+      maxDecapDistanceMm: z
+        .number()
+        .optional()
+        .describe(
+          "A pin is uncovered when its nearest cap is farther than this, in mm (default 4)",
+        ),
+      onlyUncovered: z.boolean().optional().describe("List only the uncovered pins"),
+      icPrefixes: z
+        .array(z.string())
+        .optional()
+        .describe("Reference prefixes of ICs (default U, IC)"),
+      capPrefixes: z
+        .array(z.string())
+        .optional()
+        .describe("Reference prefixes of capacitors (default C)"),
+      groundNets: z
+        .array(z.string())
+        .optional()
+        .describe("Extra ground net names (GND/AGND/VSS... are recognised already)"),
+      useSchematic: z
+        .boolean()
+        .optional()
+        .describe(
+          "Read pin types and names from the project's schematic when the pads lack them (default true)",
+        ),
+      ...summaryParams,
+    },
+    async (args: any) => formatKicadResult(await callKicadScript("decap_coverage", args)),
+  );
+
+  server.tool(
+    "restore_region",
+    "Put a region back the way a reference board copy has it, in one step (what move_components + merge_routes from a pre-resize copy did by hand): every footprint whose position in fromBoard lies inside region moves back to its position, rotation and side there (collisions reported as move_components does), then the region's copper is replaced with fromBoard's (merge_routes: UUIDs kept, nets matched by name, footprints untouched). Locked parts stay put unless includeLocked. Reports moved parts, parts already in place, merged copper counts (removed/added by kind) and track ends the moves left outside the region. dryRun reports the plan and changes nothing; if the merge fails the moves are undone.",
+    {
+      fromBoard: z
+        .string()
+        .describe("Reference .kicad_pcb (e.g. the copy saved before the resize)"),
+      region: polygonOrBox.describe("Area to restore (board coordinates, mm)"),
+      refs: refsParam
+        .optional()
+        .describe(
+          "Only these footprints (wildcards allowed; default every footprint in the region)",
+        ),
+      moveParts: z.boolean().optional().describe("Move the footprints back (default true)"),
+      mergeRouting: z
+        .boolean()
+        .optional()
+        .describe("Replace the region's tracks/vias with fromBoard's (default true)"),
+      includeLocked: z.boolean().optional().describe("Also move locked footprints (default false)"),
+      checkCollisions: z
+        .boolean()
+        .optional()
+        .describe("Report courtyard collisions of the moved parts (default true)"),
+      regionMode: z
+        .enum(["inside", "touching"])
+        .optional()
+        .describe(
+          "Copper selection as in merge_routes: wholly inside (default) or touching the region",
+        ),
+      nets: z.array(z.string()).optional().describe("Merge only these nets (wildcards allowed)"),
+      layers: z.array(z.string()).optional().describe("Merge only these copper layers"),
+      kinds: z
+        .array(z.enum(["track", "arc", "via"]))
+        .optional()
+        .describe("Merge only these item kinds"),
+      includeZones: z
+        .boolean()
+        .optional()
+        .describe("Also replace copper zones wholly inside the region (default false)"),
+      keepLocked: z
+        .boolean()
+        .optional()
+        .describe("Keep locked tracks/vias of this board in the region (default false)"),
+      dryRun: z.boolean().optional().describe("Report the plan only; change nothing"),
+      ...summaryParams,
+    },
+    async (args: any) => formatKicadResult(await callKicadScript("restore_region", args)),
   );
 
   server.tool(
@@ -414,7 +521,7 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
 
   server.tool(
     "find_panel_tabs",
-    "Panel tab finder: list the spans along a seam where a mouse-bite tab of tabWidthMm fits, i.e. where both board edges are present and nothing lies within courtyardClearanceMm (courtyards: parts, mounting holes, overhanging dials) or within hole diameter + copperClearanceMm of the edge (tracks, vias, pads) on either side; also suggests evenly spread tab centres and lists the blocking items. Works on the loaded board, on panelPath, or on boards [{path,x,y,rotation}] merged in memory as panelize would (nothing is written). seam: a horizontal/vertical line in the gap {x1,y1,x2,y2}; default: every gap between separate board outlines.",
+    "Panel tab finder: list the spans along a seam where a mouse-bite tab of tabWidthMm fits, i.e. where both board edges are present and nothing lies within courtyardClearanceMm (courtyards: parts, mounting holes, overhanging dials) or within hole diameter + copperClearanceMm of the edge (tracks, vias, pads) on either side; also suggests evenly spread tab centres and lists the blocking items. Works on the loaded board, on panelPath, or on boards [{path,x,y,rotation}] merged in memory as panelize would (nothing is written). seam: a horizontal/vertical line in the gap {x1,y1,x2,y2}; default: every pair of facing outline edges up to maxSeamGapMm apart with an empty gap between them, also on a finished panel whose boards are already joined into one Edge.Cuts contour by tabs. Existing tabs are listed per seam (existingTabs: clear, or blockedBy) and count as edge; the panel's own mouse-bite footprints (MB*, MouseBite footprints, BOM-excluded rows of small NPTH holes) are not obstacles. ignoreNets: tracks and vias of those nets (e.g. GND stitching vias near the edge) do not block, and the ones a suggested tab would hit are listed in wouldRemove with their uuids (pads always block).",
     {
       seam: z
         .object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() })
@@ -428,6 +535,12 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
         .describe("Analyse this .kicad_pcb instead of the loaded board"),
       ...tabParams,
       maxSeamGapMm: z.number().optional().describe("Widest gap counted as a seam (default 10)"),
+      ignoreNets: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "Nets whose tracks/vias do not block a tab (e.g. ['GND'] for stitching vias; wildcards allowed; a panel's B<n>_ prefixed copies match too); the ones in the way are listed in wouldRemove",
+        ),
       ...summaryParams,
     },
     async (args: any) => formatKicadResult(await callKicadScript("find_panel_tabs", args)),

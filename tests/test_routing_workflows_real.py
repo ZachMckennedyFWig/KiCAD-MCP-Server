@@ -239,8 +239,9 @@ def test_route_connection_input_errors(pcbnew, tmp_path):
     board, _ = _build(pcbnew, tmp_path)
     rc = RouterCommands(board)
     assert rc.route_connection({"net": "NOPE"})["success"] is False
-    one_end = rc.route_connection({"net": "SIG", "from": {"ref": "R1", "pad": "2"}})
-    assert "both" in one_end["errorDetails"]
+    # from alone routes to the nearest copper of the net (MCP_ISSUES #19); to alone is an error
+    one_end = rc.route_connection({"net": "SIG", "to": {"ref": "R2", "pad": "1"}})
+    assert "to needs a from" in one_end["errorDetails"]
     wrong_net = rc.route_connection(
         {"net": "SIG", "from": {"ref": "R1", "pad": "1"}, "to": {"ref": "R2", "pad": "1"}}
     )

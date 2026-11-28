@@ -10,6 +10,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { rectBox, RECT_SPELLINGS } from "./rect-schema.js";
 import { logger } from "../logger.js";
 import { formatKicadResult } from "./tool-response.js";
 
@@ -17,12 +18,10 @@ type CommandFunction = (command: string, params: Record<string, unknown>) => Pro
 
 const point = z.array(z.number()).length(2).describe("[x, y] in mm");
 const polygon = z
-  .union([
-    z.array(point).min(3),
-    z.object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() }),
-    z.literal("board"),
-  ])
-  .describe('Polygon [[x, y], ...] (mm), a box {x1, y1, x2, y2}, or "board" for the board outline');
+  .union([z.array(point).min(3), rectBox, z.literal("board")])
+  .describe(
+    `Polygon [[x, y], ...] (mm), a box ${RECT_SPELLINGS}, or "board" for the board outline`,
+  );
 
 /** Shared by every mutating tool here. */
 const mutationParams = {
@@ -138,10 +137,7 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
         .object({
           nets: z.array(z.string()).optional().describe("Net names or globs ('/Audio/*')"),
           region: z
-            .union([
-              z.array(point).min(3),
-              z.object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() }),
-            ])
+            .union([z.array(point).min(3), rectBox])
             .optional()
             .describe("Polygon or box (mm)"),
           regionMode: z
@@ -185,12 +181,9 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
     {
       nets: z.array(z.string()).optional().describe("Net names or globs"),
       region: z
-        .union([
-          z.array(point).min(3),
-          z.object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() }),
-        ])
+        .union([z.array(point).min(3), rectBox])
         .optional()
-        .describe("Box {x1, y1, x2, y2} or polygon [[x, y], ...] (mm)"),
+        .describe(`Box ${RECT_SPELLINGS} or polygon [[x, y], ...] (mm)`),
       regionMode: z
         .enum(["inside", "touch"])
         .optional()
@@ -225,8 +218,14 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
         .number()
         .optional()
         .describe("nearPads radius in mm from the pad centre to the copper edge (default 0.5)"),
-      keepLocked: z.boolean().optional().describe("Keep locked copper (default true)"),
-      includeLocked: z.boolean().optional().describe("Older spelling of keepLocked=false"),
+      keepLocked: z
+        .boolean()
+        .optional()
+        .describe("Keep locked copper (default true); what was kept is reported per net"),
+      includeLocked: z
+        .boolean()
+        .optional()
+        .describe("Rip locked copper too (same as keepLocked=false)"),
       keepNets: z.array(z.string()).optional().describe("Nets (names/globs) never removed"),
       keepVias: z.boolean().optional().describe("Remove tracks only (default false)"),
       limit: z.number().int().min(0).optional().describe("Max removed items listed (default 10)"),
@@ -467,7 +466,10 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
       "plane-split crossings for no_plane_split_crossing classes (from the zones on the plane " +
       "layers), class width and preferred layer, GND SMD pads without a nearby via, exposed pads " +
       "without vias, decoupling distance. Compact like run_drc: counts, first `limit` items, and a " +
-      "delta against the previous check. run_drc appends the same summary when a profile exists.",
+      "delta against the previous check. run_drc appends the same summary when a profile exists. " +
+      "Reviewed findings can be waived in the profile (waivers: [{rule, ref?, pin?, net?, reason}]; " +
+      "rule/ref are globs): they are reported under `waived` (count, byRule, items with the reason, " +
+      "unusedWaivers) and never counted as warnings. addWaiver appends one to the profile file.",
     {
       profilePath: z
         .string()
@@ -488,15 +490,24 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
         .boolean()
         .optional()
         .describe("Record this run as the baseline for the next delta (default true)"),
+      addWaiver: z
+        .object({
+          rule: z.string().optional().describe("Violation type (glob), e.g. 'decoupling_too_far'"),
+          ref: z.string().optional().describe("Footprint reference (glob), e.g. 'U3' or 'J*'"),
+          pin: z.string().optional().describe("Pad number, e.g. '7'"),
+          net: z.string().optional().describe("Net (glob)"),
+          reason: z.string().optional().describe("Why the finding is acceptable (reported)"),
+        })
+        .optional()
+        .describe(
+          "Append this waiver to the profile file (standards.yaml/.json; needs rule or ref) before checking",
+        ),
       detail: z.enum(["summary", "items", "full"]).optional().describe("Default summary"),
       limit: z.number().int().min(0).optional().describe("Max items listed (default 20)"),
       ignore: z.array(z.string()).optional().describe("Violation-type globs to drop"),
       nets: z.array(z.string()).optional().describe("Only violations naming these nets"),
       refs: z.array(z.string()).optional().describe("Only violations naming these references"),
-      region: z
-        .object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() })
-        .optional()
-        .describe("Only violations inside this box (mm)"),
+      region: rectBox.optional().describe("Only violations inside this box (mm)"),
       severity: z.enum(["error", "warning", "info", "all"]).optional(),
     },
     async (args) => formatKicadResult(await callKicadScript("check_standards", args)),

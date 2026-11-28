@@ -5,7 +5,9 @@ one call instead of a whole-board dump or a render:
 
 * ``query_region``    -- what copper and text is inside a window (Q1).
 * ``net_report``      -- per net: length per layer, vias, widths, islands,
-                         plane-split crossings, regions entered (Q3).
+                         plane-split crossings (each crossing net tagged fast /
+                         low-speed by edge rate, ``utils.net_speed``), regions
+                         entered (Q3).
 * ``connected_items`` -- the copper island an item or a point belongs to (Q4).
 * ``why_unconnected`` -- the islands of a net and the nearest gap between
                          them, with coordinates (Q4).
@@ -31,6 +33,10 @@ from collections import Counter, defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import pcbnew
+from utils.rect_params import SPELLINGS as RECT_SPELLINGS
+from utils.rect_params import rect_from_mapping
+
+from utils import net_speed
 
 logger = logging.getLogger("kicad_interface")
 
@@ -209,13 +215,15 @@ def resolve_board(
 
 
 def _parse_window(params: Dict[str, Any]) -> Tuple[Optional[Tuple[float, ...]], Optional[Dict]]:
+    # x0, y0, x1, y1 (query_region's own spelling) or x1, y1, x2, y2 like the
+    # other region tools (#34).
+    corners = {k: params[k] for k in ("x0", "y0", "x1", "y1", "x2", "y2") if k in params}
     try:
-        x0, y0, x1, y1 = (float(params[k]) for k in ("x0", "y0", "x1", "y1"))
-    except KeyError as exc:
-        return None, _err(f"Missing {exc.args[0]}", "x0, y0, x1, y1 (mm) are required")
-    except (TypeError, ValueError):
-        return None, _err("x0, y0, x1, y1 must be numbers (mm)")
-    rect = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        rect = rect_from_mapping(corners)
+    except ValueError as exc:
+        return None, _err("Invalid window", str(exc))
+    if rect is None:
+        return None, _err("Missing x0", f"a window is required: {RECT_SPELLINGS}")
     if rect[2] - rect[0] <= 0 or rect[3] - rect[1] <= 0:
         return None, _err("The window has zero area", f"Got {rect}")
     return rect, None
@@ -1709,7 +1717,10 @@ def parse_regions(raw: Any) -> Tuple[Dict[str, List[Tuple[float, float]]], Optio
     for name, spec in raw.items():
         try:
             if isinstance(spec, dict):
-                x0, y0, x1, y1 = (float(spec[k]) for k in ("x0", "y0", "x1", "y1"))
+                box = rect_from_mapping(spec)
+                if box is None:
+                    raise ValueError(f"expected {RECT_SPELLINGS}")
+                x0, y0, x1, y1 = box
                 out[str(name)] = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
             else:
                 pts = [(float(p[0]), float(p[1])) for p in spec]
@@ -1965,9 +1976,19 @@ class BoardQueryCommands:
             min_void = float(params.get("minVoidMm", 1.0))
         except (TypeError, ValueError):
             return _err("minVoidMm must be a number (mm)")
+        try:
+            speed_classes = net_speed.build_classes(
+                {
+                    "speedPatterns": params.get("speedPatterns"),
+                    "replaceSpeedDefaults": params.get("replaceSpeedDefaults"),
+                }
+            )
+        except ValueError as exc:
+            return _err(str(exc))
         board, source, error = resolve_board(self.board, params)
         if error:
             return error
+        params = {**params, "_speedClasses": speed_classes}
         try:
             return self._net_report(board, source, wanted, detail, limit, regions, min_void, params)
         except Exception as exc:
@@ -2026,6 +2047,26 @@ class BoardQueryCommands:
         if do_planes:
             result["planeLayers"] = [ln.name(l) for l in ln.copper if l in planes]
             result["netsWithSplitCrossings"] = sum(1 for r in reports if r.get("splitCrossings"))
+            crossing = self._classify_crossings(board, reports, params.get("_speedClasses"))
+            if crossing:
+                by_speed: Dict[str, int] = {}
+                for r in crossing:
+                    by_speed[r["speed"]] = by_speed.get(r["speed"], 0) + 1
+                result["crossingNetsBySpeed"] = by_speed
+                # Ranked by edge rate: the fastest nets crossing a split matter most.
+                ranked = sorted(
+                    crossing,
+                    key=lambda r: (
+                        {"fast": 0, "unknown": 1, "low": 2}[r["speed"]],
+                        r["edgeRank"] if r["edgeRank"] is not None else 99,
+                        -r["splitCrossings"],
+                        r["net"],
+                    ),
+                )
+                result["splitCrossingsBySpeed"] = [
+                    {k: r[k] for k in ("net", "speed", "edgeRank", "speedClass", "splitCrossings")}
+                    for r in ranked[:limit]
+                ]
         result["nets"] = shown
         if len(reports) > len(shown):
             result["truncated"] = True
@@ -2033,6 +2074,32 @@ class BoardQueryCommands:
         if warnings:
             result["warnings"] = warnings
         return result
+
+    @staticmethod
+    def _classify_crossings(board, reports, classes) -> List[Dict[str, Any]]:
+        """Tag each net with split crossings fast / low / unknown (in place); returns them."""
+        crossing = [r for r in reports if r.get("splitCrossings")]
+        if not crossing:
+            return []
+        classes = classes or net_speed.build_classes({})
+        rules = None
+        try:
+            from utils import copper_geometry as cg
+
+            rules = cg.Rules(board)
+        except Exception:
+            rules = None
+        for r in crossing:
+            net_class = None
+            if rules is not None:
+                try:
+                    net_class = rules.class_of(r["net"])
+                except Exception:
+                    net_class = None
+            r.update(net_speed.classify(r["net"], net_class, classes))
+            if net_class and net_class != "Default":
+                r["netClass"] = net_class
+        return crossing
 
     def _one_net(self, name, code, index, conn, ln, planes, allowed, min_void, regions, detail):
         tracks = index.tracks.get(code, [])

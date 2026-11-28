@@ -12,6 +12,8 @@ ordinary arithmetic.
 import math
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
+from utils.rect_params import rect_from_mapping
+
 Point = Tuple[float, float]
 Polygon = List[Point]
 BBox = Tuple[float, float, float, float]
@@ -26,9 +28,10 @@ def parse_polygon(value: Any, min_points: int = 3) -> Polygon:
     A bounding box ``{x1, y1, x2, y2}`` or ``[x1, y1, x2, y2]`` is accepted
     as a rectangle. Raises ValueError with a readable message.
     """
-    if isinstance(value, dict) and all(k in value for k in ("x1", "y1", "x2", "y2")):
-        x1, y1, x2, y2 = (float(value[k]) for k in ("x1", "y1", "x2", "y2"))
-        return rect_polygon(x1, y1, x2, y2)
+    if isinstance(value, dict):
+        box = rect_from_mapping(value)
+        if box is not None:
+            return rect_polygon(*box)
     if (
         isinstance(value, (list, tuple))
         and len(value) == 4

@@ -1032,3 +1032,136 @@ def test_interface_routes_and_autosaves(pcbnew, tmp_path, pour_board):
     # the next mutation is not refused as an "external change"
     again = iface.handle_command("cleanup_dangling", {"dryRun": True})
     assert again["success"] is True
+
+
+# --------------------------------------------------------------------------- #
+# cleanup_dangling: one-layer "corner" vias (#38) and stale fan-out (#15)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def corner_board(pcbnew):
+    b = pcbnew.BOARD()
+    outline(pcbnew, b)
+    n = nets(pcbnew, b, ["A", "GND"])
+    r1 = footprint(
+        pcbnew, b, "Resistor_SMD", "R_0603_1608Metric", "R1", 10, 10, pad_nets={"1": n["A"]}
+    )
+    r2 = footprint(
+        pcbnew, b, "Resistor_SMD", "R_0603_1608Metric", "R2", 20, 20, pad_nets={"1": n["A"]}
+    )
+    p1 = [p for p in r1.Pads() if p.GetNumber() == "1"][0].GetPosition()
+    p2 = [p for p in r2.Pads() if p.GetNumber() == "1"][0].GetPosition()
+    x1, y1 = pcbnew.ToMM(p1.x), pcbnew.ToMM(p1.y)
+    x2, y2 = pcbnew.ToMM(p2.x), pcbnew.ToMM(p2.y)
+    # R1.1 -> corner via (F.Cu only) -> R2.1; the second track ends 0.1 mm off the centre
+    track(pcbnew, b, n["A"], (x1, y1), (x1, y2))
+    track(pcbnew, b, n["A"], (x1 + 0.1, y2), (x2, y2))
+    via(pcbnew, b, n["A"], x1, y2)
+    fill(pcbnew, b)
+    return b, (x1, y1, x2, y2)
+
+
+def test_cleanup_dangling_replaces_one_layer_vias_with_a_joint(pcbnew, corner_board):
+    from commands.finishing import FinishingCommands
+
+    board, (x1, y1, x2, y2) = corner_board
+    fc = FinishingCommands(Iface(board))
+    keep = fc.cleanup_dangling({"replaceCornerVias": False, "dryRun": True})
+    assert keep["replacedCornerVias"] == 0 and keep["removedVias"] == 0, keep
+
+    res = fc.cleanup_dangling({})
+    assert res["success"] is True, res
+    assert res["replacedCornerVias"] == 1 and res["removedVias"] == 0
+    assert [a["action"] for a in res["actions"]] == ["replacedWithJoint"]
+    assert vias_of(pcbnew, board) == []
+    ends = {
+        (round(pcbnew.ToMM(p.x), 3), round(pcbnew.ToMM(p.y), 3))
+        for t in tracks_of(pcbnew, board)
+        for p in (t.GetStart(), t.GetEnd())
+    }
+    assert (round(x1, 3), round(y2, 3)) in ends  # both tracks meet at the old via centre
+    assert (round(x1 + 0.1, 3), round(y2, 3)) not in ends
+    board.BuildConnectivity()
+    assert board.GetConnectivity().GetUnconnectedCount(False) == 0
+
+
+def test_cleanup_dangling_keeps_vias_that_change_layer(pcbnew, corner_board):
+    from commands.finishing import FinishingCommands
+
+    board, _ = corner_board
+    t = [t for t in tracks_of(pcbnew, board)][1]
+    t.SetLayer(pcbnew.B_Cu)  # now the via joins F.Cu to B.Cu
+    res = FinishingCommands(Iface(board)).cleanup_dangling({"dryRun": True})
+    assert res["replacedCornerVias"] == 0
+
+
+@pytest.fixture
+def stale_fanout_board(pcbnew):
+    """U1's GND pad moved away; its locked fan-out stub now ends in R2.1 (net A).
+
+    The fan-out via still reaches R1.2 (GND) through B.Cu. Without a GND item in its
+    cluster KiCad would re-net the stub and via to A when it builds connectivity (the
+    cluster's only pad would be A)."""
+    b = pcbnew.BOARD()
+    outline(pcbnew, b)
+    n = nets(pcbnew, b, ["A", "GND"])
+    r1 = footprint(
+        pcbnew,
+        b,
+        "Resistor_SMD",
+        "R_0603_1608Metric",
+        "R1",
+        10,
+        10,
+        pad_nets={"1": n["A"], "2": n["GND"]},
+    )
+    g = [p for p in r1.Pads() if p.GetNumber() == "2"][0].GetPosition()
+    gx, gy = pcbnew.ToMM(g.x), pcbnew.ToMM(g.y)
+    r2 = footprint(
+        pcbnew,
+        b,
+        "Resistor_SMD",
+        "R_0603_1608Metric",
+        "R2",
+        20,
+        10,
+        pad_nets={"1": n["A"]},
+    )
+    p = [p for p in r2.Pads() if p.GetNumber() == "1"][0].GetPosition()
+    px, py = pcbnew.ToMM(p.x), pcbnew.ToMM(p.y)
+    stub = track(pcbnew, b, n["GND"], (px, py), (px, py + 1.5), width=0.3)
+    stub.SetLocked(True)
+    v = via(pcbnew, b, n["GND"], px, py + 1.5)
+    v.SetLocked(True)
+    track(pcbnew, b, n["GND"], (px, py + 1.5), (gx, py + 1.5), layer=pcbnew.B_Cu)
+    via(pcbnew, b, n["GND"], gx, py + 1.5)
+    track(pcbnew, b, n["GND"], (gx, py + 1.5), (gx, gy))
+    fill(pcbnew, b)
+    assert stub.GetNetname() == "GND"
+    return b, stub
+
+
+def test_cleanup_dangling_reports_stale_fanout(pcbnew, stale_fanout_board):
+    from commands.finishing import FinishingCommands
+
+    board, stub = stale_fanout_board
+    uid = stub.m_Uuid.AsString()
+    fc = FinishingCommands(Iface(board))
+    res = fc.cleanup_dangling({"dryRun": True})
+    sf = res["staleFanout"]
+    assert sf["count"] == 1, res
+    item = sf["items"][0]
+    assert item["uuid"] == uid and item["locked"] and item["fanout"]
+    assert item["overlaps"] == ["R2.1 [A]"]
+    assert "staleFanout: 'remove'" in sf["note"]
+    assert len(tracks_of(pcbnew, board)) == 3
+
+    res = fc.cleanup_dangling({"staleFanout": "remove"})
+    assert res["success"] is True, res
+    assert res["staleFanout"]["removed"] == 1
+    # the rest of the old fan-out path served nothing else and is trimmed away with it
+    assert tracks_of(pcbnew, board) == [] and vias_of(pcbnew, board) == []
+    assert res["connectivity"]["netsWorse"] == {}
+
+    assert fc.cleanup_dangling({"staleFanout": "bogus"})["success"] is False

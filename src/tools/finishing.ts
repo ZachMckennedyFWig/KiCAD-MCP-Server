@@ -9,6 +9,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { rectBox } from "./rect-schema.js";
 
 const point = z.union([
   // [x, y]; z.array().length(2), not z.tuple(): Codex CLI drops tools whose
@@ -17,9 +18,7 @@ const point = z.union([
   z.object({ x: z.number(), y: z.number() }),
 ]);
 
-const region = z
-  .object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() })
-  .describe("Rectangle in mm (any two opposite corners)");
+const region = rectBox.describe("Rectangle in mm (any two opposite corners)");
 
 function asText(result: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
@@ -233,13 +232,27 @@ export function registerFinishingTools(server: McpServer, callKicadScript: Funct
     "cleanup_dangling",
     "Trim dangling track stubs back to their last junction (pad, via, track or zone contact) instead of deleting whole segments, repeating along a stub chain, " +
       "and remove vias that connect to nothing or only to one stub track (stitching vias inside a same-net zone are kept). " +
+      "Vias connected on one layer only (DRC via_dangling: the tracks enter and leave on the same layer, no pad, no same-net zone) are replaced by a plain joint of those tracks (replaceCornerVias, default true: nothing changes electrically and the via only cost a hole). " +
+      "Stale fan-out (staleFanout): tracks/vias, often locked, that overlap another net's pad and touch no pad of their own net (their pad moved away; KiCad does not call them dangling because the end sits in pad copper, yet they are a short) are listed by default ('report'); 'remove' deletes the fan-out ones (vias, and tracks ending on a same-net via or at most 2 mm long), 'ignore' skips the check. " +
       "Dangling ends are the ones KiCad's DRC reports (track_dangling). The result is checked against KiCad connectivity: if any net has more separate pad groups " +
       "or the unconnected count rose, every change is rolled back (success=false, rolledBack=true). " +
-      "Units mm. Returns {removedTracks, trimmedTracks, removedVias, unresolved, connectivity:{unconnectedBefore,unconnectedAfter,netsWorse}, actions (first `limit`), saved}.",
+      "Units mm. Returns {removedTracks, trimmedTracks, removedVias, replacedCornerVias, unresolved, staleFanout:{count, removed, items}, connectivity:{unconnectedBefore,unconnectedAfter,netsWorse}, actions (first `limit`), saved}.",
     {
       nets: z.array(z.string()).optional().describe("Only these nets (default: all)"),
       region: region.optional().describe("Only items with a point inside this rectangle (mm)"),
       removeVias: z.boolean().optional().describe("Also remove orphan/stub vias (default true)"),
+      replaceCornerVias: z
+        .boolean()
+        .optional()
+        .describe(
+          "Replace vias connected on one layer only with a direct track joint (default true)",
+        ),
+      staleFanout: z
+        .enum(["report", "remove", "ignore"])
+        .optional()
+        .describe(
+          "Copper whose pad moved away and that now overlaps another net's pad: report (default), remove the fan-out ones, or ignore",
+        ),
       maxIterations: z
         .number()
         .int()

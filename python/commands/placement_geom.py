@@ -568,22 +568,165 @@ def support_links(
     return links
 
 
-def owner_key(
-    link: Dict[str, Any], ic: Dict[str, Any], sheet: str, all_links_net_ics: int
-) -> Tuple:
-    """Placement owner preference (tools/place.py): signal net > same sheet > larger part."""
-    return (
-        0 if is_power(link["net"]) else 1,
-        1 if (ic.get("sheet") or "") == sheet else 0,
-        -all_links_net_ics,
-        ic.get("padCount", len(ic.get("pads", []))),
-    )
+# Pin roles: which IC pins are supply inputs. ``pinType`` (KiCad pin electrical type, from
+# the board pad or the schematic symbol) wins; else the pin name; else nothing is known.
+_POWER_PIN_NAME_RE = re.compile(
+    r"^(?:[ADPLH]|IO|CORE|PLL|USB|RTC|CP)?V(?:CC|DD|IN|IO|BAT|BUS|SYS|SUP|S(?![A-Z])|\+)", re.I
+)
+_PIN_TYPE_UNKNOWN = ("", "unspecified", None)
+
+
+def pin_role_rank(pad: Dict[str, Any]) -> int:
+    """0: typed power_in; 1: untyped, supply-like name (VCC/VDD/VIN/AVDD/VBAT...);
+    2: nothing known; 3: typed or named as something else (a strap, an output...)."""
+    ptype = pad.get("pinType")
+    name = (pad.get("pinName") or "").strip()
+    if ptype == "power_in":
+        return 0
+    if ptype not in _PIN_TYPE_UNKNOWN:
+        return 3
+    if name and name != "~":
+        return 1 if _POWER_PIN_NAME_RE.match(name.lstrip("~{")) else 3
+    return 2
+
+
+def pin_role_source(pads: Iterable[Dict[str, Any]]) -> str:
+    """Where the pin roles of these pads come from: pinType, pinName or none."""
+    pads = list(pads)
+    if any(p.get("pinType") not in _PIN_TYPE_UNKNOWN for p in pads):
+        return "pinType"
+    if any((p.get("pinName") or "").strip() not in ("", "~") for p in pads):
+        return "pinName"
+    return "none"
+
+
+def is_power_pin(pad: Dict[str, Any], ground_nets: Iterable[str] = ()) -> bool:
+    """A supply input on a non-ground net: typed power_in, or (no type) a supply-like pin
+    name, or (no type, no name) a power-like net name."""
+    net = pad.get("net") or ""
+    if not is_connected_net(net) or is_ground(net, ground_nets):
+        return False
+    rank = pin_role_rank(pad)
+    return rank in (0, 1) or (rank == 2 and is_power(net))
+
+
+def supply_pins(ic: Dict[str, Any], net: str) -> List[Dict[str, Any]]:
+    """The IC's pins on ``net`` that a decap on that net serves: the supply pins (by type,
+    else by name) when any is known, else every pin on the net. On a TCA9555 with VCC
+    (pin 24) and the A0 strap (pin 21) on +3V3 this is pin 24 only."""
+    pins = [p for p in ic["pads"] if p["net"] == net]
+    if not pins:
+        return []
+    best = min(pin_role_rank(p) for p in pins)
+    if best <= 1:
+        return [p for p in pins if pin_role_rank(p) == best]
+    return pins
+
+
+def _ref_number(ref: str) -> Optional[int]:
+    m = re.search(r"(\d+)$", ref or "")
+    return int(m.group(1)) if m else None
+
+
+def reference_affinity(cap_ref: str, ic: Dict[str, Any], cap_sheet: str) -> Tuple:
+    """Sort key (lower = more likely the designer's pairing) from the schematic numbering:
+    same sheet, same reference block (C125 and U104 are both 1xx), closest number."""
+    cn, inum = _ref_number(cap_ref), _ref_number(ic["ref"])
+    same_sheet = 0 if (ic.get("sheet") or "") == (cap_sheet or "") else 1
+    if cn is None or inum is None:
+        return (same_sheet, 1, float("inf"))
+    block = 100 if max(cn, inum) >= 100 else 10
+    return (same_sheet, 0 if cn // block == inum // block else 1, abs(cn - inum))
+
+
+def assign_owners(
+    links: Sequence[Dict[str, Any]],
+    parts_by_ref: Dict[str, Dict[str, Any]],
+    max_decap_mm: float,
+    max_local_mm: Optional[float] = None,
+    respect_current: bool = True,
+    owner_radius_mm: Optional[float] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Which candidate IC each support part serves: ``{ref: {ic, basis}}``.
+
+    1. ``withinLimit``: the nearest IC whose supply pin on the net is already within the
+       limit of the part (a cap the designer put next to an IC is that IC's cap, whatever
+       its size or sheet; another IC never takes it);
+    2. ``nearest`` (``respect_current``): the nearest IC within ``owner_radius_mm``
+       (default 3 x the limit) -- where the part sits at call time;
+    3. ``reference``: the schematic numbering (same sheet, same 1xx block, nearest number:
+       C125 -> U104 rather than U103), then the larger part.
+    A part with one candidate is that IC's (``only``).
+    """
+    max_local_mm = max_local_mm if max_local_mm is not None else 2.0 * max_decap_mm
+    out: Dict[str, Dict[str, Any]] = {}
+    for link in links:
+        cands = [c for c in link["candidates"] if c in parts_by_ref]
+        if not cands:
+            continue
+        if len(cands) == 1:
+            out[link["ref"]] = {"ic": cands[0], "basis": "only"}
+            continue
+        limit = max_local_mm if link["kind"] == "local" else max_decap_mm
+        radius = owner_radius_mm if owner_radius_mm is not None else 3.0 * limit
+        dists = []
+        for c in cands:
+            m = measure_link(link, parts_by_ref, c)
+            if m is not None:
+                dists.append((m["distanceMm"], c))
+        dists.sort()
+        if dists and dists[0][0] <= limit:
+            out[link["ref"]] = {"ic": dists[0][1], "basis": "withinLimit"}
+            continue
+        if respect_current and dists and dists[0][0] <= radius:
+            out[link["ref"]] = {"ic": dists[0][1], "basis": "nearest"}
+            continue
+        part = parts_by_ref.get(link["ref"]) or {}
+        sheet = part.get("sheet") or ""
+        best = min(
+            cands,
+            key=lambda c: (
+                reference_affinity(link["ref"], parts_by_ref[c], sheet),
+                -parts_by_ref[c].get("padCount", len(parts_by_ref[c].get("pads", []))),
+                c,
+            ),
+        )
+        out[link["ref"]] = {"ic": best, "basis": "reference"}
+    return out
+
+
+def held_by_other(
+    link: Dict[str, Any],
+    parts_by_ref: Dict[str, Dict[str, Any]],
+    ic_ref: str,
+    limit: float,
+) -> Optional[Dict[str, Any]]:
+    """Another candidate IC whose supply pin on the net is already within ``limit`` of the
+    part (the part is that IC's decap), or None."""
+    best = None
+    for c in link["candidates"]:
+        if c == ic_ref or c not in parts_by_ref:
+            continue
+        m = measure_link(link, parts_by_ref, c)
+        if m is not None and m["distanceMm"] <= limit:
+            if best is None or m["distanceMm"] < best["distanceMm"]:
+                best = m
+    return best
+
+
+def link_pins(link: Dict[str, Any], ic: Dict[str, Any], net: str) -> List[Dict[str, Any]]:
+    """IC pins a support part's leg on ``net`` is measured to: the supply pins for a
+    decap (not an address strap tied to the same rail), every pin on the net otherwise."""
+    if link["kind"] == "decoupling" and net == link["net"]:
+        return supply_pins(ic, net)
+    return [p for p in ic["pads"] if p["net"] == net]
 
 
 def measure_link(
     link: Dict[str, Any], parts_by_ref: Dict[str, Dict[str, Any]], ic_ref: Optional[str] = None
 ) -> Optional[Dict[str, Any]]:
-    """Distance from the part's pad(s) to the nearest pin of the IC on the same net.
+    """Distance from the part's pad(s) to the nearest pin of the IC on the same net
+    (for a decap: the nearest supply pin, see ``supply_pins``).
 
     For a flying cap both legs count (the worse one is reported). With ``ic_ref``
     only that IC is measured; otherwise the nearest candidate IC wins.
@@ -596,7 +739,7 @@ def measure_link(
         worst = None
         for net in link["nets"]:
             src = link["pads"].get(net)
-            pins = [p for p in icp["pads"] if p["net"] == net]
+            pins = link_pins(link, icp, net)
             if src is None or not pins:
                 worst = None
                 break
@@ -624,37 +767,121 @@ def audit_support(
     refs: Optional[Iterable[str]] = None,
     kinds: Iterable[str] = ("decoupling", "flying", "local"),
     links: Optional[List[Dict[str, Any]]] = None,
+    owners: Optional[Dict[str, Dict[str, Any]]] = None,
+    respect_current: bool = True,
+    owner_radius_mm: Optional[float] = None,
     **link_opts: Any,
 ) -> Dict[str, Any]:
     """Support parts farther than the limit from the IC pin they serve.
 
-    ``refs`` limits the audit to those support parts or to the support parts of those ICs.
+    Each part is measured to its owner IC (``assign_owners`` on ``parts`` unless
+    ``owners`` is given, e.g. the owners at the start of a placement run). ``refs`` limits
+    the audit to those support parts or to the support parts those ICs own.
     """
     if links is None:
         links = support_links(parts, **link_opts)
     by_ref = {p["ref"]: p for p in parts}
+    max_local_mm = max_local_mm if max_local_mm is not None else 2.0 * max_decap_mm
+    if owners is None:
+        owners = assign_owners(
+            links, by_ref, max_decap_mm, max_local_mm, respect_current, owner_radius_mm
+        )
     kinds = set(kinds)
     wanted = set(refs) if refs else None
-    max_local_mm = max_local_mm if max_local_mm is not None else 2.0 * max_decap_mm
     checked, too_far = [], []
     for link in links:
         if link["kind"] not in kinds:
             continue
-        if (
-            wanted is not None
-            and link["ref"] not in wanted
-            and not wanted & set(link["candidates"])
-        ):
-            continue
-        m = measure_link(link, by_ref)
+        owner = owners.get(link["ref"])
+        if wanted is not None and link["ref"] not in wanted:
+            if owner is None or owner["ic"] not in wanted:
+                continue
+        m = measure_link(link, by_ref, owner["ic"] if owner else None)
         if m is None:
             continue
+        if owner:
+            m["ownerBasis"] = owner["basis"]
         checked.append(m)
         limit = max_local_mm if link["kind"] == "local" else max_decap_mm
         if m["distanceMm"] > limit:
             too_far.append(dict(m, limitMm=limit))
     too_far.sort(key=lambda m: -m["distanceMm"])
     return {"checked": checked, "tooFar": too_far}
+
+
+def decap_coverage(
+    parts: Sequence[Dict[str, Any]],
+    ic_prefixes: Sequence[str] = DEFAULT_IC_PREFIXES,
+    cap_prefixes: Sequence[str] = ("C",),
+    ground_nets: Iterable[str] = (),
+    refs: Optional[Iterable[str]] = None,
+) -> List[Dict[str, Any]]:
+    """For every IC supply pin (``is_power_pin``), the nearest capacitor on the same net
+    (one pad on the net, the other on ground) and its distance; worst first, pins with
+    no cap on their net at all before the rest.
+
+    ``refs`` limits the rows to those ICs. ``capNearerTo`` names another IC whose supply
+    pin on the net is nearer to that cap: a pin whose only cap sits in another IC's
+    cluster (C809 for U804, 46 mm away) shows up here, while a per-cap audit is content.
+    """
+    ground_nets = tuple(ground_nets)
+    cap_pre = {p.upper() for p in cap_prefixes}
+    caps_by_net: Dict[str, List[Tuple[str, Point]]] = {}
+    for p in parts:
+        if ref_prefix(p["ref"]) not in cap_pre or len(p["pads"]) != 2:
+            continue
+        nets = [pad["net"] for pad in p["pads"]]
+        if not all(is_connected_net(n) for n in nets):
+            continue
+        grounded = [n for n in nets if is_ground(n, ground_nets)]
+        if len(grounded) != 1:
+            continue
+        for pad in p["pads"]:
+            if pad["net"] != grounded[0]:
+                caps_by_net.setdefault(pad["net"], []).append((p["ref"], (pad["x"], pad["y"])))
+    wanted = set(refs) if refs else None
+    pins_by_net: Dict[str, List[Tuple[str, Point]]] = {}
+    todo = []
+    for ic in parts:
+        if not is_ic(ic, ic_prefixes):
+            continue
+        for pad in ic["pads"]:
+            if not is_power_pin(pad, ground_nets):
+                continue
+            pins_by_net.setdefault(pad["net"], []).append((ic["ref"], (pad["x"], pad["y"])))
+            if wanted is None or ic["ref"] in wanted:
+                todo.append((ic, pad))
+    rows = []
+    for ic, pad in todo:
+        net, at = pad["net"], (pad["x"], pad["y"])
+        row: Dict[str, Any] = {"ic": ic["ref"], "pin": pad["num"]}
+        if pad.get("pinName"):
+            row["pinName"] = pad["pinName"]
+        row.update(net=net, cap=None, distanceMm=None)
+        caps = caps_by_net.get(net, [])
+        if caps:
+            d, cap, cxy = min((_dist(at, c[1]), c[0], c[1]) for c in caps)
+            row["cap"], row["distanceMm"] = cap, round(d, 3)
+            others = [(_dist(cxy, q), r) for r, q in pins_by_net.get(net, []) if r != ic["ref"]]
+            if others:
+                od, oref = min(others)
+                if od + 1e-6 < d:
+                    row["capNearerTo"] = oref
+                    row["capToThatIcMm"] = round(od, 3)
+        rows.append(row)
+    rows.sort(
+        key=lambda r: (
+            r["distanceMm"] is not None,
+            -(r["distanceMm"] or 0.0),
+            r["ic"],
+            _natural_key(r["pin"]),
+        )
+    )
+    return rows
+
+
+def _natural_key(s: str) -> List[Any]:
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s or "")]
 
 
 # --------------------------------------------------------------------------- #

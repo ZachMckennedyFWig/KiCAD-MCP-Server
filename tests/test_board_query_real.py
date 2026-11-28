@@ -305,6 +305,24 @@ def test_net_report_lengths_islands_and_split_crossing(cmds):
     assert "In1.Cu" in r["planeLayers"]
 
 
+def test_net_report_tags_split_crossings_by_edge_rate(cmds):
+    r = cmds.net_report({"nets": ["A"]})
+    (a,) = r["nets"]
+    # "A" matches no pattern by default
+    assert a["speed"] == "unknown" and a["edgeRank"] is None
+    assert r["crossingNetsBySpeed"] == {"unknown": 1}
+    r = cmds.net_report({"nets": ["A"], "speedPatterns": {"fast": ["A"]}})
+    assert r["nets"][0]["speed"] == "fast" and r["nets"][0]["edgeRank"] == 0
+    assert r["splitCrossingsBySpeed"][0] == {
+        "net": "A",
+        "speed": "fast",
+        "edgeRank": 0,
+        "speedClass": "user fast",
+        "splitCrossings": 1,
+    }
+    assert cmds.net_report({"speedPatterns": ["x"]})["success"] is False
+
+
 def test_net_report_all_nets_summary_puts_problems_first(cmds):
     r = cmds.net_report({})
     assert r["success"], r

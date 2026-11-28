@@ -81,7 +81,19 @@ def pad_info(pad: Any) -> Dict[str, Any]:
         "angle": 0.0,
         "npth": attr == npth,
         "bbox": (x0, y0, x1, y1),
+        # Schematic pin electrical type / name, carried by pads of a board synced from
+        # the schematic ("" otherwise; schematic_pin_roles fills them from the sheets).
+        "pinType": _pad_str(pad, "GetPinType"),
+        "pinName": _pad_str(pad, "GetPinFunction"),
     }
+
+
+def _pad_str(pad: Any, getter: str) -> str:
+    try:
+        v = getattr(pad, getter)()
+    except Exception:
+        return ""
+    return v if isinstance(v, str) else ""
 
 
 def courtyard(fp: Any) -> Tuple[pg.Shape, str]:
@@ -133,6 +145,8 @@ def part_info(fp: Any, with_shape: bool = True) -> Dict[str, Any]:
         "y": y,
         "rot": float(fp.GetOrientationDegrees()),
         "locked": bool(fp.IsLocked()) if hasattr(fp, "IsLocked") else False,
+        "attributes": _attributes(fp),
+        "fpName": _fp_name(fp),
         "pads": pads,
         "padCount": len(pads),
         "fp": fp,
@@ -148,6 +162,27 @@ def part_info(fp: Any, with_shape: bool = True) -> Dict[str, Any]:
         if polys and info["basis"] == "courtyard":
             info["shapes"]["F" if info["side"] == "B" else "B"] = pg.Shape(polys)
     return info
+
+
+def _attributes(fp: Any) -> int:
+    try:
+        v = fp.GetAttributes()
+        return int(v) if isinstance(v, int) else 0
+    except Exception:
+        return 0
+
+
+def _fp_name(fp: Any) -> str:
+    try:
+        v = fp.GetFPID().GetLibItemName()
+        v = str(v) if not isinstance(v, str) else v
+        return v if "MagicMock" not in v else ""
+    except Exception:
+        return ""
+
+
+def excluded_from_bom(part: Dict[str, Any]) -> bool:
+    return bool(part.get("attributes", 0) & int(getattr(pcbnew, "FP_EXCLUDE_FROM_BOM", 0) or 0))
 
 
 def side_shapes(part: Dict[str, Any]) -> Dict[str, "pg.Shape"]:

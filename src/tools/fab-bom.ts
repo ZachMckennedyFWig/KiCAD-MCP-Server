@@ -99,8 +99,9 @@ Returns {changedParts, changed:[{refs, sheet, changes:{field:[old,new]}}], rules
   server.tool(
     "jlc_bom_report",
     `JLCPCB assembly cost/stock review of a BOM (MCP_ISSUES S5). Groups parts by LCSC number and, per line, reports basic / preferred / extended, stock vs qtyPerBoard x boards, unit price at that quantity, the extended-part loading fee, and fee-free (basic/preferred) alternatives in the same package whose parameters are compatible (value equal; tolerance, voltage, power, current, dielectric equal or better). ICs and other parts without a parametric class get no automatic suggestion. Reads the local JLC catalog read-only (run download_jlcpcb_database first).
+Also warns when one LCSC number appears under different values/footprints (JLC matches BOM rows by LCSC number; split rows show Qty 0 and are not placed), and flags parts JLC Economic PCBA refuses (status 'standard_only': SMD aluminium electrolytic caps, through-hole parts) with the suggestion to hand-solder them or order Standard PCBA.
 Source: schematicPath (DNP / not-in-BOM parts skipped, 'exclude' refs left out as hand-soldered) or bom rows [{lcsc, refs?, qty?, value?, footprint?}].
-Returns {totals:{lines, parts, boards, basicLines, preferredLines, extendedLines, loadingFee ($), partsCost ($), stockShort, notFound, potentialFeeSaving}, lines:[{lcsc, refs, qtyTotal, libraryType, fee, stock, stockOk, unitPrice, status, alternatives:[{lcsc, libraryType, mfr, stock, unitPrice, attributes}]}], missingLcsc}. detail=summary (default) lists only lines needing attention.`,
+Returns {totals:{lines, parts, boards, basicLines, preferredLines, extendedLines, loadingFee ($), partsCost ($), stockShort, notFound, potentialFeeSaving, standardOnlyLines, lcscConflicts}, lines:[{lcsc, refs, qtyTotal, libraryType, fee, stock, stockOk, unitPrice, status, assemblyClass?, alternatives:[{lcsc, libraryType, mfr, stock, unitPrice, attributes}]}], lcscConflicts:[{lcsc, values, footprints, refs}], warnings?, missingLcsc}. detail=summary (default) lists only lines needing attention.`,
     {
       schematicPath: z.string().optional().describe("Root .kicad_sch of the design"),
       bom: z
@@ -169,9 +170,10 @@ Returns {reference?, filters:{subcategory, package, library, parametricClass}, c
 
   server.tool(
     "fab_package",
-    `One-call JLCPCB fabrication package (MCP_ISSUES F3). Writes into outputDir: gerbers/ (all copper, mask, paste, silk, Edge.Cuts, job file, Excellon PTH/NPTH + Gerber X2 drill maps) and <board>_gerbers_JLCPCB.zip; <board>_BOM_JLCPCB.csv (Comment, Designator, Footprint, LCSC Part #); <board>_CPL_JLCPCB.csv (Designator, Mid X, Mid Y, Layer, Rotation, from kicad-cli pos, mm) with the JLC rotation-correction table applied (SOT-23 +180, QFN/SOIC/TSSOP +270, ...; configurable, every correction is listed); <board>_HAND_SOLDER_parts.csv (handSolder refs: not assembled, still listed with LCSC); <board>-pos.csv; <board>_fab_report.json.
-Also runs the fee/stock report (jlc_bom_report), DRC (project rules, schematic parity, saved zone fills) and ERC, re-checks stored assert_connectivity sets and schematic/board parity. Reads the SAVED board and schematic; never modifies the design. Takes up to a few minutes on large boards.
-Returns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerberFiles, bom, cpl, handSolder, pos, report}, counts{bomLines, assembledParts, cplRows, handSolderLines, gerberFiles, drillFiles, missingLcsc}, rotationCorrections[{ref, package, kicad, jlc, rule}] (first limit), fees{totals, byStatus, lines}, checks{drc, erc, connectivity, parity}, assembly (counts)}; detail:'full' for the whole report.`,
+    `One-call JLCPCB fabrication package (MCP_ISSUES F3). Writes into outputDir: gerbers/ (all copper, mask, paste, silk, Edge.Cuts, job file, Excellon PTH/NPTH + Gerber X2 drill maps) and <board>_gerbers_JLCPCB.zip; <board>_BOM_JLCPCB.csv (Comment, Designator, Footprint, LCSC Part #; one row per LCSC number, with a warning when one number appears under several values/footprints); <board>_CPL_JLCPCB.csv (Designator, Mid X, Mid Y, Layer, Rotation, from kicad-cli pos, mm) with the JLC rotation-correction table applied (SOT-23 +180, QFN/SOIC/TSSOP +270, ...; configurable, every correction is listed; footprints imported from EasyEDA/LCSC are already in JLC orientation and get no table correction); <board>_HAND_SOLDER_parts.csv (every handSolder ref: not assembled, still listed with LCSC; DNP ones marked DNP; unknown refs warned about); <board>-pos.csv; <board>_fab_report.json.
+Warnings list every QFN/DFN/BGA/QFP/LGA and polarised 2-pin part (diodes, LEDs, polarised caps, marked inductors) to verify in JLC's placement preview (rotationVerify), and parts Economic PCBA refuses (SMD aluminium electrolytics, THT; parts on both sides). rotationOverrides, expectedUnconnected, crossBoardNets and parityIgnorePrefixes are saved in <project>.kicad_mcp.json and reused on later runs (persist:false to not save).
+Also runs the fee/stock report (jlc_bom_report), DRC (project rules, schematic parity, saved zone fills) and ERC, re-checks stored assert_connectivity sets and schematic/board parity. Unconnected items on cross-board nets and parity findings on mechanical footprints (exclude_from_bom + exclude_from_pos_files, or parityIgnorePrefixes) are reported as accepted, not blockers. Reads the SAVED board and schematic; never modifies the design. Takes up to a few minutes on large boards.
+Returns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerberFiles, bom, cpl, handSolder, pos, report}, counts{bomLines, assembledParts, cplRows, handSolderLines, gerberFiles, drillFiles, missingLcsc, lcscConflicts, standardOnlyLines, rotationVerify, easyedaFootprints}, rotationCorrections[{ref, package, kicad, jlc, rule}] (first limit), rotationVerify[{ref, package, reason}], rotationOverrides, settings, fees{totals, byStatus, lines}, checks{drc{..., accepted, crossBoardNets}, erc, connectivity, parity{..., ignoredMechanical}}, assembly (counts)}; detail:'full' for the whole report.`,
     {
       fab: z.enum(["jlcpcb"]).optional().describe("Fabricator (only jlcpcb)"),
       boardPath: z.string().optional().describe(".kicad_pcb (default: from projectPath)"),
@@ -189,9 +191,35 @@ Returns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerbe
             .optional()
             .describe("Refs to leave out of BOM/CPL entirely"),
           rotationOverrides: z
-            .record(z.string(), z.number())
+            .record(z.string(), z.number().nullable())
             .optional()
-            .describe("Per-ref rotation correction in degrees (replaces the table for that ref)"),
+            .describe(
+              "Per-ref rotation correction in degrees, e.g. {U7: 0, D3: 180} (replaces the table for that ref). Merged into the overrides saved in <project>.kicad_mcp.json and reused on later runs; null removes a saved one",
+            ),
+          expectedUnconnected: z
+            .array(z.union([z.string(), z.array(z.string())]))
+            .optional()
+            .describe(
+              "Nets (names or globs like '/RIBBON_*') whose DRC unconnected items are expected, e.g. nets joined only by a cable. Accepted and reported, not blockers. Saved for later runs",
+            ),
+          crossBoardNets: z
+            .array(z.union([z.string(), z.array(z.string())]))
+            .optional()
+            .describe(
+              "Cross-board links of a panel: net names/globs, or connector ref groups such as ['J701','J801'] (every net reaching pads of two of them is taken). Their unconnected items are accepted. Saved for later runs",
+            ),
+          parityIgnorePrefixes: z
+            .array(z.string())
+            .optional()
+            .describe(
+              "Board-only ref prefixes the schematic parity check ignores, e.g. ['H','MB','FID'] (footprints with exclude_from_bom + exclude_from_pos_files are always ignored). Saved for later runs",
+            ),
+          persist: z
+            .boolean()
+            .optional()
+            .describe(
+              "Save rotationOverrides / expectedUnconnected / crossBoardNets / parityIgnorePrefixes into <project>.kicad_mcp.json (default true)",
+            ),
           rotationTable: z
             .union([
               z.enum(["default", "none"]),

@@ -1409,14 +1409,21 @@ class RoutingCommands:
                     }
 
                 full_uuid = track.m_Uuid.AsString()
+                try:
+                    info = self._describe_track(track)
+                except Exception:
+                    info = None
                 delete_board_item(self.board, track)
                 track = None
                 self.board.SetModified()
-                return {
+                out = {
                     "success": True,
                     "message": f"Deleted track: {full_uuid}",
                     "uuid": full_uuid,
                 }
+                if info:
+                    out["deleted"] = info
+                return out
 
             # No valid parameters provided
             if not position:
@@ -1426,40 +1433,10 @@ class RoutingCommands:
                     "errorDetails": "Provide traceUuid, position, or net parameter",
                 }
 
-            # Find track by position
-            if position:
-                scale = (
-                    1000000
-                    if position["unit"] == "mm"
-                    else (25400 if position["unit"] == "mil" else 25400000)
-                )  # mm, mil, or inch to nm
-                x_nm = int(position["x"] * scale)
-                y_nm = int(position["y"] * scale)
-                point = pcbnew.VECTOR2I(x_nm, y_nm)
-
-                # Find closest track
-                closest_track = None
-                min_distance = float("inf")
-                for track in list(self.board.Tracks()):
-                    dist = self._point_to_track_distance(point, track)
-                    if dist < min_distance:
-                        min_distance = dist
-                        closest_track = track
-
-                if closest_track and min_distance < 1000000:  # Within 1mm
-                    delete_board_item(self.board, closest_track)
-                    closest_track = None
-                    self.board.SetModified()
-                    return {
-                        "success": True,
-                        "message": "Deleted track at specified position",
-                    }
-                else:
-                    return {
-                        "success": False,
-                        "message": "No track found",
-                        "errorDetails": "No track found near specified position",
-                    }
+            # Find track by position: the nearest copper edge within `tolerance` mm.
+            # It used to delete whatever track was nearest (up to 1 mm from its
+            # centreline) without saying which (#23).
+            return self._delete_trace_at(position, params)
 
         except Exception as e:
             logger.error(f"Error deleting trace: {str(e)}")
@@ -3147,6 +3124,139 @@ class RoutingCommands:
                 if pad:
                     return pad.GetPosition()
         raise ValueError("Invalid point specification")
+
+    # Default pick radius for delete_trace {position}, measured to the copper edge (mm).
+    DELETE_PICK_TOLERANCE_MM = 0.5
+    # Candidates this close (mm) to the best one count as a tie.
+    DELETE_TIE_MM = 0.001
+
+    def _describe_track(self, track: Any) -> Dict[str, Any]:
+        cls = track.GetClass()
+        kind = {"PCB_VIA": "via", "PCB_ARC": "arc"}.get(cls, "track")
+        out: Dict[str, Any] = {
+            "uuid": track.m_Uuid.AsString(),
+            "kind": kind,
+            "net": track.GetNetname(),
+            "locked": bool(track.IsLocked()),
+        }
+        if kind == "via":
+            p = track.GetPosition()
+            out["at"] = [round(p.x / 1e6, 4), round(p.y / 1e6, 4)]
+            try:
+                out["layers"] = [
+                    self.board.GetLayerName(track.TopLayer()),
+                    self.board.GetLayerName(track.BottomLayer()),
+                ]
+            except Exception:
+                pass
+        else:
+            s, e = track.GetStart(), track.GetEnd()
+            out["layer"] = self.board.GetLayerName(track.GetLayer())
+            out["start"] = [round(s.x / 1e6, 4), round(s.y / 1e6, 4)]
+            out["end"] = [round(e.x / 1e6, 4), round(e.y / 1e6, 4)]
+            out["width"] = round(track.GetWidth() / 1e6, 4)
+        return out
+
+    def _delete_trace_at(self, position: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+        """Delete the one track/arc/via whose copper is nearest to ``position``.
+
+        Refused when the nearest copper edge is farther than ``tolerance`` mm (default
+        0.5) or when several items are equally near (a joint, a duplicate): the reply
+        then lists the candidates so the caller can pick one by ``traceUuid``. The reply
+        names what was deleted (uuid, kind, net, layer, endpoints).
+        """
+        unit = position.get("unit") or "mm"
+        scale = {"mm": 1.0, "mil": 0.0254, "inch": 25.4}.get(unit)
+        if scale is None:
+            return {
+                "success": False,
+                "message": "Invalid unit",
+                "errorDetails": f"position.unit must be mm, mil or inch, got '{unit}'",
+            }
+        try:
+            px = float(position["x"]) * scale
+            py = float(position["y"]) * scale
+            tolerance = float(params.get("tolerance", self.DELETE_PICK_TOLERANCE_MM))
+        except (KeyError, TypeError, ValueError):
+            return {
+                "success": False,
+                "message": "Invalid position",
+                "errorDetails": "position needs numeric x and y; tolerance must be a number (mm)",
+            }
+        if tolerance < 0:
+            return {"success": False, "message": "tolerance must be >= 0 (mm)"}
+        layer_id = None
+        if params.get("layer"):
+            layer_id = self.board.GetLayerID(params["layer"])
+            if not isinstance(layer_id, int) or layer_id < 0:
+                return {"success": False, "message": f"Unknown layer '{params['layer']}'"}
+        point = pcbnew.VECTOR2I(int(round(px * 1e6)), int(round(py * 1e6)))
+        ranked = []
+        for track in list(self.board.Tracks()):
+            is_via = track.GetClass() == "PCB_VIA"
+            if layer_id is not None:
+                if is_via and not track.IsOnLayer(layer_id):
+                    continue
+                if not is_via and track.GetLayer() != layer_id:
+                    continue
+            centre = self._point_to_track_distance(point, track) / 1e6
+            try:
+                half = (track.GetWidth(pcbnew.F_Cu) if is_via else track.GetWidth()) / 2e6
+            except TypeError:
+                half = track.GetWidth() / 2e6
+            ranked.append((max(0.0, centre - half), centre, track))
+        if not ranked:
+            return {
+                "success": False,
+                "message": "No track found",
+                "errorDetails": "The board has no tracks or vias"
+                + (f" on {params['layer']}" if layer_id is not None else ""),
+            }
+        ranked.sort(key=lambda r: (r[0], r[1]))
+        edge, centre, best = ranked[0]
+        if edge > tolerance + 1e-9:
+            return {
+                "success": False,
+                "message": "No track found",
+                "errorDetails": (
+                    f"The nearest copper is {edge:.3f} mm away, beyond the tolerance of "
+                    f"{tolerance:g} mm. Pass a larger tolerance or the traceUuid."
+                ),
+                "nearest": {**self._describe_track(best), "distanceMm": round(edge, 4)},
+            }
+        ties = [
+            r
+            for r in ranked
+            if r[0] <= edge + self.DELETE_TIE_MM and r[1] <= centre + self.DELETE_TIE_MM
+        ]
+        if len(ties) > 1:
+            return {
+                "success": False,
+                "message": "Several tracks are equally near; nothing was deleted",
+                "errorDetails": (
+                    f"{len(ties)} items lie at the same distance from ({px:g}, {py:g}) mm. "
+                    "Delete one by traceUuid."
+                ),
+                "candidates": [
+                    {**self._describe_track(t), "distanceMm": round(d, 4)} for d, _, t in ties[:5]
+                ],
+            }
+        info = self._describe_track(best)
+        delete_board_item(self.board, best)
+        best = None
+        ranked.clear()
+        self.board.SetModified()
+        where = info.get("layer") or "/".join(info.get("layers") or [])
+        return {
+            "success": True,
+            "message": (
+                f"Deleted {info['kind']} {info['uuid']} on net '{info['net']}' ({where}), "
+                f"{edge:.3f} mm from the given point"
+            ),
+            "uuid": info["uuid"],
+            "deleted": info,
+            "distanceMm": round(edge, 4),
+        }
 
     def _point_to_track_distance(self, point: pcbnew.VECTOR2I, track: pcbnew.PCB_TRACK) -> float:
         """Calculate distance from point to track segment"""

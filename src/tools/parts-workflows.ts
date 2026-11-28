@@ -1,9 +1,11 @@
 /**
  * Parts workflows (MCP_WISHLIST #9, #10, Schematic datasheet item):
  * LCSC picking for generic passives, resistor-divider suggestions, EasyEDA
- * footprint import, and datasheet text search / page images.
+ * footprint import, 3D model audit / EasyEDA model attachment, and datasheet
+ * text search / page images.
  *
- * Python side: python/commands/{lcsc_assign,easyeda_import,datasheet_pdf,parts_routes}.py.
+ * Python side: python/commands/{lcsc_assign,easyeda_import,model3d_tools,datasheet_pdf,
+ * parts_routes}.py.
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -135,10 +137,22 @@ Each suggestion: rTop, rBottom, ratio, errorPct, rTotal, vout and worst-case vou
   server.tool(
     "import_lcsc_footprint",
     `Fetch an LCSC part's EasyEDA footprint (the land pattern JLCPCB places against) and write it as a KiCad .kicad_mod into a footprint library, registering the library in the project's fp-lib-table if needed.
-Converts rect/oval/round pads, polygon pads (as KiCad custom pads), SMD top/bottom, plated and non-plated holes, slots, pad rotation, silkscreen/fab/document lines, circles, arcs and polygons, and adds a courtyard. EasyEDA's repeated pad numbers ('1' and '1\`') become one KiCad pad number. Optional STEP 3D model. API answers are cached (cache/easyeda); requests are rate limited (6 per minute) and a 403 pauses them.
+Converts rect/oval/round pads, polygon pads (as KiCad custom pads), SMD top/bottom, plated and non-plated holes, slots, pad rotation, silkscreen/fab/document lines, circles, arcs and polygons, and adds a courtyard. EasyEDA's repeated pad numbers ('1' and '1\`') become one KiCad pad number. Optional STEP 3D model. A package whose EasyEDA origin is far from its pads is re-centred on the pad bounding box (pads, graphics and model together; reply.origin says so). Every footprint gets an 'EasyEDA Footprint' property, so fab_package knows it is already in JLC orientation.
+API answers are cached (cache/easyeda); requests are rate limited to 6 per minute: further requests WAIT for a free slot (up to maxWaitSeconds each) instead of failing. lcsc may be a list: the parts are imported one after another with that pacing and reported per part ({imported, failed, results:[{lcsc, success, footprint, message}]}). A 403 pauses requests.
 Footprints come from the JLCEDA/EasyEDA official library; the footprint description names that source. Check the result against the datasheet before ordering.`,
     {
-      lcsc: z.string().describe("LCSC part number, e.g. 'C165948'"),
+      lcsc: z
+        .union([z.string(), z.array(z.string()).min(1)])
+        .describe(
+          "LCSC part number, e.g. 'C165948', or a list of them to import in one paced call",
+        ),
+      maxWaitSeconds: z
+        .number()
+        .min(0)
+        .optional()
+        .describe(
+          "Longest wait for a free EasyEDA request slot per request, seconds (default 65: one rate-limit window). 0 fails at once instead of waiting",
+        ),
       name: z.string().optional().describe("Footprint name (default: EasyEDA package name)"),
       library: z
         .string()
@@ -165,6 +179,80 @@ Footprints come from the JLCEDA/EasyEDA official library; the footprint descript
     },
     async (args: Record<string, unknown>) => {
       const result = await callKicadScript("import_lcsc_footprint", args);
+      return formatKicadResult(result);
+    },
+  );
+
+  server.tool(
+    "check_3d_models",
+    `Audit the board's 3D models (read-only; reads the saved board, the loaded one by default). Per footprint: no model, a model path that resolves to a file the way KiCad resolves it (KICAD10_3DMODEL_DIR and older KICADn_3DMODEL_DIR/KISYS3DMOD variables -> KiCad's 3dmodels folder, KIPRJMOD, kicad_common.json path variables, environment variables, project-relative paths; a missing .wrl with a .step of the same name counts), or a model file that is missing / uses an undefined variable. Many KiCad 10 stock footprints reference STEP files the stock library does not ship (e.g. Jack_3.5mm_PJ320D_Horizontal, USB_C_Receptacle_HRO_TYPE-C-31-M-12).
+Summary first: {counts{footprints, ok, missing, unresolved, none, hidden}, missing:[{footprint, model, expected?, unresolvedVariables?, count, refs}], noModel:[{footprint, count, refs}]} grouped by model/footprint, first limit groups; detail:'full' adds every footprint.`,
+    {
+      boardPath: z.string().optional().describe(".kicad_pcb (default: the loaded board)"),
+      projectPath: z.string().optional().describe(".kicad_pro or project directory"),
+      refs: z.array(z.string()).optional().describe("Only these references"),
+      includeBoardOnly: z
+        .boolean()
+        .optional()
+        .describe("Include board-only footprints (logos, fiducials; default false)"),
+      detail: z.enum(["summary", "full"]).optional().describe("full: list every footprint"),
+      limit: z.number().int().min(0).optional().describe("Groups listed per section (default 10)"),
+    },
+    async (args: Record<string, unknown>) => {
+      const result = await callKicadScript("check_3d_models", args);
+      return formatKicadResult(result);
+    },
+  );
+
+  server.tool(
+    "attach_lcsc_models",
+    `Attach EasyEDA's STEP model to footprints by their LCSC number. The model is placed by matching the EasyEDA land pattern's pads to the KiCad footprint's pads BY NUMBER (rotation in 90 deg steps + offset; numbers break symmetric outlines such as a 2x8 header that matches itself rotated 180 deg); a fit worse than tolerance, too few common pad numbers or an ambiguous fit is reported, not guessed.
+Library mode (footprintPath: a .kicad_mod or a .pretty folder): downloads the STEP into <library>.3dshapes (or modelDir) and writes the model into each footprint file; the LCSC number comes from the footprint's LCSC property, lcsc (one file) or lcsc {footprintName: 'C123'}. Board mode (boardPath + refs): computes offset/rotate for placed footprints and downloads the STEP into <project>/LCSC.3dshapes, without editing the board (apply with add_component_3d_model). onlyMissing (default true) skips footprints whose model already resolves. EasyEDA requests are cached and paced like import_lcsc_footprint. Check the result in the 3D viewer.
+Returns {counts{footprints, done, skipped, failed}, results:[{footprint|ref, lcsc, status, match{matched, theta, residual}, offset, rotate, model, error?}]}.`,
+    {
+      footprintPath: z
+        .string()
+        .optional()
+        .describe("A .kicad_mod file or a .pretty folder (library mode: writes the files)"),
+      boardPath: z
+        .string()
+        .optional()
+        .describe(".kicad_pcb (board mode: computes only, never edits the board)"),
+      projectPath: z
+        .string()
+        .optional()
+        .describe("Project directory/.kicad_pro (model paths are written relative to it)"),
+      refs: z.array(z.string()).optional().describe("Board mode: only these references"),
+      lcsc: z
+        .union([z.string(), z.record(z.string(), z.string())])
+        .optional()
+        .describe(
+          "LCSC number for a single footprint file, or {footprint name or ref: LCSC} (default: each footprint's LCSC property)",
+        ),
+      modelDir: z.string().optional().describe("Folder for the downloaded STEP files"),
+      onlyMissing: z
+        .boolean()
+        .optional()
+        .describe("Skip footprints whose 3D model already resolves (default true)"),
+      replaceExisting: z
+        .boolean()
+        .optional()
+        .describe("Remove the footprint's other model entries (default false: keep them)"),
+      tolerance: z
+        .number()
+        .optional()
+        .describe("Largest pad-centre mismatch accepted, mm (default 0.3)"),
+      dryRun: z.boolean().optional().describe("Compute the placement only: no download, no write"),
+      refresh: z.boolean().optional().describe("Ignore the EasyEDA cache and fetch again"),
+      maxWaitSeconds: z
+        .number()
+        .min(0)
+        .optional()
+        .describe("Longest wait for a free EasyEDA request slot, seconds (default 65)"),
+      limit: z.number().int().min(0).optional().describe("Results listed (default 20)"),
+    },
+    async (args: Record<string, unknown>) => {
+      const result = await callKicadScript("attach_lcsc_models", args);
       return formatKicadResult(result);
     },
   );

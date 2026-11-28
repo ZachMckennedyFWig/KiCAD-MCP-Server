@@ -15,6 +15,11 @@ bundle of the parallel bus router (``commands.bus_router.BundlePlanner``):
 - everything is re-checked with the exact clearance check (the pair's own
   gap is the P-to-N clearance) before an all-or-nothing write.
 
+``neckDown`` (as in ``route_connection``: an explicit ``{width, withinMm,
+clearance?, mode?}``, else the project's setting for the net class, ``false``
+= off) lets the fan-in/fan-out legs narrow near their pads, for fine-pitch
+pins (0.4 mm) where the full width does not escape.
+
 The reply reports both lengths and the length skew. Widths/gap default to
 the net class (or are solved for ``targetImpedance`` from the stackup).
 """
@@ -64,6 +69,7 @@ def _pass_params(params: Dict[str, Any]) -> Dict[str, Any]:
         "via",
         "breakoutRadius",
         "legRoom",
+        "allowViaInPad",
     )
     return {k: params[k] for k in keys if k in params}
 
@@ -104,6 +110,12 @@ class DiffPairRouter:
                     raise ValueError(f"unknown copper layer '{layer}'; board has {ctx['cu']}")
                 layer = resolved
             width, gap, impedance, notes = self._size(ctx, pos, neg, params, layer)
+            nd = params.get("neckDown")
+            if nd is not None and nd is not False and not isinstance(nd, dict):
+                raise ValueError("neckDown must be {width, withinMm?, clearance?, mode?} or false")
+            if isinstance(nd, dict) and nd.get("mode", "auto") not in ("auto", "always"):
+                raise ValueError("neckDown.mode must be 'auto' or 'always'")
+            neck = rc._neck_spec(ctx, pos, params, width)
         except ValueError as exc:
             return _fail("Invalid route_diff_pair request", str(exc))
         except Exception as exc:
@@ -128,6 +140,8 @@ class DiffPairRouter:
                 "_deadline": t0 + max_s,
             }
         )
+        if neck is not None:
+            bparams["_neck"] = neck
         if layer:
             bparams["layer"] = layer
             if "layersAllowed" not in bparams:
@@ -141,6 +155,7 @@ class DiffPairRouter:
         steps = [None] if "gridStep" in params else [None, 0.05]
         bundle = None
         tried = []
+        planner = None
         try:
             for step in steps:
                 if step is not None:
@@ -148,7 +163,8 @@ class DiffPairRouter:
                         break
                     bparams["gridStep"] = step
                 try:
-                    bundle = BundlePlanner(rc, ctx, bparams).plan()
+                    planner = BundlePlanner(rc, ctx, bparams)
+                    bundle = planner.plan()
                     break
                 except BundleFallback as exc:
                     tried.append(exc)
@@ -157,7 +173,12 @@ class DiffPairRouter:
         except BundleFallback as exc:
             hint = ""
             if "cross" in str(exc) or "legs failed" in str(exc):
-                hint = " (if P and N swap sides between the ends, pass allowCrossingVia: true)"
+                hint = " (if P and N swap sides between the ends, pass allowCrossingVia: true"
+                hint += (
+                    "; for fine-pitch pins pass neckDown: {width, withinMm})"
+                    if neck is None
+                    else ")"
+                )
             return _fail(
                 f"Could not route {pos}/{neg} as a coupled pair; nothing was written",
                 str(exc) + hint,
@@ -222,6 +243,15 @@ class DiffPairRouter:
         }
         if impedance is not None:
             out["impedance"] = impedance
+        if neck is not None and planner is not None and planner.necked:
+            out["neckDown"] = {
+                "width": neck["width"],
+                "withinMm": neck["withinMm"],
+                "nets": sorted(planner.necked),
+                "source": neck["source"],
+            }
+            if neck.get("clearance") is not None:
+                out["neckDown"]["clearance"] = neck["clearance"]
         notes = notes + list(bundle.get("notes") or [])
         if notes:
             out["notes"] = notes

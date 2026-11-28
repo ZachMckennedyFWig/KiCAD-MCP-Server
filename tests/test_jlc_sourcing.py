@@ -421,3 +421,69 @@ def test_bom_report_from_schematic(tmp_path):
     assert r["totals"]["parts"] == 4
     assert r["excluded"] == ["J1"]
     assert r["missingLcscCount"] == 0
+
+
+def test_bom_report_warns_about_one_lcsc_under_several_values(db_path):
+    """MCP_ISSUES Part 3 #7: JLC matches rows by LCSC number."""
+    bom = [
+        {"lcsc": "C99011", "refs": ["C1", "C2"], "value": "100nF", "footprint": "C_0402"},
+        {"lcsc": "C99011", "refs": ["C3"], "value": "100nF50V", "footprint": "Lib:C_0402_1005"},
+        {"lcsc": "C25804", "refs": ["R1"], "value": "10k", "footprint": "R_0603"},
+    ]
+    r = jlc_bom_report({"bom": bom, "dbPath": db_path})
+    assert r["success"], r
+    assert r["totals"]["lines"] == 2 and r["totals"]["lcscConflicts"] == 1
+    (c,) = r["lcscConflicts"]
+    assert c["lcsc"] == "C99011" and c["values"] == ["100nF", "100nF50V"]
+    assert c["footprints"] == ["C_0402", "C_0402_1005"]
+    assert any("C99011" in w and "different values" in w for w in r["warnings"])
+    assert "under several values" in r["message"]
+    full = jlc_bom_report({"bom": bom, "dbPath": db_path, "detail": "full"})
+    line = {l["lcsc"]: l for l in full["lines"]}["C99011"]
+    assert line["variants"]["values"] == ["100nF", "100nF50V"]
+
+
+def test_bom_report_flags_standard_assembly_only_parts(tmp_path):
+    """MCP_ISSUES Part 3 #8: SMD aluminium electrolytics are refused for Economic PCBA."""
+    db = make_v2_db(tmp_path / "cdfer.sqlite3")
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO jlc_components VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            72478,
+            1,
+            "Capacitors",
+            "Aluminum Electrolytic Capacitors - SMD",
+            "RVT1C101M0607",
+            "SMD,D6.3xL7.7mm",
+            "maker",
+            "expand",
+            0,
+            "100uF 16V Aluminum Electrolytic",
+            "",
+            50_000,
+            "1-:0.02",
+            json.dumps({"Capacitance": "100uF"}),
+            "SMT",
+        ),
+    )
+    conn.commit()
+    conn.close()
+    r = jlc_bom_report(
+        {
+            "bom": [
+                {"lcsc": "C72478", "refs": ["C5"]},
+                {"lcsc": "C25804", "refs": ["R1"]},
+                {"lcsc": "C424242", "refs": ["C9"], "footprint": "CP_Elec_8x10"},
+            ],
+            "dbPath": str(db),
+        }
+    )
+    assert r["totals"]["standardOnlyLines"] == 2
+    lines = {l["lcsc"]: l for l in r["lines"]}
+    assert "standard_only" in lines["C72478"]["status"]
+    assert lines["C72478"]["assemblyClass"]["category"] == "aluminium_electrolytic_smd"
+    assert lines["C424242"]["status"] == "not_found,standard_only"
+    assert r["byStatus"]["standard_only"] == 2
+    assert any("Standard PCBA" in w and "C72478" in w for w in r["warnings"])
+    gc.collect()

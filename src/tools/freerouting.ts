@@ -105,6 +105,12 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
         .describe(
           "Pass the board's .kicad_dru (custom design rules: isolation, per-area clearances) and .kicad_pro (minimum track width) to Freerouting, which a DSN does not carry (default: true; a board without them is unaffected). Freerouting master after 2.5.0 applies them; 2.2 to 2.5.0 log them as unknown and 2.0/2.1 skip them silently, and both route with net-class clearances only. The reply's kicad_rules says which: applied, ignored (logged as unknown), unconfirmed (not mentioned in the log, so not used), and the rules Freerouting could only approximate (warnings, e.g. creepage applied as its clearance). false leaves them out.",
         ),
+      dedupeTracks: z
+        .boolean()
+        .optional()
+        .describe(
+          "After the routed result is written, merge duplicate/collinear track fragments (default true; dedupe_tracks)",
+        ),
       keepArtifacts: z
         .boolean()
         .optional()
@@ -143,13 +149,15 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
             nets: z.array(z.string()),
             region: z
               .object({
+                x0: z.number().optional(),
+                y0: z.number().optional(),
                 x1: z.number().optional(),
                 y1: z.number().optional(),
                 x2: z.number().optional(),
                 y2: z.number().optional(),
                 polygon: z.array(z.object({ x: z.number(), y: z.number() })).optional(),
               })
-              .describe("Rectangle {x1,y1,x2,y2} or {polygon} in mm"),
+              .describe("Rectangle {x1,y1,x2,y2} or {x0,y0,x1,y1}, or {polygon}, in mm"),
             layers: z.array(z.string()).optional(),
           }),
         )
@@ -165,6 +173,8 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
         ),
       region: z
         .object({
+          x0: z.number().optional(),
+          y0: z.number().optional(),
           x1: z.number().optional(),
           y1: z.number().optional(),
           x2: z.number().optional(),
@@ -173,7 +183,7 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
         })
         .optional()
         .describe(
-          "Route only inside this region (rectangle {x1,y1,x2,y2} or {polygon}, mm): only nets whose pads all lie inside are routed (includePartialNets: nets with >= 2 pads inside), the board outside the region's bounding box becomes a keepout, and with lockOutside (default true) existing wiring that leaves the region stays fixed. The result is applied atomically like every orchestrated run.",
+          "Route only inside this region (rectangle {x1,y1,x2,y2} or {x0,y0,x1,y1}, or {polygon}, mm): only nets whose pads all lie inside are routed (includePartialNets: nets with >= 2 pads inside), the board outside the region's bounding box becomes a keepout, and with lockOutside (default true) existing wiring that leaves the region stays fixed. The result is applied atomically like every orchestrated run.",
         ),
       lockOutside: z
         .boolean()
@@ -264,10 +274,14 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
   // Import SES
   server.tool(
     "import_ses",
-    "Import a Specctra SES (session) file into the current PCB. Use after running Freerouting externally.",
+    "Import a Specctra SES (session) file into the current PCB. Use after running Freerouting externally. Duplicate and overlapping collinear track fragments the import leaves are merged afterwards (dedupe_tracks; counts in dedupeTracks).",
     {
       sesPath: z.string().describe("Path to the .ses file to import"),
       boardPath: z.string().optional().describe("Path to .kicad_pcb file (default: current board)"),
+      dedupeTracks: z
+        .boolean()
+        .optional()
+        .describe("Merge duplicate/collinear fragments after the import (default true)"),
     },
     async (args: any) => {
       const result = await callKicadScript("import_ses", args);

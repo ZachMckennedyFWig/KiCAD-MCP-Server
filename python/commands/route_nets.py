@@ -35,15 +35,16 @@ from __future__ import annotations
 import logging
 import math
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 try:
     import numpy as np
 except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
-from utils import copper_geometry as cg
 from utils.summarize import resolve_limit, summarize_items
+
+from utils import copper_geometry as cg
 
 logger = logging.getLogger("kicad_interface")
 
@@ -54,6 +55,8 @@ MAX_MAX_SECONDS = 1500.0
 PRES_BASE = 4.0  # per-step cost multiplier per overlapping net, at presentFactor 1
 PRES_GROWTH = 2.0
 HIST_STEP = 1.0
+# ``first`` nets: their new routes cost other nets this many times the normal congestion
+PRIORITY_WEIGHT = 4.0
 DEFAULT_PATIENCE = 4
 DEFAULT_MARGIN = 8.0
 MAX_GLOBAL_CELLS = 30_000_000
@@ -97,8 +100,14 @@ class Negotiator:
         progress: Optional[Callable[[float, str], None]] = None,
         cancelled: Optional[Callable[[], bool]] = None,
         board_fallback: bool = True,
+        priority: Sequence[str] = (),
     ) -> None:
+        """``priority`` (route_nets ``first``): these nets are routed first in every
+        iteration, their routes weigh PRIORITY_WEIGHT x in the other nets' congestion
+        cost, and once a priority net is complete without collisions it is not ripped
+        up again (later nets must go around it)."""
         self.planner = planner
+        self.priority = set(priority)
         self.board_fallback = board_fallback
         self.ctx = ctx
         self.tasks = list(tasks)
@@ -136,6 +145,10 @@ class Negotiator:
                 f"({self.nx} x {self.ny} cells); use a larger gridStep or fewer nets"
             )
         self.occ = np.zeros((self.nl, self.nx, self.ny), dtype=np.int16)
+        self.occ_p = (
+            np.zeros((self.nl, self.nx, self.ny), dtype=np.int16) if self.priority else None
+        )
+        self.clean: Dict[str, bool] = {}
         self.hist = np.zeros((self.nl, self.nx, self.ny), dtype=np.float32)
         self.pres_fac = 0.5
         self.w_max = max((t.opts["width"] for t in self.tasks), default=0.2)
@@ -171,6 +184,8 @@ class Negotiator:
             if a0 >= a1 or b0 >= b1:
                 return None
             sub_o = self.occ[:, a0:a1, b0:b1].astype(np.float32)
+            if self.occ_p is not None:
+                sub_o += (PRIORITY_WEIGHT - 1.0) * self.occ_p[:, a0:a1, b0:b1]
             sub_h = self.hist[:, a0:a1, b0:b1]
             out[:, a0 - i0 : a1 - i0, b0 - j0 : b1 - j0] = sub_h + self.pres_fac * PRES_BASE * sub_o
             return out
@@ -243,11 +258,14 @@ class Negotiator:
 
     def _set_net(self, net: str, fp, centre) -> None:
         old = self.fp.get(net)
-        flat = self.occ.reshape(-1)
-        if old is not None and len(old):
-            flat[old] -= 1
-        if fp is not None and len(fp):
-            flat[fp] += 1
+        grids = [self.occ.reshape(-1)]
+        if self.occ_p is not None and net in self.priority:
+            grids.append(self.occ_p.reshape(-1))
+        for flat in grids:
+            if old is not None and len(old):
+                flat[old] -= 1
+            if fp is not None and len(fp):
+                flat[fp] += 1
         self.fp[net] = fp
         self.centre[net] = centre
 
@@ -325,6 +343,8 @@ class Negotiator:
             for n_done, task in enumerate(self.tasks):
                 if self.cancelled() or (self.deadline and time.time() > self.deadline):
                     break
+                if task.net in self.priority and self.clean.get(task.net):
+                    continue  # a finished priority net is not ripped up again
                 self._set_net(task.net, None, None)  # rip up
                 plans, errors = self._route_net(task)
                 fp, centre = self._rasterise(task, plans)
@@ -384,13 +404,15 @@ class Negotiator:
                     nb = bad + d
                     nb = nb[(nb >= 0) & (nb < len(hist_flat))]
                     hist_flat[nb] += HIST_STEP
-        clean = sum(
-            1
+        self.clean = {
+            t.net: (
+                not self.failed.get(t.net)
+                and len(self.plans.get(t.net) or []) == len(t.clusters) - 1
+                and t.net not in colliding
+            )
             for t in self.tasks
-            if not self.failed.get(t.net)
-            and len(self.plans.get(t.net) or []) == len(t.clusters) - 1
-            and t.net not in colliding
-        )
+        }
+        clean = sum(1 for ok in self.clean.values() if ok)
         found = sum(len(self.plans.get(t.net) or []) for t in self.tasks)
         missing = sum(len(t.clusters) - 1 - len(self.plans.get(t.net) or []) for t in self.tasks)
         length = sum(p.length for t in self.tasks for p in self.plans.get(t.net) or [])
@@ -421,7 +443,21 @@ class Negotiator:
 
 
 class NetsRouter:
-    """``route_nets`` on top of a RouterCommands instance (``commands.astar_router``)."""
+    """``route_nets`` on top of a RouterCommands instance (``commands.astar_router``).
+
+    Every requested net gets a row in the reply: ``routed`` / ``partial`` /
+    ``rejected`` / ``failed`` (with a reason) for the nets that were routed,
+    ``alreadyConnected`` and ``nothingToRoute`` (with the reason: one pad, or
+    connected only through locked copper) for the rest.
+
+    ``includeLocked`` (alias ``ripLocked``) rips the locked tracks/vias of the
+    requested nets and routes them again in the same call; a net that does not
+    end up completely routed gets its old copper back (and the other nets'
+    new routes are checked against that copper). ``first`` routes those nets
+    before the rest with priority (see ``Negotiator``). ``keepIf`` measures
+    the requested nets before and after (unconnected connections, routed
+    length) and reverts everything when the result is not better.
+    """
 
     def __init__(self, router: Any) -> None:
         self.rc = router
@@ -432,26 +468,40 @@ class NetsRouter:
         if not board:
             return _fail("No board is loaded", "Load or create a board first")
         t0 = time.time()
+        records: List[Dict[str, Any]] = []
         try:
             nets, iterations, max_s, patience = _validate(params)
             missing = [n for n in nets if board.FindNet(n) is None]
             if missing:
                 raise ValueError(f"nets not found: {missing}")
+            first = _first(params, nets)
+            include_locked = _include_locked(params)
+            from commands.astar_router import _keep_mode
+
+            keep_if = _keep_mode(params)
+            order = first + [n for n in nets if n not in first]
+            is_async = bool(params.get("async"))
+            before = rc._net_metrics(nets) if keep_if and not is_async else None
+            if include_locked:
+                records = self._rip_locked(order)
             ctx = rc._context()
             shared = _route_params(params)
-            tasks, skipped = self._tasks(ctx, nets, shared, params)
+            tasks, skipped = self._tasks(ctx, order, shared, params, include_locked)
         except ValueError as exc:
+            self._restore(records)
             return _fail("Invalid route_nets request", str(exc))
         except Exception as exc:
+            self._restore(records)
             logger.exception("route_nets failed")
             return _fail("route_nets failed", f"{type(exc).__name__}: {exc}")
+        rip_nets = sorted({r["net"] for r in records})
         if not tasks:
-            return {
-                "success": True,
-                "message": "Every net is already connected; nothing to route",
-                "skipped": skipped,
-                "seconds": round(time.time() - t0, 3),
-            }
+            self._restore(records)
+            return _nothing_reply(nets, skipped, t0)
+        if is_async:
+            # the job computes on the geometric snapshot; job_apply rips again
+            self._restore(records)
+            records = []
         layers = tasks[0].opts["layers"]
         margin = float(params.get("searchMargin", DEFAULT_MARGIN))
         apply_params = {
@@ -459,6 +509,9 @@ class NetsRouter:
             "locked": bool(params.get("locked", False)),
             "detail": params.get("detail"),
             "limit": params.get("limit"),
+            "keepIf": keep_if,
+            "_nets": list(nets),
+            "_first": list(first),
         }
 
         def compute(deadline, progress=None, cancelled=None) -> Dict[str, Any]:
@@ -472,10 +525,11 @@ class NetsRouter:
                 progress,
                 cancelled,
                 bool(params.get("boardFallback", True)),
+                priority=first,
             )
             return neg.run(iterations, patience)
 
-        if params.get("async"):
+        if is_async:
             from utils.jobs import JOBS
 
             holder: Dict[str, Any] = {}
@@ -504,7 +558,9 @@ class NetsRouter:
                 outcome = holder.get("outcome")
                 if not outcome:
                     return _fail("The route_nets job has no result to apply")
-                res = self._apply(tasks, outcome, dict(apply_params), skipped, time.time())
+                res = self._apply(
+                    tasks, outcome, dict(apply_params), skipped, time.time(), rip_nets=rip_nets
+                )
                 if res.get("written") and res.get("success"):
                     path = _board_path(rc.board)
                     if path:
@@ -538,31 +594,114 @@ class NetsRouter:
         try:
             outcome = compute(t0 + max_s)
         except ValueError as exc:
+            self._restore(records)
             return _fail("Invalid route_nets request", str(exc))
         except Exception as exc:
+            self._restore(records)
             logger.exception("route_nets failed")
             return _fail("route_nets failed", f"{type(exc).__name__}: {exc}")
-        return self._apply(tasks, outcome, dict(apply_params, _params=params), skipped, t0)
+        return self._apply(
+            tasks,
+            outcome,
+            dict(apply_params, _params=params, _before=before),
+            skipped,
+            t0,
+            records=records,
+        )
 
     # ------------------------------------------------------------- setup
     def _tasks(
-        self, ctx: Dict[str, Any], nets: Sequence[str], shared: Dict[str, Any], params
+        self,
+        ctx: Dict[str, Any],
+        nets: Sequence[str],
+        shared: Dict[str, Any],
+        params,
+        include_locked: bool = False,
     ) -> Tuple[List[Task], List[Dict[str, Any]]]:
         rc = self.rc
         tasks: List[Task] = []
         skipped: List[Dict[str, Any]] = []
         layers = None
+        locked = self._locked_counts(nets)
         for net in nets:
             opts = rc._options(ctx, net, shared)
             opts["searchMargin"] = float(params.get("searchMargin", DEFAULT_MARGIN))
             if layers is None:
                 layers = opts["layers"]
             clusters, labels = self._clusters(ctx, net, opts["layers"])
-            if len(clusters) < 2:
-                skipped.append({"net": net, "alreadyConnected": True})
+            if len(clusters) >= 2:
+                tasks.append(Task(net, opts, clusters, labels))
                 continue
-            tasks.append(Task(net, opts, clusters, labels))
+            row: Dict[str, Any] = {"net": net}
+            if not clusters:
+                row["status"] = "nothingToRoute"
+                row["reason"] = f"no pads with copper on {opts['layers']}"
+            elif self._pad_count(net) < 2:
+                row["status"] = "nothingToRoute"
+                row["reason"] = "the net has a single pad"
+            elif locked.get(net) and not include_locked:
+                row["status"] = "nothingToRoute"
+                row["reason"] = (
+                    f"already connected through locked copper ({locked[net]} locked "
+                    "tracks/vias); includeLocked: true rips and re-routes it"
+                )
+            else:
+                row["status"] = "alreadyConnected"
+            skipped.append(row)
         return tasks, skipped
+
+    def _pad_count(self, net: str) -> int:
+        return sum(
+            1 for fp in self.rc.board.GetFootprints() for p in fp.Pads() if p.GetNetname() == net
+        )
+
+    def _locked_counts(self, nets: Sequence[str]) -> Dict[str, int]:
+        wanted = set(nets)
+        out: Dict[str, int] = {}
+        for t in self.rc.board.GetTracks():
+            try:
+                n = t.GetNetname()
+                if n in wanted and t.IsLocked():
+                    out[n] = out.get(n, 0) + 1
+            except Exception:
+                continue
+        return out
+
+    def _rip_locked(self, nets: Sequence[str]) -> List[Dict[str, Any]]:
+        """Delete the locked tracks/arcs/vias of ``nets``; returns their records."""
+        import pcbnew
+        from commands.astar_support import record_item
+
+        rc = self.rc
+        board = rc.board
+        wanted = set(nets)
+        items = []
+        for t in board.GetTracks():
+            try:
+                if t.GetNetname() in wanted and t.IsLocked():
+                    items.append(t)
+            except Exception:
+                continue
+        records = [record_item(board, pcbnew, it) for it in items]
+        rc._delete(items)
+        try:
+            board.BuildConnectivity()
+        except Exception:
+            pass
+        return records
+
+    def _restore(self, records: Sequence[Dict[str, Any]]) -> None:
+        if not records:
+            return
+        import pcbnew
+        from commands.astar_support import restore_items
+
+        board = self.rc.board
+        restore_items(board, pcbnew, records)
+        try:
+            board.BuildConnectivity()
+        except Exception:
+            pass
 
     def _clusters(self, ctx, net: str, layers: Sequence[str]):
         """Anchor points of each separately connected copper cluster of ``net``."""
@@ -586,24 +725,11 @@ class NetsRouter:
         return clusters, labels
 
     # ------------------------------------------------------------- apply
-    def _apply(self, tasks, outcome, opts: Dict[str, Any], skipped, t0: float) -> Dict[str, Any]:
+    def _check_plans(self, ctx, tasks, best, old_copper: List[cg.Shape], keep_old: Set[str]):
+        """Exact check of the best iteration's plans; (rows, plans to write)."""
         rc = self.rc
-        params = opts.pop("_params", None) or opts
-        dry = bool(opts.get("dryRun"))
-        locked = bool(opts.get("locked"))
-        best = outcome.get("best")
+        accepted: List[cg.Shape] = list(old_copper)
         rows: List[Dict[str, Any]] = []
-        history = _history_rows(outcome, params)
-        if best is None:
-            return _fail(
-                "route_nets found no complete iteration (time limit or cancelled before the "
-                "first pass finished); nothing was written",
-                stopReason=outcome.get("stopReason"),
-                iterations=history,
-                seconds=round(time.time() - t0, 3),
-            )
-        ctx = rc._context()
-        accepted: List[cg.Shape] = []
         to_write: List[Tuple[str, Any, Dict[str, Any]]] = []
         for task in tasks:
             plans = best["plans"].get(task.net) or []
@@ -615,9 +741,10 @@ class NetsRouter:
             errors = best["failed"].get(task.net) or []
             if errors:
                 row["unrouted"] = errors[:3]
+            others = [s for s in accepted if s.net != task.net]
             bad = []
             for plan in plans:
-                bad += rc._check(ctx, task.net, plan, task.opts, accepted)
+                bad += rc._check(ctx, task.net, plan, task.opts, others)
             if bad:
                 v = bad[0]
                 row["status"] = "rejected"
@@ -629,63 +756,259 @@ class NetsRouter:
                 continue
             if not plans:
                 row["status"] = "failed"
+                row["reason"] = errors[0] if errors else "no route found"
                 rows.append(row)
                 continue
             row["status"] = "routed" if not errors else "partial"
+            if errors:
+                row["reason"] = f"{len(errors)} connection(s) not found: {errors[0]}"
             row["lengthMm"] = round(sum(p.length for p in plans), 3)
             row["vias"] = sum(len(p.vias) for p in plans)
             rows.append(row)
+            if task.net in keep_old:
+                continue  # its old (locked) copper is restored instead
             for plan in plans:
                 to_write.append((task.net, plan, task.opts))
-                for layer, a, b, w in plan.tracks:
-                    accepted.append(
-                        cg.Shape(
-                            "capsule", (a[0], a[1], b[0], b[1], w / 2), [layer], task.net, "track"
-                        )
-                    )
-                for x, y in plan.vias:
-                    accepted.append(
-                        cg.Shape(
-                            "circle", (x, y, task.opts["viaSize"] / 2), ctx["cu"], task.net, "via"
-                        )
-                    )
+                accepted.extend(_plan_shapes(task.net, plan, task.opts, ctx["cu"]))
+        return rows, to_write
+
+    def _apply(
+        self,
+        tasks,
+        outcome,
+        opts: Dict[str, Any],
+        skipped,
+        t0: float,
+        records: Optional[List[Dict[str, Any]]] = None,
+        rip_nets: Sequence[str] = (),
+    ) -> Dict[str, Any]:
+        """Check and write the best iteration.
+
+        ``records``: locked copper already ripped from the board (sync call);
+        ``rip_nets``: nets whose locked copper is ripped now (job_apply of an
+        async call). Ripped nets that do not end up routed get their copper back.
+        """
+        rc = self.rc
+        params = opts.pop("_params", None) or opts
+        dry = bool(opts.get("dryRun"))
+        locked = bool(opts.get("locked"))
+        keep_if = opts.get("keepIf")
+        requested = list(opts.get("_nets") or [t.net for t in tasks])
+        first = list(opts.get("_first") or [])
+        before = opts.get("_before")
+        best = outcome.get("best")
+        history = _history_rows(outcome, params)
+        pending: List[Dict[str, Any]] = list(records or [])
+        if best is None:
+            self._restore(pending)
+            return _fail(
+                "route_nets found no complete iteration (time limit or cancelled before the "
+                "first pass finished); nothing was written",
+                stopReason=outcome.get("stopReason"),
+                iterations=history,
+                seconds=round(time.time() - t0, 3),
+            )
         written: List[Any] = []
-        if not dry and to_write:
-            try:
+        keep_report = None
+        reverted = False
+        try:
+            if keep_if and before is None:
+                before = rc._net_metrics(requested)
+            if records is None and rip_nets:
+                pending = self._rip_locked(rip_nets)
+            by_net: Dict[str, List[Dict[str, Any]]] = {}
+            for r in pending:
+                by_net.setdefault(r["net"], []).append(r)
+            ctx = rc._context()
+            keep_old: Set[str] = set()
+            while True:
+                old = [
+                    s
+                    for n in sorted(keep_old)
+                    for s in _record_shapes(rc.board, by_net[n], ctx["cu"])
+                ]
+                rows, to_write = self._check_plans(ctx, tasks, best, old, keep_old)
+                newly = {
+                    r["net"]
+                    for r in rows
+                    if r["net"] in by_net and r["status"] != "routed" and r["net"] not in keep_old
+                }
+                if not newly:
+                    break
+                keep_old |= newly
+            for r in rows:
+                if r["net"] in keep_old:
+                    r["lockedRestored"] = True
+            if to_write and (not dry or keep_if):
                 for net, plan, o in to_write:
                     written += rc._write(net, plan, o, locked)
-            except Exception as exc:
-                rc._delete(written)
-                return _fail("Writing the routes failed; the board is unchanged", str(exc))
+            restore_now = [r for r in pending if r["net"] in keep_old]
+            self._restore(restore_now)
+            pending = [r for r in pending if r["net"] not in keep_old]
+            if keep_if and (written or by_net):
+                kept, keep_report = _keep_decision(keep_if, before, rc._net_metrics(requested))
+                if dry:
+                    keep_report["wouldKeep"] = keep_report.pop("kept")
+                if dry or not kept:
+                    rc._delete(written)
+                    written = []
+                    self._restore(pending)
+                    pending = []
+                    reverted = not dry
+            elif dry:
+                self._restore(pending)
+                pending = []
+        except Exception as exc:
+            logger.exception("route_nets apply failed")
+            rc._delete(written)
+            self._restore(pending)
+            return _fail("Writing the routes failed; the board is unchanged", str(exc))
+        rows_all = rows + [dict(s) for s in skipped]
+        index = {n: i for i, n in enumerate(requested)}
+        rows_all.sort(key=lambda r: index.get(r["net"], len(index)))
         counts: Dict[str, int] = {}
-        for r in rows:
+        by_status: Dict[str, List[str]] = {}
+        for r in rows_all:
             counts[r["status"]] = counts.get(r["status"], 0) + 1
+            by_status.setdefault(r["status"], []).append(r["net"])
         ok = counts.get("routed", 0) + counts.get("partial", 0)
         limit = resolve_limit(params)
+        rest = []
+        if counts.get("alreadyConnected"):
+            rest.append(f"{counts['alreadyConnected']} already connected")
+        if counts.get("nothingToRoute"):
+            rest.append(f"{counts['nothingToRoute']} with nothing to route")
         out: Dict[str, Any] = {
-            "success": ok > 0,
+            "success": ok > 0 and not reverted,
             "message": (
                 f"{'Planned' if dry else 'Routed'} {counts.get('routed', 0)} of {len(tasks)} nets "
                 f"completely ({counts.get('partial', 0)} partial, {counts.get('rejected', 0)} "
                 f"rejected, {counts.get('failed', 0)} failed) after {len(history)} iteration(s); "
-                f"stop: {outcome.get('stopReason')}"
+                f"stop: {outcome.get('stopReason')}" + (f"; {', '.join(rest)}" if rest else "")
             ),
             "statusCounts": counts,
+            "netsByStatus": by_status,
             "bestIteration": best["iteration"],
             "stopReason": outcome.get("stopReason"),
-            "written": bool(not dry and to_write),
+            "written": bool(written) and not dry,
             "dryRun": dry,
             "seconds": round(time.time() - t0, 3),
         }
+        if first:
+            out["routingOrder"] = [t.net for t in tasks]
+        if by_net:
+            out["lockedRipped"] = {
+                "nets": sorted(by_net),
+                "items": sum(len(v) for v in by_net.values()),
+                "restoredNets": sorted(keep_old),
+            }
+        if keep_report is not None:
+            out["keepIf"] = keep_report
         out.update(summarize_items(history, limit, "iterations"))
-        out.update(summarize_items(rows, limit, "nets"))
-        if skipped:
-            out["alreadyConnected"] = [s["net"] for s in skipped][:20]
-        if not ok:
+        out.update(summarize_items(rows_all, limit, "nets"))
+        alr = by_status.get("alreadyConnected") or []
+        if alr:
+            out["alreadyConnected"] = alr[:20]
+        if reverted:
+            out["message"] = (
+                f"Not kept (keepIf {keep_if}): the routes did not improve the requested nets; "
+                "the board is unchanged"
+            )
+            out["errorDetails"] = (
+                f"unconnected {keep_report['before']['unconnected']} -> "
+                f"{keep_report['after']['unconnected']}, length "
+                f"{keep_report['before']['lengthMm']} -> {keep_report['after']['lengthMm']} mm"
+            )
+        elif not ok:
             out["errorDetails"] = "no net could be routed without collisions"
-        if dry:
+        if dry or not out["written"]:
             out["_skipAutoSave"] = True
         return out
+
+
+def _keep_decision(mode, before, after):
+    from commands.astar_router import keep_decision
+
+    return keep_decision(mode, before, after)
+
+
+def _plan_shapes(net: str, plan: Any, opts: Dict[str, Any], cu: Sequence[str]) -> List[cg.Shape]:
+    out = [
+        cg.Shape("capsule", (a[0], a[1], b[0], b[1], w / 2), [layer], net, "track")
+        for layer, a, b, w in plan.tracks
+    ]
+    out += [
+        cg.Shape(
+            "circle", (x, y, opts["viaSize"] / 2), cu, net, "via", meta={"drill": opts["viaDrill"]}
+        )
+        for x, y in plan.vias
+    ]
+    return out
+
+
+def _record_shapes(board: Any, records: Sequence[Dict[str, Any]], cu: Sequence[str]):
+    """Obstacle shapes of ripped tracks/arcs/vias (``astar_support.record_item`` records)."""
+    out: List[cg.Shape] = []
+    for r in records:
+        if r["cls"] == "PCB_VIA":
+            x, y = r["pos"][0] / cg.NM, r["pos"][1] / cg.NM
+            out.append(
+                cg.Shape(
+                    "circle",
+                    (x, y, r["size"] / cg.NM / 2),
+                    cu,
+                    r["net"],
+                    "via",
+                    meta={"drill": r["drill"] / cg.NM},
+                )
+            )
+            continue
+        try:
+            layer = board.GetLayerName(r["layer"])
+        except Exception:
+            continue
+        pts = [r["start"]] + ([r["mid"]] if "mid" in r else []) + [r["end"]]
+        hw = r["width"] / cg.NM / 2
+        for a, b in zip(pts, pts[1:]):
+            out.append(
+                cg.Shape(
+                    "capsule",
+                    (a[0] / cg.NM, a[1] / cg.NM, b[0] / cg.NM, b[1] / cg.NM, hw),
+                    [layer],
+                    r["net"],
+                    "track",
+                )
+            )
+    return out
+
+
+def _nothing_reply(nets: Sequence[str], skipped: List[Dict[str, Any]], t0: float):
+    counts: Dict[str, int] = {}
+    by_status: Dict[str, List[str]] = {}
+    for r in skipped:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+        by_status.setdefault(r["status"], []).append(r["net"])
+    if set(counts) == {"alreadyConnected"}:
+        message = "Every net is already connected; nothing to route"
+    else:
+        parts = []
+        if counts.get("alreadyConnected"):
+            parts.append(f"{counts['alreadyConnected']} already connected")
+        if counts.get("nothingToRoute"):
+            parts.append(f"{counts['nothingToRoute']} with nothing to route")
+        message = "Nothing to route: " + ", ".join(parts)
+    return {
+        "success": True,
+        "message": message,
+        "statusCounts": counts,
+        "netsByStatus": by_status,
+        "nets": skipped,
+        "netsCount": len(skipped),
+        "alreadyConnected": (by_status.get("alreadyConnected") or [])[:20],
+        "written": False,
+        "seconds": round(time.time() - t0, 3),
+        "_skipAutoSave": True,
+    }
 
 
 def _route_params(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -700,12 +1023,38 @@ def _route_params(params: Dict[str, Any]) -> Dict[str, Any]:
         "otherLayerCost",
         "viaCost",
         "gridStep",
+        "allowViaInPad",
     )
     return {k: params[k] for k in keys if k in params}
 
 
 def _history_rows(outcome: Dict[str, Any], params: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [{k: v for k, v in h.items() if not k.startswith("_")} for h in outcome["history"]]
+
+
+def _first(params: Dict[str, Any], nets: Sequence[str]) -> List[str]:
+    """The validated ``first`` order hint (nets routed before the rest)."""
+    first = params.get("first")
+    if first is None:
+        return []
+    if not isinstance(first, list) or not all(isinstance(n, str) and n for n in first):
+        raise ValueError("first must be a list of net names")
+    if len(set(first)) != len(first):
+        raise ValueError("first lists a net twice")
+    stray = [n for n in first if n not in nets]
+    if stray:
+        raise ValueError(f"first names nets that are not in nets: {stray}")
+    return list(first)
+
+
+def _include_locked(params: Dict[str, Any]) -> bool:
+    """``includeLocked`` (alias ``ripLocked``)."""
+    val = params.get("includeLocked")
+    if val is None:
+        val = params.get("ripLocked", False)
+    if not isinstance(val, bool):
+        raise ValueError("includeLocked must be true or false")
+    return val
 
 
 def _validate(params: Dict[str, Any]):

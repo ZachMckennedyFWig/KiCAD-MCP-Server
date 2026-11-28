@@ -6,6 +6,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { rectBox } from "./rect-schema.js";
 import { logger } from "../logger.js";
 
 // Command function type for KiCAD script calls
@@ -728,8 +729,7 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
         .describe(
           '"inline" (default): image returned directly; "file": written to disk, filePath returned',
         ),
-      region: z
-        .object({ x0: z.number(), y0: z.number(), x1: z.number(), y1: z.number() })
+      region: rectBox
         .optional()
         .describe("Crop window in mm (KiCad board coordinates). Default: board outline + 1 mm"),
       scale: z

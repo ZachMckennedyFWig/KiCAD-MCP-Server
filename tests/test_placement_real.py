@@ -328,6 +328,191 @@ def test_find_panel_tabs_avoids_parts_near_seam(pcbnew, tmp_path):
         assert not (16.0 < t < 24.0)  # C3 sits at x 18.5-21.5 right above the seam
 
 
+# ------------------------------------------------------------------ supply pins / coverage
+
+
+def _with_strap(pcbnew, tmp_path):
+    """The test board with U1 pin 1 turned into an address strap tied to +3V3 (pin types
+    on the pads, as a board synced from the schematic has them)."""
+    board, path = _build(pcbnew, tmp_path)
+    u1 = board.FindFootprintByReference("U1")
+    v33 = board.GetNetsByName()["+3V3"]
+    for pad in u1.Pads():
+        if pad.GetNumber() == "1":
+            pad.SetNet(v33)
+            pad.SetPinType("input")
+            pad.SetPinFunction("A0")
+        elif pad.GetNumber() == "8":
+            pad.SetPinType("power_in")
+            pad.SetPinFunction("VCC")
+    pcbnew.SaveBoard(str(path), board)
+    return pcbnew.LoadBoard(str(path)), path
+
+
+def test_place_supporting_parts_serves_vcc_not_strap(pcbnew, tmp_path):
+    board, _ = _with_strap(pcbnew, tmp_path)
+    r = _routes(board)
+    res = r["place_supporting_parts"]({"ic": "U1", "kinds": ["decoupling"], "dryRun": True})
+    assert res["success"] and res["pinRoles"] == "board"
+    # C2 already serves pin 8; the round-robin used to hand C1 the A0 strap (pin 1)
+    assert [(p["ref"], p["pin"], p.get("pinName")) for p in res["placed"]] == [("C1", "8", "VCC")]
+    over = r["place_supporting_parts"]({"ic": "U1", "refs": ["C1"], "pin": "1", "dryRun": True})
+    assert over["success"] and over["placed"][0]["pin"] == "1"
+    bad = r["place_supporting_parts"]({"ic": "U1", "refs": ["C1"], "pin": "4"})
+    assert not bad["success"] and "GND" in bad["message"]
+
+
+def test_place_supporting_parts_list_skips_another_ics_cap(pcbnew, tmp_path):
+    """A listed cap that already sits next to another IC's supply pin on the shared rail
+    is not taken (respectCurrentOwner), unless asked."""
+    from utils.footprint_swap import load_library_footprint
+
+    board, path = _with_strap(pcbnew, tmp_path)
+    u2 = load_library_footprint(_lib("Package_SO"), "SOIC-8_3.9x4.9mm_P1.27mm")
+    u2.SetReference("U2")
+    u2.SetPosition(_v(pcbnew, 30, 10))
+    board.Add(u2)
+    nets = board.GetNetsByName()
+    for pad in u2.Pads():
+        pad.SetNet(nets[{"8": "+3V3", "4": "GND"}.get(pad.GetNumber(), "OUT")])
+    c4 = load_library_footprint(_lib("Capacitor_SMD"), "C_0603_1608Metric")
+    c4.SetReference("C4")
+    c4.SetPosition(_v(pcbnew, 33.5, 6.5))  # next to U2 pin 8
+    board.Add(c4)
+    for pad in c4.Pads():
+        pad.SetNet(nets["+3V3" if pad.GetNumber() == "1" else "GND"])
+    pcbnew.SaveBoard(str(path), board)
+    board = pcbnew.LoadBoard(str(path))
+    r = _routes(board)
+    res = r["place_supporting_parts"]({"ic": "U1", "refs": ["C1", "C4"], "dryRun": True})
+    assert [p["ref"] for p in res["placed"]] == ["C1"]
+    assert res["skipped"][0]["ref"] == "C4" and "U2" in res["skipped"][0]["reason"]
+    auto = r["place_supporting_parts"]({"ic": "U1", "kinds": ["decoupling"], "dryRun": True})
+    assert "C4" not in [p["ref"] for p in auto["placed"]]
+    taken = r["place_supporting_parts"](
+        {"ic": "U1", "refs": ["C4"], "respectCurrentOwner": False, "dryRun": True}
+    )
+    assert [p["ref"] for p in taken["placed"]] == ["C4"]
+    audit = r["check_support_proximity"]({"refs": ["U2"]})
+    assert audit["tooFarCount"] == 0 and audit["checked"] >= 1
+
+
+def test_decap_coverage_lists_supply_pins(pcbnew, tmp_path):
+    board, _ = _with_strap(pcbnew, tmp_path)
+    res = _routes(board)["decap_coverage"]({})
+    assert res["success"] and res["pinRoles"] == "board"
+    rows = {(p["ic"], p["pin"]): p for p in res["pins"]}
+    assert set(rows) == {("U1", "8")}  # pin 1 (A0 strap) is not a supply pin
+    assert rows[("U1", "8")]["cap"] == "C2" and rows[("U1", "8")]["distanceMm"] < 4
+    assert res["uncoveredCount"] == 0
+
+
+# ------------------------------------------------------------------ panels: existing panel
+
+
+def _two_board_panel(pcbnew, tmp_path):
+    from commands.panelize import PanelCommands
+
+    pa, pb_ = _panel_inputs(pcbnew, tmp_path)
+    out = tmp_path / "joined.kicad_pcb"
+    res = PanelCommands(lambda: None).panelize(
+        {
+            "boards": [{"path": str(pa), "x": 0, "y": 0}, {"path": str(pb_), "x": 0, "y": 32}],
+            "output": str(out),
+        }
+    )
+    assert res["success"] and res["tabs"] >= 2, res
+    return out
+
+
+def test_find_panel_tabs_on_joined_panel(pcbnew, tmp_path):
+    from commands.panelize import PanelCommands
+
+    out = _two_board_panel(pcbnew, tmp_path)
+    res = PanelCommands(lambda: None).find_panel_tabs({"panelPath": str(out)})
+    assert res["success"], res
+    assert res["seamSource"] == "outline" and res["mouseBitesIgnored"] >= 2
+    seams = [s for s in res["seams"] if s["seam"]["edges"] == [30.0, 32.0]]
+    assert len(seams) == 1
+    seam = seams[0]
+    assert seam["existingTabs"] and all(t["clear"] for t in seam["existingTabs"])
+    assert not any(b["item"].startswith("MB") for b in seam["blockers"])
+    assert seam["tabs"]
+
+
+def test_find_panel_tabs_ignore_nets_reports_vias(pcbnew, tmp_path):
+    from commands.panelize import PanelCommands
+
+    out = _two_board_panel(pcbnew, tmp_path)
+    cmd = PanelCommands(lambda: None)
+    first = cmd.find_panel_tabs({"panelPath": str(out)})
+    seam = [s for s in first["seams"] if s["seam"]["edges"] == [30.0, 32.0]][0]
+    t = seam["tabs"][0]
+    panel = pcbnew.LoadBoard(str(out))
+    via = pcbnew.PCB_VIA(panel)
+    via.SetPosition(_v(pcbnew, t, 29.4))
+    via.SetWidth(pcbnew.FromMM(0.6))
+    via.SetDrill(pcbnew.FromMM(0.3))
+    via.SetNet(panel.GetNetsByName()["GND"])
+    panel.Add(via)
+    uid = via.m_Uuid.AsString()
+    pcbnew.SaveBoard(str(out), panel)
+    blocked = cmd.find_panel_tabs({"panelPath": str(out)})
+    bseam = [s for s in blocked["seams"] if s["seam"]["edges"] == [30.0, 32.0]][0]
+    assert any(b["item"] == "via GND" for b in bseam["blockers"])
+    assert all(abs(x - t) >= 2.0 for x in bseam["tabs"])
+    freed = cmd.find_panel_tabs({"panelPath": str(out), "ignoreNets": ["GND"]})
+    fseam = [s for s in freed["seams"] if s["seam"]["edges"] == [30.0, 32.0]][0]
+    assert t in fseam["tabs"]
+    assert [e["uuid"] for e in fseam["wouldRemove"]] == [uid]
+    assert "to remove" in freed["message"]
+
+
+# ------------------------------------------------------------------ restore_region
+
+
+def test_restore_region_moves_parts_back_and_merges_routing(pcbnew, tmp_path):
+    import shutil
+
+    ref_board, ref_path = _build(pcbnew, tmp_path, "ref.kicad_pcb")
+    work_path = tmp_path / "work.kicad_pcb"
+    shutil.copyfile(ref_path, work_path)
+    work = pcbnew.LoadBoard(str(work_path))
+    c2 = work.FindFootprintByReference("C2")
+    c2.SetPosition(_v(pcbnew, 30, 20))
+    c2.SetOrientationDegrees(90)
+    for t in work.GetTracks():  # the "resize" also shifted the GND stub and its via
+        t.Move(_v(pcbnew, 1, 0))
+    pcbnew.SaveBoard(str(work_path), work)
+    work = pcbnew.LoadBoard(str(work_path))
+    r = _routes(work)
+    region = {"x1": 5, "y1": 5, "x2": 25, "y2": 25}
+    before = _sig(work)
+    dry = r["restore_region"]({"fromBoard": str(ref_path), "region": region, "dryRun": True})
+    assert dry["success"] and dry["dryRun"], dry
+    assert dry["parts"]["toMove"] == 1 and dry["moves"][0]["ref"] == "C2"
+    assert dry["parts"]["alreadyInPlace"] == 1  # U1
+    assert dry["routing"]["added"]["count"] == 2 and dry["routing"]["removed"]["count"] == 2
+    assert _sig(work) == before and dry.get("_skipAutoSave")
+    res = r["restore_region"]({"fromBoard": str(ref_path), "region": region})
+    assert res["success"] and not res.get("_skipAutoSave"), res
+    assert _pos(work, "C2") == (18.5, 11.0)
+    assert abs(work.FindFootprintByReference("C2").GetOrientationDegrees()) < 0.01
+    assert _pos(work, "C1") == (40.0, 25.0)  # outside the region: untouched
+    ref_tracks = sorted(
+        (t.GetStart().x, t.GetStart().y, t.GetEnd().x, t.GetEnd().y)
+        for t in pcbnew.LoadBoard(str(ref_path)).GetTracks()
+    )
+    got = sorted(
+        (t.GetStart().x, t.GetStart().y, t.GetEnd().x, t.GetEnd().y) for t in work.GetTracks()
+    )
+    assert got == ref_tracks
+    again = r["restore_region"]({"fromBoard": str(ref_path), "region": region, "dryRun": True})
+    assert again["parts"]["toMove"] == 0 and again["parts"]["alreadyInPlace"] == 2
+    bad = r["restore_region"]({"fromBoard": str(ref_path)})
+    assert not bad["success"] and "region" in bad["message"]
+
+
 # ------------------------------------------------------------------ DRC exclusions
 
 

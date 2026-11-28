@@ -419,6 +419,45 @@ def test_escape_audit_flags_a_boxed_pin(pcbnew, board):
     assert "U1.10" not in boxed  # the other row escapes
 
 
+def test_escape_audit_counts_a_pad_touching_its_pour_as_connected(pcbnew, board):
+    """#32: the fill meets the pad's edge although the pad centre lies outside it."""
+    pad = _pad(board, "R1", "2")
+    px, _ = _xy(pcbnew, pad.GetPosition())
+    z = pcbnew.ZONE(board)
+    z.SetLayer(pcbnew.F_Cu)
+    z.SetNet(board.FindNet("GND"))
+    z.SetPadConnection(pcbnew.ZONE_CONNECTION_FULL)
+    # the pour's right edge cuts through R1.2, short of its centre
+    for x, y in [(6, 6), (px - 0.2, 6), (px - 0.2, 14), (6, 14)]:
+        z.AppendCorner(_v(pcbnew, x, y), -1)
+    board.Add(z)
+    # tracks and vias may not escape anywhere near R1, the pour may
+    ka = pcbnew.ZONE(board)
+    ka.SetIsRuleArea(True)
+    ka.SetDoNotAllowTracks(True)
+    ka.SetDoNotAllowVias(True)
+    ka.SetDoNotAllowZoneFills(False)
+    ka.SetDoNotAllowPads(False)
+    ka.SetDoNotAllowFootprints(False)
+    ls = pcbnew.LSET()
+    for lid in board.GetEnabledLayers().CuStack():
+        ls.AddLayer(lid)
+    ka.SetLayerSet(ls)
+    for x, y in [(7, 7), (13, 7), (13, 13), (7, 13)]:
+        ka.AppendCorner(_v(pcbnew, x, y), -1)
+    board.Add(ka)
+    pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+    assert not z.HitTestFilledArea(pcbnew.F_Cu, pad.GetPosition(), 0)  # centre not in fill
+    res = _repair(board).escape_audit({"refs": ["R1"], "nets": ["GND"], "includeOk": True})
+    assert res["success"] and res["counts"]["boxed"] == 0, res
+    ok = {r["pin"]: r for r in res["ok"]}
+    assert "pour" in ok["R1.2"]["escapes"]
+    # without the pour the same pin is boxed in by the keepout
+    board.Delete(z)
+    res = _repair(board).escape_audit({"refs": ["R1"], "nets": ["GND"]})
+    assert res["counts"]["boxed"] == 1, res
+
+
 def test_check_decap_orientation(pcbnew, board):
     res = _repair(board).check_decap_orientation({"refs": ["U1"]})
     assert res["success"] and res["counts"]["swapped"] == 1, res
@@ -442,6 +481,36 @@ def test_delete_trace_accepts_a_unique_uuid_prefix(pcbnew, board):
     res = rc.delete_trace({"traceUuid": _uuid(t)[:8]})
     assert res["success"] and res["uuid"] == _uuid(t)
     assert all(_uuid(x) != res["uuid"] for x in board.GetTracks())
+
+
+def test_delete_trace_by_position_names_the_item_and_refuses_ties(pcbnew, board):
+    """#23: delete_trace {position} said nothing about what it deleted."""
+    from commands.routing import RoutingCommands
+
+    a1 = _track(pcbnew, board, "A", (2, 30), (6, 30), width=0.2)
+    a2 = _track(pcbnew, board, "A", (6, 30), (9, 30), width=0.2)
+    b = _track(pcbnew, board, "B", (2, 32), (9, 32), width=0.4)
+    rc = RoutingCommands(board)
+    # too far: 0.8 mm from B's edge with the default 0.5 mm tolerance
+    miss = rc.delete_trace({"position": {"x": 4, "y": 33}})
+    assert miss["success"] is False and miss["message"] == "No track found"
+    assert miss["nearest"]["uuid"] == _uuid(b) and miss["nearest"]["distanceMm"] == 0.8
+    # the joint of a1 and a2: a tie, nothing deleted
+    tie = rc.delete_trace({"position": {"x": 6, "y": 30}})
+    assert tie["success"] is False and len(tie["candidates"]) == 2
+    assert {c["uuid"] for c in tie["candidates"]} == {_uuid(a1), _uuid(a2)}
+    assert len(board.GetTracks()) >= 3
+    # a larger tolerance reaches B; the reply names it
+    res = rc.delete_trace({"position": {"x": 4, "y": 33, "unit": "mm"}, "tolerance": 1})
+    assert res["success"], res
+    d = res["deleted"]
+    assert d["uuid"] == _uuid(b) and d["net"] == "B" and d["layer"] == "F.Cu"
+    assert d["start"] == [2, 32] and d["end"] == [9, 32] and res["distanceMm"] == 0.8
+    assert "B" in res["message"] and _uuid(b) in res["message"]
+    assert _uuid(b) not in {_uuid(t) for t in board.GetTracks()}
+    # unit defaults to mm (a missing unit used to raise KeyError)
+    res = rc.delete_trace({"position": {"x": 3, "y": 30.05}})
+    assert res["success"] and res["uuid"] == _uuid(a1)
 
 
 def test_merge_routes_copies_zones_inside_the_region(pcbnew, board, tmp_path):

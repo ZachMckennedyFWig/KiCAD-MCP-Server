@@ -43,6 +43,14 @@ Reusing it
 
 ``job_status`` / ``job_list`` / ``job_cancel`` / ``job_apply`` are exposed as
 MCP tools by ``commands/job_commands.py`` and work for every job kind.
+
+Completion files
+----------------
+``JOBS.set_notify_file(job_id, path)`` (the dispatcher calls it for any command
+called with ``notifyFile`` whose reply is ``{"async": true, "jobId": ...}``, see
+``utils/call_options.py``) makes the job write a small JSON file at ``path`` when it
+ends, so a client can wait on the file instead of polling ``job_status``. The format
+is in ``utils/notify_file.py``.
 """
 
 from __future__ import annotations
@@ -103,6 +111,10 @@ class Job:
         self.soft_stop_processes: set = set()
         self.lock = threading.RLock()
         self.thread: Optional[threading.Thread] = None
+        # Completion file (notifyFile): written once when the job ends.
+        self.notify_file: Optional[str] = None
+        self.notified = False
+        self.notify_error: Optional[str] = None
 
     # -- read side -------------------------------------------------------
     def elapsed(self) -> float:
@@ -154,6 +166,11 @@ class Job:
                 out["result"] = self.result
             if self.applied is not None:
                 out["applyResult"] = self.applied
+            if self.notify_file:
+                out["notifyFile"] = self.notify_file
+                out["notified"] = self.notified
+                if self.notify_error:
+                    out["notifyError"] = self.notify_error
             return out
 
 
@@ -274,6 +291,7 @@ class JobManager:
                 job.finished_at = time.time()
                 if state == "succeeded":
                     job.progress = 1.0
+            _notify(job)
             if state != "succeeded" and cleanup_fn is not None:
                 # Nothing can be applied from a failed/cancelled job: free its files now.
                 try:
@@ -308,6 +326,23 @@ class JobManager:
             return None
         job.cancel_event.set()
         _kill_all(job)
+        return job
+
+    def set_notify_file(self, job_id: str, path: str) -> Optional[Job]:
+        """Write a completion file at ``path`` when the job ends (at once if it has ended).
+
+        ``path`` must already be validated (``notify_file.validate_notify_path``).
+        """
+        job = self.get(job_id)
+        if job is None:
+            return None
+        with job.lock:
+            job.notify_file = path
+            job.notified = False
+            job.notify_error = None
+            finished = job.state in FINISHED_STATES and job.finished_at is not None
+        if finished:
+            _notify(job)
         return job
 
     def wait(self, job_id: str, timeout: Optional[float] = None) -> Optional[Job]:
@@ -354,6 +389,47 @@ class JobManager:
                         cleanup(job)
                     except Exception:
                         pass
+
+
+def _notify(job: Job) -> None:
+    """Write the job's completion file, once (no-op without a notify file)."""
+    from utils.notify_file import build_notification, write_notification
+
+    with job.lock:
+        path = job.notify_file
+        if not path or job.notified or job.state not in FINISHED_STATES:
+            return
+        job.notified = True
+        result = job.result
+        state = job.state
+        message = job.message
+        if isinstance(result, dict) and result.get("message"):
+            message = str(result.get("message"))
+        if state == "succeeded" and job.apply_fn is not None:
+            next_step = (
+                f"Call job_apply with jobId {job.id} to write the result into the board "
+                "(job_status shows the full result)."
+            )
+        elif state == "succeeded":
+            next_step = f"Call job_status with jobId {job.id} for the full reply."
+        else:
+            next_step = f"Call job_status with jobId {job.id} for the log and details."
+        payload = build_notification(
+            job_id=job.id,
+            tool=job.kind,
+            state=state,
+            elapsed_seconds=job.elapsed(),
+            finished_at=_iso(job.finished_at),
+            message=message,
+            result=result,
+            error=job.error,
+            next_step=next_step,
+            notify_path=path,
+        )
+    error = write_notification(path, payload)
+    if error:
+        with job.lock:
+            job.notify_error = error
 
 
 def _kill_all(job: Job) -> None:

@@ -465,6 +465,63 @@ def test_save_false_keeps_changes_in_memory(cm, iface):
     assert any("in memory only" in w for w in reply["warnings"])
 
 
+def test_save_false_refuses_a_disk_reading_job(cm, iface):
+    """MCP_ISSUES #36: with save=false, DRC/exports/autoroute would read the stale file."""
+    reply = run(cm, "kicad.route_connection(net='A')\nkicad.run_drc()", save=False)
+    assert reply["success"] is False
+    message = reply["error"]["message"]
+    assert "save=false" in message and "saveFirst=True" in message and "allowStale=True" in message
+    assert [c for c, _ in iface.log] == ["route_connection"]  # run_drc never ran
+    assert iface.saves == 0
+
+
+def test_save_false_refusal_with_check_false_returns_the_failure(cm, iface):
+    reply = run(
+        cm,
+        "kicad.route_connection(net='A')\nresult = kicad.call('run_drc', {}, check=False)",
+        save=False,
+    )
+    assert reply["result"]["success"] is False
+    assert "staleBoard" in reply["result"]
+
+
+def test_save_false_save_first_saves_before_the_job(cm, iface):
+    reply = run(
+        cm,
+        "kicad.route_connection(net='A')\nresult = kicad.run_drc(saveFirst=True)['diskVersion']",
+        save=False,
+    )
+    assert reply["result"] == 1  # DRC saw the routed board
+    assert iface.saves == 1
+    assert "saveFirst" not in iface.log[-1][1]
+    # Nothing was changed after the save: the board is not left marked unsaved.
+    assert not (iface._last_auto_save_status or {}).get("memChangesUnsaved")
+
+
+def test_save_false_allow_stale_runs_on_the_saved_file(cm, iface):
+    reply = run(
+        cm,
+        "kicad.route_connection(net='A')\nresult = kicad.run_drc(allowStale=True)['diskVersion']",
+        save=False,
+    )
+    assert reply["result"] == 0  # the saved file, as asked
+    assert iface.log[-1] == ("run_drc", {"allowStale": True})  # passed on to the dispatcher
+    assert any("without this program's unsaved edits" in w for w in reply["warnings"])
+    assert iface._last_auto_save_status["memChangesUnsaved"] is True
+
+
+def test_save_false_without_edits_runs_the_job(cm, iface):
+    reply = run(cm, "result = kicad.run_drc()['diskVersion']", save=False)
+    assert reply["success"] is True and reply["result"] == 0
+
+
+def test_save_first_also_saves_edits_left_by_an_earlier_program(cm, iface):
+    run(cm, "kicad.route_connection(net='A')", save=False)
+    assert iface._last_auto_save_status["memChangesUnsaved"] is True
+    reply = run(cm, "result = kicad.run_drc(saveFirst=True)['diskVersion']")
+    assert reply["result"] == 1 and iface.saves == 1
+
+
 def test_flush_before_commands_that_read_the_file(cm, iface):
     reply = run(cm, "kicad.route_connection(net='A')\nresult = kicad.run_drc()['diskVersion']")
     assert reply["result"] == 1  # DRC saw the routed board

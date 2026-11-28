@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 try:
     import numpy as np
@@ -430,6 +430,11 @@ def _merge(plans: Sequence[Any]):
     for p in plans:
         if p is None:
             continue
+        # keep neck-down marks (leg tracks narrowed near the pads) for the exact check
+        for i in getattr(p, "neck_tracks", None) or ():
+            m.neck_tracks.add(len(m.tracks) + i)
+        if getattr(p, "neck_clearance", None) is not None:
+            m.neck_clearance = p.neck_clearance
         m.tracks += p.tracks
         m.vias += p.vias
         m.length += p.length
@@ -471,6 +476,8 @@ class BundlePlanner:
         # member-to-member clearance override (a differential pair's gap)
         mc = params.get("memberClearance")
         self.member_clr: Optional[float] = float(mc) if mc else None
+        # members whose legs needed the neck-down (params["_neck"])
+        self.necked: Set[str] = set()
 
     # ----------------------------------------------------------- members
     def _members(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -1107,7 +1114,10 @@ class BundlePlanner:
         return legs
 
     def _leg(self, members, order, trunk_plans, legs, mi, side, allow_vias):
-        from commands.astar_router import _simplify
+        """One fan-in/fan-out leg. With a neck-down spec (``params["_neck"]``, from
+        route_diff_pair's ``neckDown``) the leg may narrow within ``withinMm`` of its pad:
+        mode "auto" tries the full width first, "always" only the narrow one."""
+        from commands.astar_router import _apply_neck, _simplify
 
         rc, ctx = self.rc, self.ctx
         cu = ctx["cu"]
@@ -1168,15 +1178,29 @@ class BundlePlanner:
         steps = [opts["gridStep"]]
         if opts["refine"] and opts["gridStep"] / 2 >= 0.025:
             steps.append(opts["gridStep"] / 2)
+        neck = self.params.get("_neck")
+        if neck is not None:
+            neck = dict(neck, points=[(round(pad_xy[0], 4), round(pad_xy[1], 4))])
+        tries = []
+        if neck is None or neck.get("mode") != "always":
+            tries += [(st, None) for st in steps]
+        if neck is not None:
+            tries += [(st, neck) for st in steps]
         plan, reason = None, ""
-        for step in steps:
+        for step, nk in tries:
             if time.time() > self.deadline:
                 return None, f"{what}: time budget exhausted"
             o = dict(opts, gridStep=step)
+            if nk is not None:
+                o["neck"] = nk
             plan, st = rc._plan(ctx, m["net"], src, [(tx, ty, tl)], o, extra, window)
             if plan is not None:
                 plan = _simplify(grid_tail_fix(plan.points, step), m["opts"]["width"])
+                if nk is not None:
+                    _apply_neck(plan, nk)
                 if not rc._check(ctx, m["net"], plan, opts, extra):
+                    if nk is not None:
+                        self.necked.add(m["net"])
                     break
                 reason = "the grid path fails the exact clearance check"
                 plan = None

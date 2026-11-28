@@ -4,7 +4,9 @@
 * ``tidy_silkscreen``  -- re-place / resize reference designators using stroke geometry.
 * ``add_pin_labels``   -- silk labels beside connector pins.
 * ``cleanup_dangling`` -- trim dangling track stubs back to their junction, drop
-                          orphan vias, verified against KiCad connectivity.
+                          orphan vias, replace one-layer "corner" vias with a plain track
+                          joint, flag (optionally remove) stale fan-out copper that shorts
+                          other-net pads, verified against KiCad connectivity.
 
 Reference prototypes: ``finish_pours.py``, ``via_fence.py``, ``silk_place.py``,
 ``silk_labels.py`` in the CD_Mainboard project.
@@ -24,19 +26,16 @@ import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pcbnew
-
 from commands.finishing_geom import (
     BBox,
     ParamError,
     ShapeIndex,
     as_obstacle,
     board_outline,
-    circle_obstacle,
-    disk_hits,
-    obstacle_box,
-    segment_obstacle,
     box_of,
+    circle_obstacle,
     copper_layers,
+    disk_hits,
     grow,
     in_box,
     inset_poly,
@@ -48,6 +47,7 @@ from commands.finishing_geom import (
     netclass_clearance_fn,
     no_board,
     num,
+    obstacle_box,
     pad_layers,
     parse_point,
     parse_region,
@@ -58,8 +58,9 @@ from commands.finishing_geom import (
     resolve_net,
     restore_fills,
     seg_intersection_t,
-    snapshot_fills,
+    segment_obstacle,
     shape_box,
+    snapshot_fills,
     to_mm,
     to_nm,
     vec,
@@ -1029,6 +1030,14 @@ class FinishingCommands:
         region = parse_region(params.get("region"))
         dry_run = bool(params.get("dryRun", False))
         remove_vias = bool(params.get("removeVias", True))
+        # A via whose every connection is on one layer (DRC via_dangling "connected on only
+        # one layer") carries nothing between layers: the tracks meeting there are joined
+        # directly and the via goes. On by default: connectivity is unchanged (and checked),
+        # and the via only costs a hole and blocks the other layers.
+        replace_corner = params.get("replaceCornerVias", True) is not False
+        stale_mode = str(params.get("staleFanout", "report")).lower()
+        if stale_mode not in ("report", "remove", "ignore"):
+            raise ParamError("staleFanout must be 'report', 'remove' or 'ignore'")
         max_iter = int(num(params, "maxIterations", 50))
         limit = int(num(params, "limit", 50))
         if net_filter:
@@ -1077,7 +1086,18 @@ class FinishingCommands:
         def detach(item: Any) -> None:
             removed.append(detach_board_item(board, item))
 
+        stale: List[Dict[str, Any]] = []
+        stale_items: List[Any] = []
+        if stale_mode != "ignore":
+            for item, info in self._stale_fanout(board, in_scope):
+                stale.append(describe(item, "staleFanout", **info))
+                if stale_mode == "remove" and info["fanout"]:
+                    stale_items.append(item)
+
         try:
+            for item in stale_items:
+                actions.append(describe(item, "removed", reason="staleFanout"))
+                detach(item)
             for _ in range(max(max_iter, 1)):
                 changed = False
                 board.BuildConnectivity()
@@ -1136,6 +1156,35 @@ class FinishingCommands:
                             actions.append(describe(v, "removed", reason=why))
                             detach(v)
                             changed = True
+                # Only on fresh connectivity: items detached above are still listed by
+                # this pass's `conn`, and a via's track count must not include them.
+                if replace_corner and not changed:
+                    for v in list(board.GetTracks()):
+                        if not is_via(v) or not in_scope(v):
+                            continue
+                        plan = self._corner_via_plan(board, conn, v)
+                        if plan is None:
+                            continue
+                        layer, snaps = plan
+                        c = v.GetPosition()
+                        centre = pcbnew.VECTOR2I(int(c.x), int(c.y))
+                        for t, at_start in snaps:
+                            ref_pt = t.GetStart() if at_start else t.GetEnd()
+                            old = pcbnew.VECTOR2I(int(ref_pt.x), int(ref_pt.y))
+                            if old.x == centre.x and old.y == centre.y:
+                                continue
+                            (t.SetStart if at_start else t.SetEnd)(centre)
+                            trimmed.append((t, at_start, old))
+                        actions.append(
+                            describe(
+                                v,
+                                "replacedWithJoint",
+                                reason="connected on one layer only",
+                                layer=layer_name(board, layer),
+                            )
+                        )
+                        detach(v)
+                        changed = True
                 if not changed:
                     break
 
@@ -1164,6 +1213,7 @@ class FinishingCommands:
             "removedVias": sum(
                 1 for a in actions if a["action"] == "removed" and a["type"] == "via"
             ),
+            "replacedCornerVias": sum(1 for a in actions if a["action"] == "replacedWithJoint"),
             "unresolved": unresolved[:limit],
             "connectivity": {
                 "unconnectedBefore": unconnected_before,
@@ -1173,6 +1223,22 @@ class FinishingCommands:
             "actions": actions[:limit],
             "actionsTruncated": len(actions) > limit,
         }
+        if stale_mode != "ignore":
+            result["staleFanout"] = {
+                "count": len(stale),
+                "removed": len(stale_items) if not (dry_run or rolled_back) else 0,
+                "items": stale[:limit],
+            }
+            if stale:
+                result["staleFanout"]["note"] = (
+                    "copper whose own pad is gone and that overlaps another net's pad (a "
+                    "short; KiCad does not call it dangling because its end sits in pad copper)"
+                    + (
+                        ""
+                        if stale_mode == "remove"
+                        else ". Pass staleFanout: 'remove' to delete the fan-out ones"
+                    )
+                )
         if rolled_back or dry_run:
             self._undo_cleanup(board, removed, trimmed)
             board.BuildConnectivity()
@@ -1338,8 +1404,10 @@ class FinishingCommands:
                 continue
         return hits > 1
 
-    def _orphan_via_reason(self, board: Any, conn: Any, via: Any) -> Optional[str]:
-        """'orphan' when nothing touches the via, 'stub' when only one track does."""
+    @staticmethod
+    def _in_own_zone(board: Any, via: Any) -> bool:
+        """A stitching via inside its own net's zone is valid even when the fill is stale
+        or missing."""
         pos = via.GetPosition()
         nc = via.GetNetCode()
         for z in board.Zones():
@@ -1348,10 +1416,119 @@ class FinishingCommands:
             for lid in zone_copper_layers(z):
                 if not via.IsOnLayer(lid):
                     continue
-                # A stitching via inside its own net's zone is valid even when
-                # the fill is stale or missing.
                 if z.HitTestFilledArea(lid, pos, 0) or poly_contains(z.Outline(), pos.x, pos.y):
-                    return None
+                    return True
+        return False
+
+    def _corner_via_plan(
+        self, board: Any, conn: Any, via: Any
+    ) -> Optional[Tuple[int, List[Tuple[Any, bool]]]]:
+        """(layer, [(track, at_start)] to move onto the via centre) for a via whose tracks
+        are all on one layer, with no pad and no same-net zone; None otherwise.
+
+        Track ends inside the via's copper are snapped to its centre; a track passing
+        through the via body is left alone (it already joins the others there). An arc
+        that does not already end at the centre makes the via unsafe to replace.
+        """
+        if self._in_own_zone(board, via):
+            return None
+        if list(conn.GetConnectedPads(via)):
+            return None
+        tracks = list(conn.GetConnectedTracks(via))
+        if len(tracks) < 2:
+            return None
+        layers = {t.GetLayer() for t in tracks}
+        if len(layers) != 1:
+            return None
+        pos = via.GetPosition()
+        radius = via_width(via) / 2
+        snaps: List[Tuple[Any, bool]] = []
+        for t in tracks:
+            s, e = t.GetStart(), t.GetEnd()
+            ds = math.hypot(s.x - pos.x, s.y - pos.y)
+            de = math.hypot(e.x - pos.x, e.y - pos.y)
+            if min(ds, de) > radius + t.GetWidth() / 2:
+                continue  # passes through the via body
+            if is_arc(t) and min(ds, de) > 1000:
+                return None
+            snaps.append((t, ds <= de))
+        return next(iter(layers)), snaps
+
+    def _stale_fanout(self, board: Any, in_scope: Callable[[Any], bool]):
+        """Tracks/vias that overlap another net's pad and touch no pad of their own net.
+
+        A fan-out stub and via whose pad moved away: the stub's end now sits in another
+        part's pad copper, so DRC's dangling check (which ignores ends inside pads) does
+        not report it, but it is a short. ``fanout`` marks the items safe to remove: vias,
+        and tracks that end on a same-net via or are at most 2 mm long.
+        """
+        pads = []
+        for fp in board.GetFootprints():
+            for pad in fp.Pads():
+                bb = pad.GetBoundingBox()
+                pads.append((pad, (bb.GetLeft(), bb.GetTop(), bb.GetRight(), bb.GetBottom()), fp))
+        cu = copper_layers(board)
+        vias_by_net: Dict[int, List[Any]] = {}
+        for t in board.GetTracks():
+            if is_via(t):
+                vias_by_net.setdefault(t.GetNetCode(), []).append(t)
+        out = []
+        for t in board.GetTracks():
+            if not in_scope(t) or t.GetNetCode() <= 0:
+                continue
+            via = is_via(t)
+            layers = [lid for lid in cu if t.IsOnLayer(lid)] if via else [t.GetLayer()]
+            bb = t.GetBoundingBox()
+            x0, y0, x1, y1 = bb.GetLeft(), bb.GetTop(), bb.GetRight(), bb.GetBottom()
+            own_pad = False
+            hits: List[str] = []
+            for pad, (px0, py0, px1, py1), fp in pads:
+                if px1 < x0 or px0 > x1 or py1 < y0 or py0 > y1:
+                    continue
+                for lid in layers:
+                    if not pad.IsOnLayer(lid):
+                        continue
+                    try:
+                        hit = pad.GetEffectiveShape(lid).Collide(t.GetEffectiveShape(lid), 0)
+                    except Exception:
+                        hit = False
+                    if not hit:
+                        continue
+                    if pad.GetNetCode() == t.GetNetCode():
+                        own_pad = True
+                    else:
+                        hits.append(
+                            "%s.%s [%s]" % (fp.GetReference(), pad.GetNumber(), pad.GetNetname())
+                        )
+                    break
+                if own_pad:
+                    break
+            if own_pad or not hits:
+                continue
+            fanout = via
+            if not via:
+                length = math.hypot(t.GetEnd().x - t.GetStart().x, t.GetEnd().y - t.GetStart().y)
+                ends = (t.GetStart(), t.GetEnd())
+                on_via = any(
+                    v.GetEffectiveShape(t.GetLayer()).Collide(pcbnew.VECTOR2I(p.x, p.y), 0)
+                    for v in vias_by_net.get(t.GetNetCode(), [])
+                    if v.IsOnLayer(t.GetLayer())
+                    for p in ends
+                )
+                fanout = on_via or length <= to_nm(2.0)
+            info = {
+                "overlaps": sorted(set(hits))[:4],
+                "locked": bool(t.IsLocked()),
+                "fanout": bool(fanout),
+                "uuid": t.m_Uuid.AsString(),
+            }
+            out.append((t, info))
+        return out
+
+    def _orphan_via_reason(self, board: Any, conn: Any, via: Any) -> Optional[str]:
+        """'orphan' when nothing touches the via, 'stub' when only one track does."""
+        if self._in_own_zone(board, via):
+            return None
         tracks = list(conn.GetConnectedTracks(via))
         pads = list(conn.GetConnectedPads(via))
         if pads:
