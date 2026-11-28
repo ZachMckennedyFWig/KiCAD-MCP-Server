@@ -453,7 +453,7 @@ def run_process(
         if reason != "exited":
             if stop_file:
                 try:
-                    with open(stop_file, "w", encoding="utf-8") as fh:
+                    with open(stop_file, "w", encoding="utf-8", newline="\n") as fh:
                         fh.write(reason)
                     ctx.log(f"{log_prefix}stop requested ({reason}); waiting for the result")
                     proc.wait(timeout=stop_grace)
