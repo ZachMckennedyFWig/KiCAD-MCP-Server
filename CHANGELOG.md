@@ -6,6 +6,146 @@ All notable changes to the KiCAD MCP Server project are documented here.
 
 ### New Tools
 
+- `kicad_search`: find KiCad operations by words (`query`) or name (`names`) and
+  get them as Python signatures; `detail: "full"` documents every parameter, no
+  arguments gives the categories and a short guide. New worker commands are
+  picked up automatically.
+- `kicad_execute`: run a short Python program in the KiCad worker that calls
+  operations as `kicad.<name>(**params)` (validated against the operation's
+  schema, with the signature in every validation error), uses the live
+  `board`/`pcbnew`, and returns what it prints and its `result`, plus images
+  from view operations. Board changes are saved once per program (and before
+  DRC, exports, renders and reloads); `timeoutSec`, `save`, `maxResultChars`,
+  `maxImages`. Write mode only. See docs/CODE_MODE.md.
+
+- `route_nets {nets, iterations, patience, maxSeconds, async}`: negotiated-congestion (PathFinder)
+  rip-up and reroute of a set of nets on the A* grid. Existing copper is a hard obstacle, the other
+  nets' new routes are a soft present-congestion cost (growing x2 per iteration) plus a history
+  cost on cells that keep colliding; every iteration reroutes every net, so later nets push earlier
+  ones. Stops on convergence, `patience` iterations without improvement, `iterations` or
+  `maxSeconds`. The best iteration is re-checked exactly against the live board and written; nets
+  that still collide are reported, not written. `async: true` runs the search as a Python job
+  (`job_status`, then `job_apply` writes and saves). Summary-first reply (per-iteration and
+  per-net rows, limited by `limit`).
+- `route_diff_pair {positiveNet, negativeNet, from?: {positive, negative}, to?, width?, gap?,
+  targetImpedance?, layer?, allowCrossingVia?}`: routes a differential pair as one coupled object
+  (one A* centreline with the pair's width, P/N offset at +-(gap+width)/2, A* fan-in/out legs, the
+  gap as the P-to-N clearance in the exact check, all-or-nothing write). Reports both lengths, the
+  skew, the coupled fraction and the estimated impedance. Retries on a 0.05 mm grid when the
+  default grid cannot escape connector pins.
+
+- `transform_group`: rotate/move a group of footprints (refs or region) as one body about its centroid, a footprint (`ref:U1`) or a point, carrying the tracks/vias that only connect inside the group and dragging track ends on group pads; reports new courtyard overlaps, parts pushed off the board, new copper clearance hits, zones to refill and a support-proximity audit. `dryRun` and `rejectOnCollision` restore everything exactly.
+- `place_supporting_parts`: place decoupling, charge-pump (flying) and IC-private support parts next to the IC pin they serve (one decap per power pin, round-robin), spiral search with courtyard (and optional other-net copper) collision checks, all four rotations, optional zone polygon and side; ends with a support-proximity audit.
+- `resolve_overlaps`: move the smaller movable part of each courtyard overlap to the nearest free spot within `maxMoveMm` (both courtyard layers, locked/fixed parts stay, support parts keep their proximity limit, parts never pushed farther off the board, `avoidCopper`); ends with a support-proximity audit.
+- `check_support_proximity`: list (part, IC, net, pin, distance) of decoupling / flying caps (and optionally IC-private R/L/C) farther than `maxDecapDistanceMm` from their IC pin, worst first, with counts per IC.
+- `find_free_space`: nearest W x H spot clear of courtyards by a clearance inside a zone or the board outline, near a point or footprint (raster search, fast on 400-part boards).
+- `footprint_orientation`: which way a connector's mouth / switch actuator / jack opening faces now and at rotation 0 (PCB-edge marker or F.Fab body extension past the signal pads), with the distance to the board edge in that direction.
+- `check_mechanical`: edge-distance rules, `mustFace` rules and intentional overhangs (`allowOverhang`), stored in `<project>.kicad_mcp.json` (`mechanical`); unexpected overhangs are violations, and the placement tools honour the allowed ones.
+- `add_drc_exclusion` / `list_drc_exclusions`: justified DRC exclusions in KiCad's own `.kicad_pro` `drc_exclusions` (reason = KiCad exclusion comment), with the marker key computed (courtyard / shape collision points) and verified by a second kicad-cli DRC run; mirrored in `drcExclusions`; `verify` finds stale entries. `fab_package` now lists them as `acceptedExclusions`.
+- `panelize`: panel builder for mixed designs: several board files placed with rotation, colliding nets prefixed, outlines + rails united with mouse-bite tabs into one Edge.Cuts contour, NPTH mouse-bite holes, fiducials and tooling holes, net classes and `.kicad_dru` rules merged; warns about parts overhanging the other board.
+- `find_panel_tabs`: spans along a seam where a tab fits (both edges present, clear of courtyards and of copper within the mouse-bite hole clearance on both sides), suggested tab centres and the blocking items; on the loaded board, a panel file or boards merged in memory.
+
+- **`drop_plane_vias`: close leftover plane-net gaps with a stub and a via.** For each pad
+  or track end (`items`: `REF.PAD`, uuids or 8-character uuid prefixes, and/or `fromDrc`:
+  the DRC's unconnected items of the given `nets`) it searches a spiral of via spots within
+  `maxDistanceMm` (default 2): net-class clearance to other-net copper on every layer,
+  hole-to-hole spacing to every drill, no via-in-pad on any SMD pad, outside via-forbidding
+  rule areas, and inside a filled zone of the same net on another layer. Then it adds the
+  via and a straight stub on the item's own layer (B.Cu for a flipped part). Items whose
+  copper already reaches a same-net zone on another layer are skipped instead of getting a
+  redundant via. The reply lists closed and unclosed items, with the main reason each
+  unclosed one failed. Ported from the BC_Player `drop_vias.py` script.
+- **`merge_close_vias`: collapse same-net via pairs that violate hole-to-hole spacing.** It
+  keeps the locked (else the better-connected) via, moves the other via's track ends onto
+  it and deletes it; pairs with both vias locked, an arc on the dropped via, or a kept via
+  that does not span the moved tracks' layers are skipped and listed.
+- **`merge_routes`: bring the routing of a region back from a routed board copy, keeping
+  UUIDs.** Tracks, arcs and vias (and with `includeZones`, copper zones wholly inside the
+  region) replace what the region holds, re-netted by name. Identical copper that stays is
+  not duplicated, nets missing from the board are skipped and listed, a UUID already in use
+  gets a fresh one (`uuidConflicts`), and footprints placed differently in the source are
+  reported. A text merge used to drop the UUIDs and break every uuid-based follow-up.
+- **`escape_audit`: can each power/GND pin of a fine-pitch part still get out?** Read-only.
+  A pin escapes when it is already connected (track, via or pour), when a corridor runs
+  outward along the pad axis, when a corridor under the body ends in a legal via spot, or
+  when an adjacent same-net pin has one of these. Boxed pins are reported with the nets
+  and items that block them (`U103.6 boxed by BST_EN, BST_SW`: R113 and the BST_EN track,
+  the case that cut the +5V rail off on BC_Player).
+- **`check_decap_orientation`: flag decoupling caps fitted the wrong way round.** Read-only.
+  For each pair of adjacent IC pins (one on a supply or ground net) that a nearby 2-pin cap
+  connects, it flags caps lying along the pin row with their pads swapped relative to the
+  pins, so each pin's link has to cross the other pin's exit (the C203 case). Fix: rotate
+  the cap by 180 degrees.
+
+- **`apply_design_file`**: builds or extends a whole hierarchical schematic from a design file (JSON,
+  YAML, or a Python file defining `DESIGN` or `SHEETS`/`ORDER`/`TITLES`) with the same per-sheet
+  component + pin→net structure as `batch_add_and_connect`. Parts are shelf-packed, every assigned
+  pin gets a label exactly on its connection point, explicit no-connects get flags, undriven power
+  nets get PWR_FLAGs, new sheets are added to the root, and `assert_connectivity` checks every pin
+  at the end. Modes `merge` (add missing parts) and `replace` (regenerate sheets, keeping symbol
+  UUIDs). The reply is counts only. BC_Player's 8 sheets / 367 parts / 1383 pins apply in ~3 s and
+  give a netlist identical to the hand-generated one.
+- **`set_board_rules`**: edits the project's board constraints (min hole, min via, annular ring,
+  clearances, hole-to-hole, copper-to-edge, silk/text minimums) in `.kicad_pro` and the loaded board.
+- **`copy_stackup_from`**: copies a proven `(stackup …)` and the board thickness from another
+  `.kicad_pcb` with the same copper layers.
+- **`set_neck_down`**: per-net-class neck-down `{width, clearance, withinMm}` near pads, stored in
+  `<project>.kicad_mcp.json` (`neckDown`) for the routers and written as a `.kicad_dru` rule
+  (`A.hasNetclass('<class>') && (A.Type == 'Track' || A.Type == 'Arc') && A.intersectsCourtyard('*')`
+  with `track_width`/`clearance` minimums) that KiCad 10 accepts.
+- **`project_file_history`**: lists, diffs and restores the `.kicad_pro` snapshots kept in
+  `.mcp-backups/`.
+
+- **`assign_lcsc`: JLC part numbers for the generic parts of a schematic.**
+  Picks parts from the local JLC catalog for resistors, MLCCs, chip
+  inductors, ferrite beads, indicator LEDs, and diodes given by part number
+  (`SS14`) or zener voltage (`5V1`). The value comes from the Value field
+  (`4k7`, `100n`, `10uF 25V`, `600R@100MHz 2A`), the package from the
+  footprint name. A capacitor's voltage rating comes from the nets it
+  connects (`+3V3`, `+12V_IN`, `VBUS`; `netVoltages` overrides), times
+  `voltageDerating` (default 1.5), at least `minCapVoltage` (default 10 V).
+  C0G/NP0 is forced at or below `c0gBelowPf` (default 1 nF) and on
+  `audioNets` signal nets. `strategy` is `basic-first` (default),
+  `preferred` or `cheapest` (price plus the extended loading fee). Parts with
+  the same requirement share one LCSC number. `dryRun` defaults to true;
+  with `dryRun: false` the LCSC field is written to every sheet at once
+  through `apply_property_map`. The reply gives counts by library type and
+  category, the estimated loading fee, the first assignments, and each
+  unresolved part with its reason and the closest catalog part.
+  - On BC_Player (287 generic parts) it matched the hand-made
+    `lcsc_map.json` on 267 of 282 parts. The rest differ by design: 2.2 nF
+    caps (C0G only at 1 nF and below by default; `c0gBelowPf: 4700` matches
+    them), and `600R@100MHz` ferrites, where it matches the 600 ohm value
+    instead of a 120 ohm Basic part.
+- **`suggest_divider`: resistor pairs for a divider.** Takes a `ratio`,
+  `vout` + `vref` (regulator feedback) or `vin` + `vout` (sense divider).
+  Pairs come from the catalog's Basic resistors in one package (default
+  0402) or from an E6/E12/E24/E96 series, and are ranked by ratio error.
+  Each pair lists its error, the worst-case output range at the given
+  tolerance, the divider current and the LCSC numbers. It reproduces the
+  five BC_Player dividers (47k/15k, 100k/22k, 10k/12k, 33k/12k, 2:1) as the
+  first suggestion.
+- **`import_lcsc_footprint`: EasyEDA land patterns as KiCad footprints.**
+  Converts rect, oval, round and polygon pads (polygon pads become KiCad
+  custom pads), top and bottom SMD pads, plated and non-plated holes, slots,
+  pad rotation, silkscreen/fab/document lines, circles, arcs and regions. It
+  adds a courtyard and, with `model3d`, a STEP model. EasyEDA's repeated pad
+  numbers (`1`, `` 1` ``) become one KiCad pad number. The footprint goes into
+  `<project>/LCSC.pretty` (or `library`), and the library is registered in
+  the project's fp-lib-table. Requests use a plain `kicad-mcp` user agent,
+  because browser and Python-urllib agents get HTTP 403. Answers are cached
+  in `cache/easyeda`. After 6 requests a minute, later requests wait, and a
+  403 pauses requests for 2 minutes. Each footprint names the JLCEDA/EasyEDA
+  library as its source.
+- **`datasheet_find` / `datasheet_page`: read datasheets without mangled
+  tables.** `datasheet_find {pdf, text}` returns the pages with a snippet
+  each (matches may span line breaks; `regex` optional).
+  `datasheet_page {pdf, page, dpi?, crop?}` returns the page as an MCP image,
+  rendered with PyMuPDF (already a dependency), so multi-column pin tables
+  stay readable. `crop` takes page fractions; `outputPath` saves the image
+  to a file. `pdf` can be a path, a URL (downloaded once into
+  `cache/datasheets`) or an LCSC number.
+
 - **`check_schematic_legibility`: what a reader trips over.** ERC and a
   netlist prove a sheet is connected; they say nothing about whether a person
   can read it. This boxes every symbol body, visible reference and value,
@@ -41,6 +181,173 @@ All notable changes to the KiCAD MCP Server project are documented here.
   - Read-only; available in `readonly` mode.
 
 ### New Features
+
+- Code Mode is the default tool layout (`KICAD_MCP_LAYOUT=code`): the client
+  sees `kicad_search`, `kicad_execute`, the job tools, `get_board_2d_view`,
+  `get_schematic_view`, `check_kicad_ui` and the toolbox controls; every other
+  tool stays registered and reachable through `kicad_execute`, `open_toolbox`
+  or `KICAD_MCP_TOOLBOXES`. `KICAD_MCP_LAYOUT=classic` shows every tool as
+  before. Outside write mode the layout falls back to classic.
+- `npm run build` writes `python/schemas/tool_categories.json` (the registry's
+  categories) for `kicad_search`.
+
+- **Fast Freerouting build, installed and kept up to date automatically.** The recommended build
+  (`config/freerouting.json`: Freerouting 2.6.1-fast.1 from
+  github.com/ZachMckennedyFWig/freerouting) is installed to `~/.kicad-mcp/freerouting.jar` by the
+  setup scripts (`npm run freerouting:install`), on the first autoroute when no JAR is present, and
+  in the background at server start-up for existing installs. The previous JAR is kept as a backup.
+  `FREEROUTING_JAR` (user-managed JAR) and `KICAD_MCP_FREEROUTING_AUTO_UPDATE=0` opt out;
+  `check_freerouting {update: true}` installs on demand and reports installed vs recommended
+  versions and the Java requirement (25+, with a Docker fallback).
+- **Faster Freerouting runs.** Freerouting 2.6+ gets the long-form options with analytics and the
+  API server off, its own user-data directory per run (no more settings leaking between runs or
+  racing between parallel attempts), ParallelGC, compact object headers and an AOT cache (JDK 25+;
+  the first run trains it, later runs start faster).
+- **Best-of-N without the waste.** With the fast build, attempts that differ only in max passes run
+  as one run with the highest pass count: Freerouting is deterministic and keeps the best board it
+  has seen, so the result is the best of those attempts, using every core instead of N runs
+  competing for them. The optimizer also uses every core in best-of-N (it is deterministic on any
+  thread count in this build).
+- **autoroute region:** `region` (rectangle or polygon) routes only the nets whose pads lie inside
+  it (`includePartialNets` for nets that leave it), keeps the board outside it as a keepout, keeps
+  existing wiring that leaves the region fixed (`lockOutside`, default true) and applies the result
+  atomically.
+- **Cancel keeps the best result.** `job_cancel` on an orchestrated autoroute asks Freerouting to
+  stop (stop file) instead of killing it: it writes the best board it has, which is evaluated and
+  can be applied with `job_apply`. Timeouts and stalls stop the same way.
+- **Freerouting's violations, itemised.** Results include `freerouting.violations`
+  (`freeroutingViolations` in direct mode): total, category counts and the most severe violations
+  with their position (KiCad mm), layer, clearance and the two items (e.g. a fixed via inside a
+  footprint keepout), instead of an unexplained count.
+- **autoroute options:** `signalLayers`, `layerTraceCosts`, `routerSettings` and `jobTimeout` now
+  work in orchestrated/async mode too; `stopWhenUnroutedStallsFor: N` stops routing after N passes
+  without improvement; net classes with a `neckDown` width (project `.kicad_mcp.json`) pass the
+  narrowest one to Freerouting (`neck_width_um`) so fine-pitch pins are reached instead of skipped.
+
+- `route_connection` replies are lean by default (success, net, from/to, length, segments, vias,
+  layers, warnings): the path, per-attempt stats and the options echo only with `detail: "full"`
+  (68% of the reply text in the BC_Player session was echo).
+- `route_connection`, `route_bus`, `route_nets`, `route_diff_pair` accept canonical copper layer
+  names and the board's own names everywhere (`In1.Cu` and `"In1.Cu.GND"`), in `layersAllowed`,
+  `preferLayer`, endpoint layers, `avoidRegions[].layers`, `layer`, `stubLayer` and `to.plane`.
+- `route_connection` `maxSeconds` (default 60, max 1500): a hard limit checked inside the
+  rasterisation and the search loop; the bridge timeout is `maxSeconds + 60 s` (at least 120 s),
+  so the worker is never left running after the caller timed out. `searchMargin` is now a hard
+  bound when given (no whole-board fallback unless `boardFallback: true`).
+- `route_connection` failures carry diagnostics: the explored point closest to the goal, which end
+  is boxed in (`boxedEnd`), and the obstacles walling the explored region grouped by net and by
+  footprint, overall and near each end (`blockers.nearStart` / `nearGoal`).
+- `route_connection` `ripupRadius` (mm): when no path is found, rips up unlocked other-net
+  tracks/vias near the ends, routes, then re-routes every ripped net and reports which succeeded;
+  restores everything if the route still fails (and after a dry run). `ripupProtect` lists net
+  prefixes never ripped.
+- `route_connection` `prefer` when from/to are omitted: `"easiest"` (closest pair, default),
+  `"hardest"` (the most crowded pad first) or a pad `"U7.44"`.
+- `route_connection` `neckDown: {width, withinMm, clearance?, mode?}`: narrower track (and
+  optionally clearance) within `withinMm` of the end pads when the full width finds no path;
+  defaults to the project's `neckDown` setting for the net's class (`<project>.kicad_mcp.json`).
+- `route_connection` length sanity: `maxLengthFactor` (route length / straight distance) refuses
+  absurd routes; net tags `keepShort` (2.0) and `switching` (1.5, vias warned) from the new
+  `netTags` project setting set a limit; without a limit, detours > 3x and > 10 mm longer, or more
+  than 4 vias, produce warnings.
+- `route_connection` `avoidPinEscapes` (default true): the escape corridor in front of every
+  unrouted pad of multi-pin footprints costs extra, so routes no longer hug pin rows and wall in
+  neighbouring pins.
+- `route_connection` `to: {plane: "In1.Cu"}`: routes from a pad to the nearest spot where a via
+  lands inside the net's zone on that layer (never on an SMD pad) and places the via.
+- `route_connection` warns when the route cuts another net's filled pour into islands (local
+  connectivity check before/after on every affected zone; unfilled zones are listed as unchecked).
+- `route_bus` `mode: "corridor"` (default when `corridor` is given): matrix/display buses in lanes
+  inside a corridor band, one lane per net, a stub on `stubLayer` (+ via) per pin and the trunk
+  along the lane on `layer`; lanes follow the pins' side or `order`; exact check and
+  all-or-nothing write (port of BC_Player `tools/display_bus.py`).
+- Project settings: `netTags` (`{"<net or class>": ["switching", "keepShort"]}`) read support
+  (`utils/mcp_project_settings.net_tags`).
+
+- **`unroute` rips up by region, by DRC result and around boxed-in pads, not only by net.**
+  `region` (box or polygon, `regionMode` inside/touch, `layers`), `fromDrc` (violation
+  types, or `true` for every copper type: saves the board and runs DRC, or reads
+  `drcReport`, then removes every track/via a matching error names) and `nearPads` +
+  `radius` (other nets' copper around pins such as `U101.7`; `rippedNets` lists what to
+  re-route). Selectors combine; `keepLocked` (default true) and `keepNets` protect copper;
+  `dryRun` reports first. The reply is summary-first (counts by net and kind, first 10
+  items). Ported from the BC_Player `drc_ripup.py` and `ripup_near.py` scripts.
+- **`delete_trace` accepts a uuid prefix**, such as the 8-character ids `query_region`
+  returns. A prefix that matches more than one track or via is refused, never guessed.
+- **`fanout_to_planes` takes `exclude: {refs, regions}`** so a re-run leaves parts and
+  areas (an antenna keep-out) alone.
+
+- **`.kicad_pro` guard around every command**: the project file is snapshotted before each tool call;
+  if the call changed it, the old version goes to `.mcp-backups/` (rotating, 30 kept), and net
+  classes, net-class patterns/assignments, board rules, text variables and sheet lists that the call
+  was not supposed to touch are restored (also in the loaded board) and reported as
+  `projectFileGuard` (MCP_ISSUES Part 4 #14).
+- `assert_connectivity`: `expectationsFile` (JSON `{ref: {pin: net}}` / `[{ref, pin, net}]` or CSV
+  `ref,pin,net` / `REF.PIN,net`) for full pin maps from disk; problem lists are summary-first
+  (`limit`, `detail`).
+- `list_symbol_pins`: `symbols` (several in one call) with a compact text form `1:PA0 2:PA1 …`
+  (`format`, `withTypes`); `batch_list_symbol_pins` gets the same `format: "compact"`.
+- `sync_schematic_to_board`: summary-first reply (counts plus the first `limit` items of every list,
+  `detail: "full"` for all; 91 KB → 3.5 KB on BC_Player), named pad mismatches listed first with
+  unnamed paste/thermal/NPTH pads only counted, `pads_changed_by_net`, `boardSource`, and
+  `refreshFromLibrary: true | [refs]` to re-load footprints whose library file changed under the same
+  library ID (MCP_ISSUES Part 4 #1, #2, #11).
+- `create_netclass`: edits the **Default** class, replies with counts only (no per-net echo), and
+  takes `neckDown: {width, clearance, withinMm, footprints?}` (MCP_ISSUES Part 4 #6).
+
+- **`run_drc`: a per-type, per-net, per-region summary (the BC_Player
+  `drc_sum.py` as tool options).** The default `detail: "summary"` reply now
+  carries `byType` (count, severity, message and the first items of each
+  violation type, with item descriptions; `limit` examples in all, handed out
+  round-robin, `perType` caps each type) instead of one-line items that only
+  said "Missing connection between items", and `unconnected`: missing
+  connections by net (`{GND: 55, +5V: 16, ...}`), split into **real
+  leftovers** and **pour-dependent** gaps, plus the first `listPairs` real ones
+  as `NET: item (x, y) -> item (x, y)` lines (signal nets first).
+  - Pour-dependent means: a ground or zone net (or one of `pourNets`), both
+    ends on a shared outer layer, at most `pourBridgeMm` (5 mm) apart, one end
+    a fine-pitch pad (nearest pad of its footprint at most `finePitchMm`,
+    0.65 mm), and that net has no filled pour on that outer layer. These gaps
+    close once the outer pours are poured; they no longer hide the real
+    leftovers. On the BC_Player top board: 132 unconnected = 90 real + 42
+    pour-dependent (fine-pitch GND pins of QFNs next to their GND vias).
+  - `region` also takes a half-plane such as `"y<100"` or `"x>=50, y<100"`
+    (one board of a panel) and `{x0,y0,x1,y1}`; `groupUnconnectedByNet`
+    switches the net grouping on for `detail: "items"`/`"full"`.
+  - The summary's delta lists are shorter (3 entries, `{type, at, items}`);
+    `detail: "items"` keeps them all. On the BC_Player top board (467
+    violations) `limit: 40` went from 10.5 KB to 7.0 KB and a region call with
+    10 pairs from 10.7 KB to 5.2 KB, with net grouping and pairs added.
+  - The parsing lives in `python/utils/drc_summary.py` (DRC JSON to per
+    type/net/region summaries, pour classification, region expressions) so
+    other tools can reuse it.
+- **`job_status`: summary-first results.** A finished job's result (Python jobs
+  and background calls alike) has every list cut to `limit` (default 10) items,
+  with `truncatedLists` giving each cut list's full length by path; a result
+  over ~20 KB is also written to `<project>/.mcp-reports/` (or
+  `~/.kicad-mcp/reports/`) and returned as `fullResultFile`. `detail: "full"`
+  returns the whole result while it is small enough. A 1420-entry
+  `sync_schematic_to_board` result (117 KB) now comes back in under 3 KB. The
+  default view no longer echoes the job's input params.
+- **`get_board_2d_view`: small inline images by default.** The longer side is
+  capped at `maxPx` (default 1200 px), PNGs are quantised to `colors` (default
+  64) and JPEGs use `jpegQuality` (default 80); `fullResolution: true` restores
+  the old output. On the BC_Player top board the inline whole-board PNG went
+  from 720 KB to 85 KB of base64, a highlighted-net render from 577 KB to
+  97 KB and a 60 px/mm region crop from 1.0 MB to 152 KB (capped, with a
+  warning naming `maxPx`). The kicad-cli path also keeps the board's aspect
+  ratio instead of stretching it to width x height.
+- **`fab_package`, `jlc_bom_report`: summary-first replies.** `fab_package`
+  returns the verdict, blockers, files, counts and the first `limit` items of
+  each list (rotation corrections, fee lines, check summaries, parity refs);
+  the whole report stays in `files.report` and `detail: "full"` returns it
+  inline. `jlc_bom_report`'s summary lists the first `limit` lines needing
+  attention, worst first (not in catalog, stock, extended), with `byStatus`
+  counts, refs capped and alternatives without attributes; the full report is
+  written to a file when lines were cut.
+- **`list_tool_categories` is compact** (one `name (count): description` line
+  per category, unindented: 6.7 KB to 2.7 KB); `detail: "full"` keeps the old
+  objects.
 
 - **`autoroute` runs best-of-N attempts in parallel (`parallelAttempts`).**
   Freerouting routes on a single thread (its log says "autorouter pass is
@@ -395,6 +702,34 @@ All notable changes to the KiCAD MCP Server project are documented here.
 - A test now fails if TypeScript calls a command Python does not route.
 
 ### Bug Fixes
+
+- The A* path straightening no longer cuts back through cells the search avoided because of a
+  soft cost (it only treated hard obstacles as blocked).
+- `route_connection` no longer reports "the start side is boxed in" for a whole-board search
+  (the window border is never reachable there).
+
+- **`fanout_to_planes` put the stubs of B.Cu pads on F.Cu.** `PAD.GetLayer()` reports F.Cu
+  for the pads of a flipped footprint on KiCad 10; the pad's layer is now read with
+  `IsOnLayer`.
+- **Rule areas inside footprints were ignored by the via placers.** `BOARD.Zones()` does
+  not list footprint zones, so `fanout_to_planes` (and the new `drop_plane_vias`) placed
+  vias inside a module's own keep-out, such as the BT antenna keep-out of an RF module.
+  Footprint rule areas are now included.
+
+- `sync_schematic_to_board` with `deleteUnusedFootprints: true` no longer deletes board-only
+  footprints (board-only or exclude-from-BOM attribute, no symbol link, or no pad with a net:
+  mounting holes, fiducials, logos); they are listed in `footprints_kept_board_only`. A list of
+  references deletes exactly those (MCP_ISSUES Part 4 #10: 23 mounting holes were deleted).
+- `add_drc_rule` measurement no longer reports a valid rule as rejected by KiCad when its condition
+  matches more than ~200 items (the probe's assertions crowded the canary out of kicad-cli's report).
+
+- **`tidy_silkscreen` honours `limit` on every list.** It listed 130 hidden
+  references even with `limit: 3`; `hidden` and `unresolved` are now cut to
+  `limit` (default 10, was 50 for moves only) with `hiddenCount` /
+  `unresolvedCount`.
+- **`query_region` default limit 30 (was 60).** A truncated table adds `byNet`
+  counts of everything in the window, so the omitted rows are still accounted
+  for.
 
 - **The test suite no longer runs against a KiCad you have open.** With KiCad
   running, the interface's runtime IPC switch connected to it and tests ran

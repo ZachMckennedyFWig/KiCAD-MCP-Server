@@ -144,7 +144,12 @@
         "add_drc_rule",
         "list_drc_rules",
         "remove_drc_rule",
-        "check_standards"
+        "check_standards",
+        "set_board_rules",
+        "set_neck_down",
+        "copy_stackup_from",
+        "add_drc_exclusion",
+        "list_drc_exclusions"
       ]
     },
     {
@@ -282,7 +287,8 @@
         "batch_add_no_connects",
         "batch_connect",
         "batch_add_and_connect",
-        "apply_property_map"
+        "apply_property_map",
+        "apply_design_file"
       ]
     },
     {
@@ -309,6 +315,17 @@
         "add_copper",
         "remove_copper",
         "unroute"
+      ]
+    },
+    {
+      "name": "board_repair",
+      "description": "Copper repair after routing: plane vias for leftover plane-net gaps, merging close same-net vias, merging a routed board copy back by region (UUIDs kept), pin escape audit and decoupling-cap orientation check",
+      "tools": [
+        "drop_plane_vias",
+        "merge_close_vias",
+        "merge_routes",
+        "escape_audit",
+        "check_decap_orientation"
       ]
     },
     {
@@ -350,7 +367,30 @@
         "route_connection",
         "route_bus",
         "length_match",
-        "tune_length"
+        "tune_length",
+        "route_nets",
+        "route_diff_pair"
+      ]
+    },
+    {
+      "name": "placement",
+      "description": "Placement workflows: group transforms that carry their copper, supporting-part placement around ICs, overlap resolution, support-part proximity audit, free-space query, connector orientation, mechanical edge/overhang checks",
+      "tools": [
+        "transform_group",
+        "place_supporting_parts",
+        "resolve_overlaps",
+        "check_support_proximity",
+        "find_free_space",
+        "footprint_orientation",
+        "check_mechanical"
+      ]
+    },
+    {
+      "name": "panelization",
+      "description": "Fabrication panels: merge several boards (mixed designs) with mouse-bite tabs, rails, fiducials and tooling holes; find clear tab spans along a seam",
+      "tools": [
+        "panelize",
+        "find_panel_tabs"
       ]
     },
     {
@@ -390,7 +430,8 @@
         "edit_footprint_pad",
         "import_3d_model",
         "add_footprint_3d_model",
-        "add_component_3d_model"
+        "add_component_3d_model",
+        "import_lcsc_footprint"
       ]
     },
     {
@@ -413,7 +454,11 @@
         "jlc_bom_report",
         "jlc_find_alternative",
         "get_datasheet_url",
-        "enrich_datasheets"
+        "enrich_datasheets",
+        "assign_lcsc",
+        "suggest_divider",
+        "datasheet_find",
+        "datasheet_page"
       ]
     },
     {
@@ -458,7 +503,8 @@
         "list_snapshots",
         "diff_snapshots",
         "restore_snapshot",
-        "run_pcbnew_script"
+        "run_pcbnew_script",
+        "project_file_history"
       ]
     },
     {

@@ -5,9 +5,9 @@
      in this file are preserved, so improving the wording here is safe. -->
 
 **Version:** 2.9.0
-**Tools registered on the server:** 304
-**Tools indexed for keyword discovery:** 304 in 26 categories
-**Last updated:** 2026-11-27
+**Tools registered on the server:** 334
+**Tools indexed for keyword discovery:** 334 in 30 categories
+**Last updated:** 2026-11-28
 
 ## How to read this document
 
@@ -517,6 +517,26 @@ _Source: `src/tools/board-edit.ts`_
 
 ---
 
+## board-placement.ts (11 tools)
+
+_Source: `src/tools/board-placement.ts`_
+
+| Tool                      | Description                                                                                                                                            | Discovery      |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- |
+| `transform_group`         | Rotate and/or move a group of footprints (refs, or every footprint whose position lies in region) as one rigid body together with its copper:...       | `placement`    |
+| `place_supporting_parts`  | Place passives next to the IC pin they serve (BC_Player tools/place.py + fix_support.py).                                                              | `placement`    |
+| `resolve_overlaps`        | Resolve courtyard overlaps (BC_Player tools/resolve_overlaps.py): for each overlapping pair on the same side, the smaller movable part (not...         | `placement`    |
+| `check_support_proximity` | Audit: decoupling caps, charge-pump/bootstrap (flying) caps and other support parts that are too far from the IC pin they serve.                       | `placement`    |
+| `find_free_space`         | Nearest spot for a width x height rectangle that clears every courtyard on the chosen side by clearanceMm and lies inside zone (or the board outline). | `placement`    |
+| `footprint_orientation`   | Which way a connector's mouth / cable entry, a switch's actuator or a jack's opening faces, now and at rotation 0, inferred from the footprint...      | `placement`    |
+| `check_mechanical`        | Mechanical placement checks.                                                                                                                           | `placement`    |
+| `add_drc_exclusion`       | Accept a DRC finding with a reason, using KiCad's own exclusion list in the .kicad_pro (drc_exclusions, the reason becomes KiCad's exclusion...        | `drc`          |
+| `list_drc_exclusions`     | List the project's DRC exclusions (from the .kicad_pro, with refs and reasons, grouped by type).                                                       | `drc`          |
+| `panelize`                | Build a fabrication panel from several board files (mixed designs; BC_Player tools/panelize.py).                                                       | `panelization` |
+| `find_panel_tabs`         | Panel tab finder: list the spans along a seam where a mouse-bite tab of tabWidthMm fits, i.e.                                                          | `panelization` |
+
+---
+
 ## board-query.ts (4 tools)
 
 _Source: `src/tools/board-query.ts`_
@@ -527,6 +547,44 @@ _Source: `src/tools/board-query.ts`_
 | `net_report`      | (no description in source) | `inspection` |
 | `connected_items` | (no description in source) | `inspection` |
 | `why_unconnected` | (no description in source) | `inspection` |
+
+---
+
+## board-repair.ts (5 tools)
+
+_Source: `src/tools/board-repair.ts`_
+
+| Tool                      | Description                                                                                                                                         | Discovery      |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| `drop_plane_vias`         | Connect leftover plane-net gaps to their plane: for each pad or track end, search a spiral (up to maxDistanceMm) for a via spot that keeps...       | `board_repair` |
+| `merge_close_vias`        | Collapse same-net via pairs whose drills are closer than hole-to-hole spacing: keep the locked (else better-connected) via, move the other via's... | `board_repair` |
+| `merge_routes`            | Copy the routing of a region from a routed copy of this board (e.g.                                                                                 | `board_repair` |
+| `escape_audit`            | Read-only, run before (and between) routing passes: for each power/GND pin of a fine-pitch part, is there still a way out?                          | `board_repair` |
+| `check_decap_orientation` | Read-only: for each pair of adjacent IC pins (one on a supply/ground net) that a nearby 2-pin capacitor connects, flag caps lying along the pin...  | `board_repair` |
+
+---
+
+## board-setup.ts (4 tools)
+
+_Source: `src/tools/board-setup.ts`_
+
+| Tool                   | Description                                                                                                                                           | Discovery   |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `set_board_rules`      | Set the project's board constraints (Board Setup > Design Rules > Constraints, stored in .kicad_pro board.design_settings.rules): min hole, min...    | `drc`       |
+| `copy_stackup_from`    | Copy a proven layer stackup (the (stackup ...) section: copper/dielectric thicknesses, materials, epsilon_r, loss tangent, finish) and the board...   | `drc`       |
+| `set_neck_down`        | Let a net class neck down near pads: a narrower width (and clearance) within withinMm of a pad, for classes too wide to land on fine-pitch pins (a... | `drc`       |
+| `project_file_history` | List, diff or restore the .kicad_pro snapshots in <project>/.mcp-backups/.                                                                            | `snapshots` |
+
+---
+
+## code-mode.ts (2 tools)
+
+_Source: `src/tools/code-mode.ts`_
+
+| Tool            | Description                | Discovery   |
+| --------------- | -------------------------- | ----------- |
+| `kicad_search`  | (no description in source) | `code_mode` |
+| `kicad_execute` | (no description in source) | `code_mode` |
 
 ---
 
@@ -606,17 +664,43 @@ _Source: `src/tools/jobs.ts`_
 
 ---
 
-## routing-workflows.ts (5 tools)
+## parts-workflows.ts (5 tools)
+
+_Source: `src/tools/parts-workflows.ts`_
+
+| Tool                    | Description                | Discovery   |
+| ----------------------- | -------------------------- | ----------- |
+| `assign_lcsc`           | (no description in source) | `jlcpcb`    |
+| `suggest_divider`       | (no description in source) | `jlcpcb`    |
+| `import_lcsc_footprint` | (no description in source) | `footprint` |
+| `datasheet_find`        | (no description in source) | `jlcpcb`    |
+| `datasheet_page`        | (no description in source) | `jlcpcb`    |
+
+---
+
+## routing-workflows.ts (7 tools)
 
 _Source: `src/tools/routing-workflows.ts`_
 
-| Tool               | Description                                                                                                                                         | Discovery           |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
-| `fanout_to_planes` | Plane fan-out (R1): for every SMD pad on the given plane nets (e.g.                                                                                 | `routing_workflows` |
-| `route_connection` | Route one connection of a net with a grid A\* router (R3): 45-degree moves on the allowed copper layers, layer changes through vias, obstacles =... | `routing_workflows` |
-| `route_bus`        | Route several connections (e.g.                                                                                                                     | `routing_workflows` |
-| `length_match`     | Report the routed length of nets and differential pairs against a target (R5).                                                                      | `routing_workflows` |
-| `tune_length`      | Serpentine (meander) length tuning: replace part of straight track segments of a net with a meander that adds exactly the missing length...         | `routing_workflows` |
+| Tool               | Description                                                                                                                                            | Discovery           |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------- |
+| `fanout_to_planes` | Plane fan-out (R1): for every SMD pad on the given plane nets (e.g.                                                                                    | `routing_workflows` |
+| `route_connection` | Route one connection of a net with a grid A\* router (R3): 45-degree moves on the allowed copper layers, layer changes through vias, obstacles =...    | `routing_workflows` |
+| `route_bus`        | Route several connections (e.g.                                                                                                                        | `routing_workflows` |
+| `length_match`     | Report the routed length of nets and differential pairs against a target (R5).                                                                         | `routing_workflows` |
+| `tune_length`      | Serpentine (meander) length tuning: replace part of straight track segments of a net with a meander that adds exactly the missing length...            | `routing_workflows` |
+| `route_nets`       | Route a set of nets together with negotiated congestion (PathFinder rip-up and reroute on the A\* grid of route_connection): every net is routed as... | `routing_workflows` |
+| `route_diff_pair`  | Route a differential pair as one coupled object between pad pairs (A\*): one centreline is routed with the obstacle inflation widened to the whole...  | `routing_workflows` |
+
+---
+
+## schematic-design-file.ts (1 tools)
+
+_Source: `src/tools/schematic-design-file.ts`_
+
+| Tool                | Description                | Discovery         |
+| ------------------- | -------------------------- | ----------------- |
+| `apply_design_file` | (no description in source) | `schematic_batch` |
 
 ---
 
@@ -634,75 +718,85 @@ _Source: `src/tools/toolboxes.ts`_
 
 ## Summary by source file
 
-| Source file              | Section                                | Tools   |
-| ------------------------ | -------------------------------------- | ------- |
-| `project.ts`             | Project and Board Files                | 13      |
-| `board.ts`               | Board Management                       | 22      |
-| `component.ts`           | Component Management                   | 27      |
-| `routing.ts`             | Routing                                | 20      |
-| `design-rules.ts`        | Design Rules and DRC                   | 9       |
-| `export.ts`              | Export and Fabrication Output          | 27      |
-| `schematic.ts`           | Schematic                              | 51      |
-| `schematic-batch.ts`     | Schematic Batch Operations             | 9       |
-| `schematic-hierarchy.ts` | Hierarchical Sheets                    | 5       |
-| `variants.ts`            | Assembly Variants                      | 5       |
-| `schematic-layout.ts`    | Schematic Layout and Cosmetics         | 5       |
-| `validation.ts`          | File Validation                        | 2       |
-| `library.ts`             | Footprint Libraries and Library Tables | 7       |
-| `library-symbol.ts`      | Symbol Libraries                       | 9       |
-| `footprint.ts`           | Footprint Creator                      | 7       |
-| `symbol-creator.ts`      | Symbol Creator                         | 8       |
-| `datasheet.ts`           | Datasheet Tools                        | 2       |
-| `jlcpcb-api.ts`          | JLCPCB Integration                     | 5       |
-| `parts-registry.ts`      | Parts Registry                         | 3       |
-| `freerouting.ts`         | Freerouting Autorouter                 | 4       |
-| `eagle.ts`               | Eagle Import                           | 1       |
-| `pcb-import.ts`          | PCB Import                             | 1       |
-| `ui.ts`                  | KiCad UI and Backend                   | 3       |
-| `router.ts`              | Tool Discovery                         | 3       |
-| `board-edit.ts`          | board-edit.ts                          | 13      |
-| `board-query.ts`         | board-query.ts                         | 4       |
-| `digikey-api.ts`         | digikey-api.ts                         | 3       |
-| `fab-bom.ts`             | fab-bom.ts                             | 8       |
-| `finishing.ts`           | finishing.ts                           | 5       |
-| `gui-driver.ts`          | gui-driver.ts                          | 11      |
-| `jobs.ts`                | jobs.ts                                | 4       |
-| `routing-workflows.ts`   | routing-workflows.ts                   | 5       |
-| `toolboxes.ts`           | toolboxes.ts                           | 3       |
-| **Total**                |                                        | **304** |
+| Source file                | Section                                | Tools   |
+| -------------------------- | -------------------------------------- | ------- |
+| `project.ts`               | Project and Board Files                | 13      |
+| `board.ts`                 | Board Management                       | 22      |
+| `component.ts`             | Component Management                   | 27      |
+| `routing.ts`               | Routing                                | 20      |
+| `design-rules.ts`          | Design Rules and DRC                   | 9       |
+| `export.ts`                | Export and Fabrication Output          | 27      |
+| `schematic.ts`             | Schematic                              | 51      |
+| `schematic-batch.ts`       | Schematic Batch Operations             | 9       |
+| `schematic-hierarchy.ts`   | Hierarchical Sheets                    | 5       |
+| `variants.ts`              | Assembly Variants                      | 5       |
+| `schematic-layout.ts`      | Schematic Layout and Cosmetics         | 5       |
+| `validation.ts`            | File Validation                        | 2       |
+| `library.ts`               | Footprint Libraries and Library Tables | 7       |
+| `library-symbol.ts`        | Symbol Libraries                       | 9       |
+| `footprint.ts`             | Footprint Creator                      | 7       |
+| `symbol-creator.ts`        | Symbol Creator                         | 8       |
+| `datasheet.ts`             | Datasheet Tools                        | 2       |
+| `jlcpcb-api.ts`            | JLCPCB Integration                     | 5       |
+| `parts-registry.ts`        | Parts Registry                         | 3       |
+| `freerouting.ts`           | Freerouting Autorouter                 | 4       |
+| `eagle.ts`                 | Eagle Import                           | 1       |
+| `pcb-import.ts`            | PCB Import                             | 1       |
+| `ui.ts`                    | KiCad UI and Backend                   | 3       |
+| `router.ts`                | Tool Discovery                         | 3       |
+| `board-edit.ts`            | board-edit.ts                          | 13      |
+| `board-placement.ts`       | board-placement.ts                     | 11      |
+| `board-query.ts`           | board-query.ts                         | 4       |
+| `board-repair.ts`          | board-repair.ts                        | 5       |
+| `board-setup.ts`           | board-setup.ts                         | 4       |
+| `code-mode.ts`             | code-mode.ts                           | 2       |
+| `digikey-api.ts`           | digikey-api.ts                         | 3       |
+| `fab-bom.ts`               | fab-bom.ts                             | 8       |
+| `finishing.ts`             | finishing.ts                           | 5       |
+| `gui-driver.ts`            | gui-driver.ts                          | 11      |
+| `jobs.ts`                  | jobs.ts                                | 4       |
+| `parts-workflows.ts`       | parts-workflows.ts                     | 5       |
+| `routing-workflows.ts`     | routing-workflows.ts                   | 7       |
+| `schematic-design-file.ts` | schematic-design-file.ts               | 1       |
+| `toolboxes.ts`             | toolboxes.ts                           | 3       |
+| **Total**                  |                                        | **334** |
 
 ## Summary by discovery category
 
-These are the categories `search_tools` searches. They cover 304 of the 304 registered tools.
+These are the categories `search_tools` searches. They cover 334 of the 334 registered tools.
 
 | Category                   | Tools indexed |
 | -------------------------- | ------------- |
 | `board`                    | 22            |
 | `component`                | 25            |
 | `export`                   | 28            |
-| `drc`                      | 14            |
+| `drc`                      | 19            |
 | `schematic`                | 40            |
 | `library`                  | 9             |
 | `symbol_library`           | 17            |
 | `symbol_pins`              | 3             |
 | `schematic_hierarchy`      | 7             |
 | `schematic_layout`         | 13            |
-| `schematic_batch`          | 7             |
+| `schematic_batch`          | 8             |
 | `routing`                  | 20            |
+| `board_repair`             | 5             |
 | `inspection`               | 4             |
 | `finishing`                | 5             |
 | `autoroute`                | 4             |
-| `routing_workflows`        | 5             |
+| `routing_workflows`        | 7             |
+| `placement`                | 7             |
+| `panelization`             | 2             |
 | `jobs`                     | 4             |
 | `variants`                 | 5             |
 | `validation`               | 2             |
-| `footprint`                | 5             |
+| `footprint`                | 6             |
 | `import`                   | 2             |
-| `jlcpcb`                   | 9             |
+| `jlcpcb`                   | 13            |
 | `parts-registry`           | 3             |
 | `digikey`                  | 3             |
 | `gui-driver`               | 11            |
-| `snapshots`                | 4             |
-| **Indexed total**          | **304**       |
+| `snapshots`                | 5             |
+| `code_mode`                | 2             |
+| **Indexed total**          | **334**       |
 | Registered but not indexed | 0             |
-| **Registered total**       | **304**       |
+| **Registered total**       | **334**       |
