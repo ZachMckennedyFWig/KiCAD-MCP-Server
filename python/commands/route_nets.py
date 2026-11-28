@@ -58,17 +58,6 @@ DEFAULT_PATIENCE = 4
 DEFAULT_MARGIN = 8.0
 MAX_GLOBAL_CELLS = 30_000_000
 
-ROUTE_KEYS = (
-    "width",
-    "via",
-    "clearance",
-    "layersAllowed",
-    "avoidRegions",
-    "preferLayer",
-    "otherLayerCost",
-    "viaCost",
-    "gridStep",
-)
 
 
 def _fail(message: str, details: str = "", **extra: Any) -> Dict[str, Any]:
@@ -450,7 +439,7 @@ class NetsRouter:
             if missing:
                 raise ValueError(f"nets not found: {missing}")
             ctx = rc._context()
-            shared = {k: params[k] for k in ROUTE_KEYS if k in params}
+            shared = _route_params(params)
             tasks, skipped = self._tasks(ctx, nets, shared, params)
         except ValueError as exc:
             return _fail("Invalid route_nets request", str(exc))
@@ -698,6 +687,22 @@ class NetsRouter:
         if dry:
             out["_skipAutoSave"] = True
         return out
+
+
+def _route_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    """The route_connection options route_nets passes on to every net."""
+    keys = (
+        "width",
+        "via",
+        "clearance",
+        "layersAllowed",
+        "avoidRegions",
+        "preferLayer",
+        "otherLayerCost",
+        "viaCost",
+        "gridStep",
+    )
+    return {k: params[k] for k in keys if k in params}
 
 
 def _history_rows(outcome: Dict[str, Any], params: Dict[str, Any]) -> List[Dict[str, Any]]:

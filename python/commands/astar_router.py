@@ -51,6 +51,7 @@ from commands.astar_support import (
     tags_for,
     zone_rings,
 )
+from commands.bus_corridor import route_corridor_bus
 from utils import copper_geometry as cg
 from utils import mcp_project_settings
 from utils.board_items import delete_board_item
@@ -1522,8 +1523,6 @@ class RouterCommands:
         if mode not in ("parallel", "sequential", "corridor"):
             return _fail("mode must be 'parallel', 'sequential' or 'corridor'")
         if mode == "corridor":
-            from commands.bus_corridor import route_corridor_bus
-
             try:
                 return route_corridor_bus(self, params)
             except Exception as exc:

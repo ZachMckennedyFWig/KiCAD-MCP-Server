@@ -33,18 +33,6 @@ DEFAULT_GAP_MM = 0.2
 DEFAULT_MAX_SECONDS = 60.0
 MAX_MAX_SECONDS = 1500.0
 
-PASS_KEYS = (
-    "clearance",
-    "layersAllowed",
-    "avoidRegions",
-    "viaCost",
-    "gridStep",
-    "refine",
-    "searchMargin",
-    "via",
-    "breakoutRadius",
-    "legRoom",
-)
 
 
 def _fail(message: str, details: str = "", **extra: Any) -> Dict[str, Any]:
@@ -62,6 +50,23 @@ def _ends(spec: Any, what: str):
     if not isinstance(spec, dict) or "positive" not in spec or "negative" not in spec:
         raise ValueError(f"{what} must be {{positive: {{ref, pad}}, negative: {{ref, pad}}}}")
     return spec["positive"], spec["negative"]
+
+
+def _pass_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    """The router options passed on to the bundle planner."""
+    keys = (
+        "clearance",
+        "layersAllowed",
+        "avoidRegions",
+        "viaCost",
+        "gridStep",
+        "refine",
+        "searchMargin",
+        "via",
+        "breakoutRadius",
+        "legRoom",
+    )
+    return {k: params[k] for k in keys if k in params}
 
 
 class DiffPairRouter:
@@ -112,7 +117,7 @@ class DiffPairRouter:
         if fp is not None:
             conns[0].update({"from": fp, "to": tp})
             conns[1].update({"from": fn, "to": tn})
-        bparams: Dict[str, Any] = {k: params[k] for k in PASS_KEYS if k in params}
+        bparams: Dict[str, Any] = _pass_params(params)
         bparams.update(
             {
                 "connections": conns,
