@@ -27,8 +27,8 @@ All notable changes to the KiCAD MCP Server project are documented here.
   that still collide are reported, not written. `async: true` runs the search as a Python job
   (`job_status`, then `job_apply` writes and saves). Summary-first reply (per-iteration and
   per-net rows, limited by `limit`).
-- `route_diff_pair {positiveNet, negativeNet, from?: {positive, negative}, to?, width?, gap?,
-  targetImpedance?, layer?, allowCrossingVia?}`: routes a differential pair as one coupled object
+- `route_diff_pair` (`positiveNet`, `negativeNet`, optional `from: {positive, negative}`, `to`,
+  `width`, `gap`, `targetImpedance`, `layer`, `allowCrossingVia`): routes a differential pair as one coupled object
   (one A* centreline with the pair's width, P/N offset at +-(gap+width)/2, A* fan-in/out legs, the
   gap as the P-to-N clearance in the exact check, all-or-nothing write). Reports both lengths, the
   skew, the coupled fraction and the estimated impedance. Retries on a 0.05 mm grid when the
@@ -130,7 +130,7 @@ All notable changes to the KiCAD MCP Server project are documented here.
   custom pads), top and bottom SMD pads, plated and non-plated holes, slots,
   pad rotation, silkscreen/fab/document lines, circles, arcs and regions. It
   adds a courtyard and, with `model3d`, a STEP model. EasyEDA's repeated pad
-  numbers (`1`, `` 1` ``) become one KiCad pad number. The footprint goes into
+  numbers (`1`, and `1` with a trailing backtick) become one KiCad pad number. The footprint goes into
   `<project>/LCSC.pretty` (or `library`), and the library is registered in
   the project's fp-lib-table. Requests use a plain `kicad-mcp` user agent,
   because browser and Python-urllib agents get HTTP 403. Answers are cached
@@ -372,7 +372,7 @@ All notable changes to the KiCAD MCP Server project are documented here.
   saved there, and every later single-attempt run optimised on one thread
   instead of all but one of the logical processors. A single attempt now
   passes `-mt N --router.optimizer.max_threads=N` (N = logical processors
-  - 1) unless `routerSettings` names a thread count.
+  minus 1) unless `routerSettings` names a thread count.
 
 - **Freerouting no longer opens console windows through Oracle's Java
   launcher.** The Oracle installer puts

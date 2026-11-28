@@ -395,7 +395,7 @@ def check_decap_orientation(board: Any, params: Dict[str, Any]) -> Dict[str, Any
     def is_cap(ref: str) -> bool:
         return any(re.match(rf"^{re.escape(px)}\d", ref) for px in cap_prefixes)
 
-    caps: Dict[frozenset, List[Tuple[Any, Dict[str, Tuple[float, float]]]]] = {}
+    caps: Dict[frozenset, List[Tuple[Any, Dict[str, Dict[str, Any]]]]] = {}
     for fp in board.GetFootprints():
         ref = fp.GetReference()
         if not is_cap(ref):

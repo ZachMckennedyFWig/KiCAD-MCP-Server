@@ -34,7 +34,6 @@ DEFAULT_MAX_SECONDS = 60.0
 MAX_MAX_SECONDS = 1500.0
 
 
-
 def _fail(message: str, details: str = "", **extra: Any) -> Dict[str, Any]:
     out: Dict[str, Any] = {"success": False, "message": message}
     if details:

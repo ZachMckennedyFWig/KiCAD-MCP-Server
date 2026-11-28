@@ -807,7 +807,13 @@ class DesignFileCommands:
     ) -> Tuple[str, Dict[str, Any]]:
         existing = _existing_symbols(existing_text) if existing_text else {}
         existing_refs = {r for r, _ in existing}
-        stats = {"components": 0, "units": 0, "labels": 0, "noConnects": 0, "skipped": 0}
+        stats: Dict[str, Any] = {
+            "components": 0,
+            "units": 0,
+            "labels": 0,
+            "noConnects": 0,
+            "skipped": 0,
+        }
         replace = mode == "replace" and existing_text is not None and sh["file"] is not None
         if existing_text is None:
             stats["action"] = "created"

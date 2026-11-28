@@ -42,8 +42,8 @@ def label_pieces(mask) -> List[Tuple[int, bool, Tuple[int, int]]]:
     flat = mask.ravel()
     seen_f = seen.ravel()
     pieces = []
-    for start in np.flatnonzero(flat):
-        start = int(start)
+    for start_index in np.flatnonzero(flat):
+        start = int(start_index)
         if seen_f[start]:
             continue
         seen_f[start] = True

@@ -188,11 +188,12 @@ def in_region(v: Dict[str, Any], box: Optional[Box], anchor: str = "any") -> boo
     """Whether a violation lies in ``box``: any item inside (``anchor="any"``) or the first."""
     if box is None:
         return True
-    points = [item_pos(it) for it in v.get("items") or []]
-    points = [p for p in points if p]
+    points: List[Tuple[float, float]] = [
+        p for p in (item_pos(it) for it in v.get("items") or []) if p
+    ]
     if not points:
         at = entry_at(v)
-        points = [tuple(at)] if at else []
+        points = [(at[0], at[1])] if at else []
     if anchor == "first":
         points = points[:1]
     return any(box[0] <= x <= box[2] and box[1] <= y <= box[3] for x, y in points)

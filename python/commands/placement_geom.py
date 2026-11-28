@@ -495,11 +495,11 @@ def support_links(
     ics = [p for p in parts if is_ic(p, ic_prefixes)]
     ic_nets: Dict[str, Dict[str, List[Point]]] = {}
     for ic in ics:
-        nets: Dict[str, List[Point]] = {}
+        pin_nets: Dict[str, List[Point]] = {}
         for pad in ic["pads"]:
             if is_connected_net(pad["net"]):
-                nets.setdefault(pad["net"], []).append((pad["x"], pad["y"]))
-        ic_nets[ic["ref"]] = nets
+                pin_nets.setdefault(pad["net"], []).append((pad["x"], pad["y"]))
+        ic_nets[ic["ref"]] = pin_nets
     net_owners: Dict[str, set] = {}
     for p in parts:
         for pad in p["pads"]:

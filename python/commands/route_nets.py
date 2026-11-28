@@ -59,7 +59,6 @@ DEFAULT_MARGIN = 8.0
 MAX_GLOBAL_CELLS = 30_000_000
 
 
-
 def _fail(message: str, details: str = "", **extra: Any) -> Dict[str, Any]:
     out: Dict[str, Any] = {"success": False, "message": message}
     if details:

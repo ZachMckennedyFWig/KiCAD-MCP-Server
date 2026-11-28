@@ -42,6 +42,11 @@ def _r(v: float, n: int = 3) -> float:
     return round(float(v), n)
 
 
+def _float(params: Dict[str, Any], key: str, default: float) -> float:
+    v = params.get(key)
+    return default if v is None else float(v)
+
+
 def _num(params: Dict[str, Any], key: str, default: Optional[float]) -> Optional[float]:
     v = params.get(key)
     if v is None:
@@ -199,7 +204,7 @@ class PlacementCommands:
         refs: Optional[Sequence[str]] = None,
         limit: Optional[int] = 10,
     ) -> Dict[str, Any]:
-        max_decap = _num(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
+        max_decap = _float(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
         max_local = _num(params, "maxSupportDistanceMm", None)
         kinds = params.get("kinds") or ("decoupling", "flying")
         res = pg.audit_support(parts, max_decap, max_local, refs, kinds, **self._audit_opts(params))
@@ -391,10 +396,11 @@ class PlacementCommands:
             name = pg.direction_name(current)
             gaps = {d: pg.edge_distance_toward(sh, d, outlines) for d in pg.DIR_VECTORS}
             known = {d: v for d, v in gaps.items() if v is not None}
-            if gaps[name] is not None:
-                entry["edgeInFacingDirectionMm"] = _r(gaps[name])
-                if gaps[name] < 0:
-                    entry["overhangMm"] = _r(-gaps[name])
+            facing_gap = gaps[name]
+            if facing_gap is not None:
+                entry["edgeInFacingDirectionMm"] = _r(facing_gap)
+                if facing_gap < 0:
+                    entry["overhangMm"] = _r(-facing_gap)
             if known:
                 entry["facesNearestEdge"] = min(known, key=lambda k: known[k]) == name
         if info["side"] == "B":
@@ -467,12 +473,12 @@ class PlacementCommands:
                 continue
             if rule.get("mustBeWithinMmOfEdge"):
                 spec = rule["mustBeWithinMmOfEdge"]
-                edge, limit = str(spec.get("edge", "nearest")).lower(), float(spec["mm"])
+                edge, edge_mm = str(spec.get("edge", "nearest")).lower(), float(spec["mm"])
                 for ref in refs:
                     d, which = self._edge_distance(parts[ref]["shape"], box, outlines, edge)
-                    rec = {"rule": i, "ref": ref, "edge": which, "distanceMm": _r(d), "mm": limit}
-                    (violations if d > limit + 1e-6 else passed).append(
-                        dict(rec, problem="too far from edge") if d > limit + 1e-6 else rec
+                    rec = {"rule": i, "ref": ref, "edge": which, "distanceMm": _r(d), "mm": edge_mm}
+                    (violations if d > edge_mm + 1e-6 else passed).append(
+                        dict(rec, problem="too far from edge") if d > edge_mm + 1e-6 else rec
                     )
             if rule.get("mustFace"):
                 want = str(rule["mustFace"]).lower()
@@ -615,8 +621,8 @@ class PlacementCommands:
         area = [region] if region and params.get("stayInRegion", True) else None
         idx = {s: self._index(parts, s) for s in ("F", "B")}
         links = {link["ref"]: link for link in pg.support_links(parts, **self._audit_opts(params))}
-        max_decap = _num(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
-        max_local = _num(params, "maxSupportDistanceMm", 2 * max_decap)
+        max_decap = _float(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
+        max_local = _float(params, "maxSupportDistanceMm", 2 * max_decap)
         offsets = pg.spiral_offsets(step, max_move)
         copper = (
             CopperIndex(self.board, parts, float(params.get("copperClearanceMm", 0.15)))
@@ -798,7 +804,7 @@ class PlacementCommands:
         opts = self._audit_opts(params)
         links = {link["ref"]: link for link in pg.support_links(parts, **opts)}
         refs_param = params.get("refs", "auto")
-        max_decap = _num(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
+        max_decap = _float(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
         if refs_param == "auto" or refs_param is None:
             chosen = []
             net_ics: Dict[str, int] = {}
@@ -913,8 +919,8 @@ class PlacementCommands:
         placed_refs = {p["ref"] for p in placed}
         old_pads = [(p["net"], p["x"], p["y"]) for ref in placed_refs for p in by_ref[ref]["pads"]]
         fresh = pb.read_parts(self.board, with_shape=False)
-        limit = resolve_limit(params)
-        audit = self._audit(params, fresh, [ic_ref], limit)
+        reply_limit = resolve_limit(params)
+        audit = self._audit(params, fresh, [ic_ref], reply_limit)
         if dry:
             for ref, orig in originals.items():
                 self._restore(by_ref[ref]["fp"], orig, by_ref[ref]["side"])
@@ -924,8 +930,8 @@ class PlacementCommands:
             "dryRun": dry,
             "message": f"{'Would place' if dry else 'Placed'} {len(placed)} of {len(chosen)} "
             f"part(s) around {ic_ref}; support audit: {audit['tooFarCount']} part(s) too far",
-            **summarize_items(placed, limit, "placed"),
-            **summarize_items(unplaced, limit, "unplaced"),
+            **summarize_items(placed, reply_limit, "placed"),
+            **summarize_items(unplaced, reply_limit, "unplaced"),
             "supportAudit": audit,
         }
         if dangling:

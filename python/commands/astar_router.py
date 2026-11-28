@@ -671,7 +671,7 @@ class RouterCommands:
             cl = np.frombuffer(bytes(closed), dtype=np.uint8).reshape(nl, nx, ny).astype(bool)
             if cl.any():
                 hh = np.where(cl, hmap[None, :, :], np.inf)
-                k, i, j = np.unravel_index(int(np.argmin(hh)), hh.shape)
+                k, i, j = (int(v) for v in np.unravel_index(int(np.argmin(hh)), hh.shape))
                 stats["closest"] = {
                     "x": round(float(x0 + i * res), 3),
                     "y": round(float(y0 + j * res), 3),
@@ -851,7 +851,7 @@ class RouterCommands:
                     raise ValueError(f"avoidRegions: unknown copper layers {unknown}")
             avoid.append((poly, lays))
         clearance = params.get("clearance")
-        opts = {
+        opts: Dict[str, Any] = {
             "layers": list(layers),
             "width": float(params.get("width") or rules["track_width"]),
             "viaSize": float(via.get("size") or rules["via_diameter"]),
@@ -935,7 +935,8 @@ class RouterCommands:
                     "message": f"{net} has no missing connection",
                     "net": net,
                 }
-            ep_a = {"kind": "pad", "pad": pair[0], "label": _pad_label(pair[0])}
+            ep_a: Dict[str, Any] = {"kind": "pad", "pad": pair[0], "label": _pad_label(pair[0])}
+            ep_b: Optional[Dict[str, Any]]
             ep_b = {"kind": "pad", "pad": pair[1], "label": _pad_label(pair[1])}
         else:
             ep_a = self._parse_endpoint(ctx, frm)

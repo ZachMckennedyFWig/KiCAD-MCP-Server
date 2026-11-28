@@ -257,7 +257,7 @@ def fetch_drc(
     res = run_drc(drc_params) or {}
     if not res.get("success"):
         return None, {}, f"DRC failed: {res.get('message')} {res.get('errorDetails') or ''}".strip()
-    path = res.get("violationsFile")
+    path = str(res.get("violationsFile") or "")
     if not path or not os.path.isfile(path):
         return None, {}, "DRC ran but wrote no violations file"
     info = {"source": "run_drc", "total": (res.get("summary") or {}).get("total")}

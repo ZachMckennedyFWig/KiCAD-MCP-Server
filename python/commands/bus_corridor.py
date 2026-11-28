@@ -178,9 +178,9 @@ def route_corridor_bus(rc: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         w_max = max(o["width"] for o in opts_by_net.values())
         clr = max(
             (
-                params.get("clearance")
+                float(params["clearance"])
                 if params.get("clearance") is not None
-                else rules.clearance(a, b)
+                else float(rules.clearance(a, b))
             )
             for a in nets
             for b in nets
@@ -249,12 +249,12 @@ def route_corridor_bus(rc: Any, params: Dict[str, Any]) -> Dict[str, Any]:
             }
         )
     if violations:
-        v = violations[0]
+        first = violations[0]
         return _fail(
             f"The corridor bus fails the exact clearance check ({len(violations)} violations); "
             "nothing was written",
-            f"first: {v['net']} {v['item']} at {v['at']} vs {v['obstacle']} "
-            f"(gap {v['gapMm']} < {v['requiredMm']} mm). Try another order, pitch, corridor "
+            f"first: {first['net']} {first['item']} at {first['at']} vs {first['obstacle']} "
+            f"(gap {first['gapMm']} < {first['requiredMm']} mm). Try another order, pitch, corridor "
             "or stubLayer",
             results=rows,
             violations=violations[:5],

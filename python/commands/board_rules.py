@@ -225,7 +225,12 @@ class BoardSetupCommands:
         warnings = []
         via, hole = merged.get("min_via_diameter"), merged.get("min_through_hole_diameter")
         ring = merged.get("min_via_annular_width")
-        if all(isinstance(x, (int, float)) for x in (via, hole, ring)) and via < hole + 2 * ring:
+        if (
+            isinstance(via, (int, float))
+            and isinstance(hole, (int, float))
+            and isinstance(ring, (int, float))
+            and via < hole + 2 * ring
+        ):
             warnings.append(
                 f"min via {via} mm < min hole {hole} mm + 2 x annular ring {ring} mm: "
                 "the smallest legal via is set by hole + ring, not by min via"

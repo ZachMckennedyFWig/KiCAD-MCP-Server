@@ -87,7 +87,7 @@ def _set(d: Dict[str, Any], path: Tuple[str, ...], value: Any) -> None:
 
 def _class_names(net_settings: Any) -> List[str]:
     classes = (net_settings or {}).get("classes") or []
-    return [c.get("name") for c in classes if isinstance(c, dict) and c.get("name")]
+    return [str(c["name"]) for c in classes if isinstance(c, dict) and c.get("name")]
 
 
 def _entries(net_settings: Any, key: str) -> List[str]:

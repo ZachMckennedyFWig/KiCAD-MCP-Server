@@ -40,7 +40,7 @@ function javaMajor() {
     "java",
   ].filter(Boolean)) {
     // java -version writes to stderr
-    const r = spawnSync(exe, ["-version"], { encoding: "utf8" });
+    const r = spawnSync(exe, ["-version"], { encoding: "utf8", windowsHide: true });
     const m = /version "?(\d+)(?:\.(\d+))?/.exec(`${r.stderr || ""}${r.stdout || ""}`);
     if (m) {
       const major = Number(m[1]);
