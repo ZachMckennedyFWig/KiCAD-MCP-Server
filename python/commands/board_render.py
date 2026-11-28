@@ -16,7 +16,6 @@ coordinates, and ``px = (x - x0) * pxPerMm``, ``py = (y - y0) * pxPerMm``.
 """
 
 import base64
-import io
 import json
 import logging
 import math
@@ -39,6 +38,7 @@ from commands.board_query import (
     resolve_board,
     resolve_net_names,
 )
+from utils.image_output import default_canvas, encode_image, view_options
 
 logger = logging.getLogger("kicad_interface")
 
@@ -220,6 +220,10 @@ def _render(board, source, params, region, fmt) -> Dict[str, Any]:
         region = (x0 - 1, y0 - 1, x1 + 1, y1 + 1)
     w_mm, h_mm = region[2] - region[0], region[3] - region[1]
 
+    try:
+        image_opts = view_options(params)
+    except ValueError as exc:
+        return _err(str(exc))
     scale = params.get("scale")
     if scale is not None:
         try:
@@ -229,9 +233,16 @@ def _render(board, source, params, region, fmt) -> Dict[str, Any]:
         if scale <= 0:
             return _err("scale must be > 0")
     else:
-        width = int(params.get("width") or 1600)
-        height = int(params.get("height") or 1200)
+        width, height = default_canvas(params, image_opts)
         scale = min(width / w_mm, height / h_mm)
+    cap = image_opts["maxPx"]
+    if cap is not None and max(w_mm, h_mm) * scale > cap + 0.5:
+        new_scale = cap / max(w_mm, h_mm)
+        warnings.append(
+            f"Image capped at {cap} px on its longer side (scale {scale:g} -> {new_scale:.2f} "
+            "px/mm); pass maxPx or fullResolution:true for more, or a smaller region."
+        )
+        scale = new_scale
     if max(w_mm, h_mm) * scale > MAX_SIDE_PX:
         new_scale = MAX_SIDE_PX / max(w_mm, h_mm)
         warnings.append(
@@ -514,12 +525,7 @@ def _render(board, source, params, region, fmt) -> Dict[str, Any]:
     if params.get("grid", True) is not False:
         img = _draw_grid(img, region, scale)
 
-    buf = io.BytesIO()
-    if fmt == "jpg":
-        img.convert("RGB").save(buf, format="JPEG", quality=90)
-    else:
-        img.convert("RGB").save(buf, format="PNG", optimize=True)
-    data = buf.getvalue()
+    data = encode_image(img, fmt, image_opts)
 
     result: Dict[str, Any] = {"success": True, "format": fmt, "view": view_info}
     if warnings:

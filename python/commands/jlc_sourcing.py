@@ -915,16 +915,59 @@ def build_report(
     return {"totals": totals, "lines": shown, "linesShown": len(shown)}
 
 
+# Order of the lines shown first in the summary view: the worst problem first.
+_STATUS_PRIORITY = ("not_found", "stock", "extended", "tht")
+
+
+def _line_priority(line: Dict[str, Any]) -> Tuple[int, int, str]:
+    status = str(line.get("status") or "")
+    rank = min(
+        (i for i, tag in enumerate(_STATUS_PRIORITY) if tag in status.split(",")),
+        default=len(_STATUS_PRIORITY),
+    )
+    # Within a status, lines that have a fee-free alternative (actionable) come first.
+    return (rank, 0 if line.get("alternatives") else 1, str(line.get("lcsc") or ""))
+
+
+def compact_report_line(line: Dict[str, Any], max_refs: int = 6) -> Dict[str, Any]:
+    """A BOM report line for summary replies: refs capped, alternatives without attributes."""
+    out = {k: v for k, v in line.items() if k not in ("refs", "alternatives", "subcategory")}
+    refs = list(line.get("refs") or [])
+    out["refs"] = refs[:max_refs]
+    if len(refs) > max_refs:
+        out["refsCount"] = len(refs)
+    if "alternatives" in line:
+        out["alternatives"] = [
+            {k: a.get(k) for k in ("lcsc", "libraryType", "mfr", "stock", "unitPrice")}
+            for a in line.get("alternatives") or []
+        ]
+    return out
+
+
+def status_counts(lines: Iterable[Dict[str, Any]]) -> Dict[str, int]:
+    """Lines per problem tag (a line can carry several: ``extended,stock``)."""
+    counts: Dict[str, int] = {}
+    for line in lines:
+        for tag in str(line.get("status") or "ok").split(","):
+            counts[tag] = counts.get(tag, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+
+
 def jlc_bom_report(params: Dict[str, Any]) -> Dict[str, Any]:
     """BOM fee/stock report against the JLC catalog (S5)."""
+    from utils.reply_digest import digest_reply, json_size, write_report
     from commands.bom_tools import collect_parts, resolve_root_schematic
 
     try:
         boards = max(1, int(params.get("boards", 1) or 1))
         fee = float(params.get("extendedFee", DEFAULT_EXTENDED_FEE))
         n_alt = max(0, min(int(params.get("alternatives", DEFAULT_ALTERNATIVES)), 10))
+        limit = max(0, int(params.get("limit") if params.get("limit") is not None else 10))
     except (TypeError, ValueError):
-        return {"success": False, "message": "boards, extendedFee and alternatives must be numbers"}
+        return {
+            "success": False,
+            "message": "boards, extendedFee, alternatives and limit must be numbers",
+        }
     detail = params.get("detail", "summary")
     if detail not in ("summary", "full"):
         return {"success": False, "message": "detail must be 'summary' or 'full'"}
@@ -984,4 +1027,27 @@ def jlc_bom_report(params: Dict[str, Any]) -> Dict[str, Any]:
     }
     if skipped:
         out["excluded"] = sorted({p["ref"] for p in skipped})
+    if detail == "full":
+        # Everything, unless it is too large to send: then a digest plus the file.
+        return digest_reply(out, params, name="jlc_bom_report", hints=[schematic_path])
+    # Summary: the first `limit` lines needing attention, worst first, compact.
+    attention = sorted(report["lines"], key=_line_priority)
+    out["byStatus"] = status_counts(attention)
+    out["linesNeedingAttention"] = len(attention)
+    out["lines"] = [compact_report_line(line) for line in attention[:limit]]
+    out["linesShown"] = len(out["lines"])
+    out["linesTruncated"] = len(attention) > len(out["lines"])
+    out["missingLcsc"] = missing[:limit]
+    out["missingLcscTruncated"] = len(missing) > limit
+    if out["linesTruncated"] or out["missingLcscTruncated"]:
+        full = dict(out, lines=attention, missingLcsc=missing)
+        if json_size(full) > 4_000:
+            path = write_report(full, "jlc_bom_report", schematic_path)
+            if path:
+                out["reportFile"] = path
+        out["detailHint"] = (
+            "Summary: the first lines needing attention, worst first. limit:N for more, "
+            "detail:'full' for every line"
+            + (" (or read reportFile)." if out.get("reportFile") else ".")
+        )
     return out

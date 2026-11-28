@@ -50,7 +50,8 @@ export function registerBoardQueryTools(server: McpServer, callKicadScript: Func
       "and the outline bbox for zones. id is REF.PAD for pads and the first 8 uuid characters for tracks/vias",
       '(connected_items accepts that prefix). info holds size/width ("rect 0.28x0.665", "w0.2", "0.6/0.3" via dia/drill),',
       "or for zones whether fill exists inside the window. Items are included when their copper touches the window.",
-      'detail "summary" returns counts by kind, layer and net only. Default: detail "items", limit 60.',
+      'detail "summary" returns counts by kind, layer and net only. Default: detail "items", limit 30',
+      '(a truncated table adds byNet counts of everything in the window); detail "full" adds uuids and extra fields under the same limit.',
     ].join(" "),
     {
       x0: z.number().describe("Window corner X (mm)"),

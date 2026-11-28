@@ -741,7 +741,77 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
     if fees and isinstance(fees.get("lines"), list):
         result["fees"] = {k: v for k, v in fees.items() if k != "lines"}
         result["fees"]["lines"] = fees["lines"][:30]
-    return result
+    if str(params.get("detail", "summary")).lower() == "full":
+        from utils.reply_digest import digest_reply
+
+        return digest_reply(result, params, name="fab_package", hints=[str(board)])
+    try:
+        limit = max(0, int(params.get("limit") if params.get("limit") is not None else 10))
+    except (TypeError, ValueError):
+        limit = 10
+    return compact_fab_reply(result, limit)
+
+
+def compact_fab_reply(result: Dict[str, Any], limit: int = 10) -> Dict[str, Any]:
+    """Summary-first fab_package reply: verdict, files, counts and the first ``limit`` items.
+
+    Everything else is in the written ``<board>_fab_report.json`` (``files.report``).
+    """
+    from commands.jlc_sourcing import compact_report_line, status_counts
+
+    out: Dict[str, Any] = {
+        k: result.get(k)
+        for k in ("success", "message", "outputDir", "readyToOrder", "blockers", "counts")
+    }
+    out["warnings"] = list(result.get("warnings") or [])[:limit]
+    if len(result.get("warnings") or []) > limit:
+        out["warningsCount"] = len(result["warnings"])
+    files = dict(result.get("files") or {})
+    gerbers = files.get("gerberFiles") or []
+    if gerbers:
+        files["gerberDir"] = str(Path(gerbers[0]).parent)
+        files["gerberFiles"] = sorted(Path(f).name for f in gerbers)
+    out["files"] = files
+    corrections = result.get("rotationCorrections") or []
+    out["rotationCorrectionsCount"] = len(corrections)
+    out["rotationCorrections"] = corrections[:limit]
+    fees = result.get("fees")
+    if isinstance(fees, dict):
+        lines = fees.get("lines") or []
+        out["fees"] = {k: v for k, v in fees.items() if k not in ("lines", "linesShown")}
+        out["fees"]["byStatus"] = status_counts(lines)
+        out["fees"]["lines"] = [compact_report_line(line, 4) for line in lines[:limit]]
+        out["fees"]["linesNeedingAttention"] = len(lines)
+    checks: Dict[str, Any] = {}
+    for name, chk in (result.get("checks") or {}).items():
+        if name in ("drc", "erc") and isinstance(chk, dict):
+            c = {k: v for k, v in chk.items() if k not in ("top", "rules", "by_type")}
+            by_type = chk.get("by_type") or {}
+            c["by_type"] = dict(list(by_type.items())[:8])
+            if len(by_type) > 8:
+                c["typesOmitted"] = len(by_type) - 8
+            c["top"] = (chk.get("top") or [])[: min(limit, 3)]
+            if isinstance(chk.get("rules"), dict):
+                c["rules"] = chk["rules"].get("source")
+            checks[name] = c
+        elif name == "parity" and isinstance(chk, dict):
+            checks[name] = {k: (v[:limit] if isinstance(v, list) else v) for k, v in chk.items()}
+        elif isinstance(chk, list):
+            checks[name] = chk[:limit]
+        else:
+            checks[name] = chk
+    out["checks"] = checks
+    assembly = result.get("assembly")
+    if isinstance(assembly, dict):
+        out["assembly"] = {k: len(v) if isinstance(v, list) else v for k, v in assembly.items()}
+        missing = assembly.get("missingLcsc") or []
+        if missing:
+            out["assembly"]["missingLcscRefs"] = [m.get("ref") for m in missing[:limit]]
+    out["detailHint"] = (
+        "Summary view: lists cut to the first "
+        f"{limit} items. The full report is files.report; detail:'full' returns it inline."
+    )
+    return out
 
 
 def _fee_report(plan: Dict[str, Any], boards: int, opts: Dict[str, Any]) -> Dict[str, Any]:

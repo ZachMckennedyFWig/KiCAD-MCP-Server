@@ -658,6 +658,8 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
       '  "inline" (default) — PNG/JPG rendered as an image visible to Claude; SVG returned as text.',
       '  "file" — image written next to the .kicad_pcb as <board>_2d_view.<ext>; filePath is returned.',
       "Use file mode for large boards to avoid MCP message-size limits.",
+      "Inline images are kept small by default: longer side capped at maxPx (1200), PNG quantised to 64 colours;",
+      "fullResolution:true restores full-size, full-colour output.",
       "Zoom and highlight: region, scale, highlightNets, showRatsnest or showDrcMarkers switch to a native renderer",
       "(png/jpg) that draws the board from pcbnew geometry, in memory (unsaved edits included) or from pcbPath.",
       "It crops to region {x0,y0,x1,y1} (mm, KiCad board coordinates), draws highlightNets in colour with everything",
@@ -675,9 +677,51 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
         .array(z.string())
         .optional()
         .describe('Layer names to include, e.g. ["F.Cu","B.Cu","Edge.Cuts"]. Omit for all layers.'),
-      width: z.number().optional().describe("Output image width in pixels (default: 1600)"),
-      height: z.number().optional().describe("Output image height in pixels (default: 1200)"),
-      format: z.enum(["png", "jpg", "svg"]).optional().describe("Output format (default: png)"),
+      width: z
+        .number()
+        .optional()
+        .describe(
+          "Output image width in pixels (default: maxPx, i.e. 1200; 1600 with fullResolution)",
+        ),
+      height: z
+        .number()
+        .optional()
+        .describe("Output image height in pixels (default: 3/4 of the default width)"),
+      format: z
+        .enum(["png", "jpg", "svg"])
+        .optional()
+        .describe("Output format (default: png). jpg is usually smallest for zone-filled boards"),
+      maxPx: z
+        .number()
+        .int()
+        .min(64)
+        .max(8192)
+        .optional()
+        .describe(
+          "Cap on the image's longer side in pixels (default 1200); width/height/scale are reduced to fit. Use region to zoom instead of raising it",
+        ),
+      colors: z
+        .number()
+        .int()
+        .min(0)
+        .max(256)
+        .optional()
+        .describe(
+          "PNG palette size (default 64; 0 = full colour). Shrinks inline PNGs several times",
+        ),
+      jpegQuality: z
+        .number()
+        .int()
+        .min(10)
+        .max(100)
+        .optional()
+        .describe("JPEG quality (default 80)"),
+      fullResolution: z
+        .boolean()
+        .optional()
+        .describe(
+          "Old behaviour: 1600x1200 default, no maxPx cap, no PNG quantisation, JPEG quality 90",
+        ),
       responseMode: z
         .enum(["inline", "file"])
         .optional()
@@ -722,6 +766,10 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
       showRatsnest,
       showDrcMarkers,
       grid,
+      maxPx,
+      colors,
+      jpegQuality,
+      fullResolution,
     }) => {
       logger.debug("Getting 2D board view");
       const result = await callKicadScript("get_board_2d_view", {
@@ -737,6 +785,10 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
         showRatsnest,
         showDrcMarkers,
         grid,
+        maxPx,
+        colors,
+        jpegQuality,
+        fullResolution,
       });
       // Native (region/highlight) renders carry a legend: pixel mapping,
       // highlight colours, ratsnest gaps, DRC markers.
@@ -779,6 +831,9 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
               mimeType: result.format === "jpg" ? "image/jpeg" : "image/png",
             },
             ...legend,
+            ...(result.message && !result.view
+              ? [{ type: "text" as const, text: String(result.message) }]
+              : []),
           ],
         };
       }

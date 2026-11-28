@@ -27,6 +27,15 @@ import type { ToolboxManager } from "./toolboxes.js";
 // Command function type for KiCAD script calls
 type CommandFunction = (command: string, params: Record<string, unknown>) => Promise<any>;
 
+const CATEGORY_NOTE =
+  "get_category_tools lists the tools of a category; every tool is registered directly and called by name.";
+
+/** A category description cut to its first sentence, at most ~80 characters. */
+function firstClause(text: string, max = 80): string {
+  const clause = text.split(/(?<=[.;])\s/)[0].replace(/[.;]$/, "");
+  return clause.length <= max ? clause : `${clause.slice(0, max - 3).trimEnd()}...`;
+}
+
 /**
  * Register all router tools with the MCP server. With `toolboxes` in toolbox
  * mode, search_tools also says whether each match's toolbox is open.
@@ -43,36 +52,44 @@ export function registerRouterTools(
   // ============================================================================
   server.tool(
     "list_tool_categories",
-    "List all available KiCAD tool categories with their descriptions and tool counts. Use this to discover which tools exist; every tool can then be called directly by name.",
+    "List the KiCAD tool categories with their tool counts, as compact 'name (count): description' lines. Use this to discover which tools exist; every tool can then be called directly by name. detail='full' returns the categories as objects.",
     {
-      // No parameters
+      detail: z
+        .enum(["summary", "full"])
+        .optional()
+        .describe(
+          "summary (default): one line per category; full: {name, description, tool_count}",
+        ),
     },
-    async () => {
+    async ({ detail }) => {
       logger.debug("Listing tool categories");
 
       const stats = getRegistryStats();
       const categories = getAllCategories();
+      const result =
+        detail === "full"
+          ? {
+              total_categories: stats.total_categories,
+              total_routed_tools: stats.total_routed_tools,
+              total_direct_tools: stats.total_direct_tools,
+              note: CATEGORY_NOTE,
+              categories: categories.map((c) => ({
+                name: c.name,
+                description: c.description,
+                tool_count: c.tools.length,
+              })),
+            }
+          : {
+              total_categories: stats.total_categories,
+              total_tools: stats.total_routed_tools + stats.total_direct_tools,
+              note: CATEGORY_NOTE,
+              categories: categories.map(
+                (c) => `${c.name} (${c.tools.length}): ${firstClause(c.description)}`,
+              ),
+            };
 
-      const result = {
-        total_categories: stats.total_categories,
-        total_routed_tools: stats.total_routed_tools,
-        total_direct_tools: stats.total_direct_tools,
-        note: "Use get_category_tools to see the tools in each category. Every tool is registered directly on the server and is called by name.",
-        categories: categories.map((c) => ({
-          name: c.name,
-          description: c.description,
-          tool_count: c.tools.length,
-        })),
-      };
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(result, null, 2),
-          },
-        ],
-      };
+      // Unindented: indentation roughly doubled this reply.
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
     },
   );
 

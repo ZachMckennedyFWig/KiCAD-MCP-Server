@@ -9,6 +9,27 @@ so it never races another board mutation.
 from typing import Any, Dict
 
 from utils.jobs import FINISHED_STATES, JOBS
+from utils.reply_digest import digest_reply, wants_full
+
+
+def shape_job_snapshot(
+    snap: Dict[str, Any], params: Dict[str, Any], job_params: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Summary-first job status: the result's long lists cut to ``limit`` (default 10).
+
+    ``detail: "full"`` keeps the whole result (and the job's own params); a result over ~20 KB is
+    written to ``<project>/.mcp-reports/`` (or ``~/.kicad-mcp/reports``) and its path returned
+    as ``result.fullResultFile`` either way.
+    """
+    full = wants_full(params)
+    if not full:
+        # The caller's own inputs: never echoed back in the default view.
+        snap.pop("params", None)
+    result = snap.get("result")
+    if isinstance(result, dict):
+        name = f"job-{snap.get('kind', 'job')}-{snap.get('jobId', '')}"
+        snap["result"] = digest_reply(result, params, name=name, hints=[job_params])
+    return snap
 
 
 class JobCommands:
@@ -33,7 +54,8 @@ class JobCommands:
         except (TypeError, ValueError):
             log_lines = 20
         include_result = bool(params.get("includeResult", True))
-        return {"success": True, **job.snapshot(max(0, log_lines), include_result)}
+        snap = job.snapshot(max(0, log_lines), include_result)
+        return {"success": True, **shape_job_snapshot(snap, params, job.params)}
 
     def job_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
         states = params.get("states")

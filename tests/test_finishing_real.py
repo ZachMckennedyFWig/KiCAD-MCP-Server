@@ -338,7 +338,7 @@ def test_tidy_silkscreen_resolves_overlaps(pcbnew, silk_board):
 
     res = fc.tidy_silkscreen({"textHeight": 0.8})
     assert res["success"] is True, res
-    assert res["moved"] + len(res["hidden"]) >= res["collidingBefore"]
+    assert res["moved"] + res["hiddenCount"] >= res["collidingBefore"]
     assert _silk_collisions(pcbnew, silk_board) == 0
     for f in silk_board.GetFootprints():
         r = f.Reference()
@@ -380,8 +380,22 @@ def test_tidy_silkscreen_hides_when_nothing_fits(pcbnew):
     keep = fc.tidy_silkscreen({"hideIfNoFit": False, "dryRun": True})
     assert keep["unresolved"] == ["R1"] and keep["hidden"] == []
     res = fc.tidy_silkscreen({})
-    assert res["hidden"] == ["R1"]
+    assert res["hidden"] == ["R1"] and res["hiddenCount"] == 1
     assert not fp.Reference().IsVisible()
+
+
+def test_tidy_silkscreen_honours_limit_on_every_list(pcbnew):
+    """MCP wishlist: tidy_silkscreen listed 130 hidden refs even with limit:3."""
+    from commands.finishing import FinishingCommands
+
+    b = pcbnew.BOARD()
+    outline(pcbnew, b, 3.0, 3.0)  # nothing fits: every reference is hidden
+    for i in range(4):
+        fp = footprint(pcbnew, b, "Resistor_SMD", "R_0603_1608Metric", f"R{i + 1}", 1.5, 1.5)
+        fp.Reference().SetPosition(pt(pcbnew, 1.5, 1.5))
+    res = FinishingCommands(Iface(b)).tidy_silkscreen({"limit": 2, "dryRun": True})
+    assert res["hiddenCount"] == 4 and res["hidden"] == ["R1", "R2"]
+    assert res["hiddenTruncated"] is True and len(res["moves"]) <= 2
 
 
 def test_add_pin_labels(pcbnew):
