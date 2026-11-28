@@ -455,6 +455,7 @@ try:
     )
     from commands.net_copper import NetCopperCommands
     from commands.pcb_import import PcbImportCommands
+    from commands.placement_routes import placement_routes
     from commands.project import ProjectCommands
     from commands.routing import RoutingCommands
     from commands.routing_workflows import routing_workflow_routes
@@ -948,6 +949,8 @@ class KiCADInterface(SchematicHandlersMixin):
             # job_list, job_cancel, job_apply). Handlers read the live board through
             # the provider, so reloads need no _update_command_handlers entry.
             **routing_workflow_routes(lambda: self.board),
+            # Placement, DRC exclusions and panels (commands/placement_routes.py)
+            **placement_routes(lambda: self.board),
             # Eagle import commands
             "import_eagle_project": self.eagle_commands.import_eagle_project,
             # Finishing tools and reference-layout transplant (MCP_ISSUES F1, F2,
@@ -1639,6 +1642,10 @@ class KiCADInterface(SchematicHandlersMixin):
         "route_bus",
         # tune_length returns dryRun / _skipAutoSave when it wrote nothing.
         "tune_length",
+        # placement (commands/placement_routes.py); dryRun / _skipAutoSave when unchanged
+        "transform_group",
+        "place_supporting_parts",
+        "resolve_overlaps",
     }
 
     # Commands that write a .kicad_sch file. They are refused while the target

@@ -416,9 +416,18 @@ _NOT_SCHEMATIC_WRITERS = {
             "tune_length",
             "job_apply",
             "job_cancel",
+            # board-placement.ts
+            "transform_group",
+            "place_supporting_parts",
+            "resolve_overlaps",
         ],
         "writes the board",
     ),
+    **dict.fromkeys(
+        ["check_mechanical", "add_drc_exclusion"],
+        "writes the .kicad_pro / <project>.kicad_mcp.json",
+    ),
+    "panelize": "writes a new panel board file",
     **dict.fromkeys(
         [
             "assign_net_to_class",

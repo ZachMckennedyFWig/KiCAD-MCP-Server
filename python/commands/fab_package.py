@@ -738,6 +738,12 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
             "rotationCorrections": corrections[:100],
         }
     )
+    try:  # justified DRC exclusions (add_drc_exclusion): shown as accepted, not blockers
+        from commands.drc_exclusions import accepted_exclusions
+
+        result["acceptedExclusions"] = accepted_exclusions(str(board))
+    except Exception as exc:  # pragma: no cover - informational only
+        result["acceptedExclusions"] = {"error": str(exc)}
     if fees and isinstance(fees.get("lines"), list):
         result["fees"] = {k: v for k, v in fees.items() if k != "lines"}
         result["fees"]["lines"] = fees["lines"][:30]

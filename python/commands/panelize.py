@@ -1,0 +1,974 @@
+"""Panel builder for mixed designs and the panel tab finder (BC_Player wishlist).
+
+``panelize`` merges several board files into one panel file: each board is rotated about
+its outline's bbox centre and moved so that the rotated bbox's top-left corner lands on
+``(x, y)``. Nets that collide with an earlier board's net names are renamed with a prefix
+(two boards' GNDs are different nets on a panel), footprints/tracks/zones/drawings are
+copied, the outlines (+ optional rails) are united with mouse-bite tabs into one Edge.Cuts
+contour, and NPTH mouse-bite holes, fiducials and tooling holes are added. The first
+board's project (stackup, rules, net classes) is the panel's; net classes and .kicad_dru
+rules of the other boards are merged in.
+
+``find_panel_tabs`` lists the spans along a seam where a tab fits: both board edges
+present, and clear of every courtyard and of copper within the mouse-bite hole clearance
+on both sides (the original BC_Player tab spots hit RV803's dial overhang, J401, three
+mounting holes and an edge-hugging trace).
+
+Ported from BC_Player ``tools/panelize.py`` (that script panelized one combined design
+file with hard-coded tab spots).
+"""
+
+import json
+import logging
+import math
+import os
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import pcbnew
+from commands import placement_board as pb
+from commands import placement_geom as pg
+from utils import poly2d as g
+from utils.summarize import resolve_limit, summarize_items
+
+logger = logging.getLogger("kicad_interface")
+
+EDGE_TOL = 0.02
+
+
+def _fail(message: str, details: Any = None) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"success": False, "message": message}
+    if details is not None:
+        out["errorDetails"] = details
+    return out
+
+
+def _r(v: float, n: int = 3) -> float:
+    return round(float(v), n)
+
+
+# --------------------------------------------------------------------------- #
+# Text helpers
+# --------------------------------------------------------------------------- #
+
+
+def top_level_spans(text: str) -> List[Tuple[int, int]]:
+    """Spans of the root node's direct children ``(...)`` in a KiCad s-expression."""
+    spans, depth, start, i, n = [], 0, -1, 0, len(text)
+    in_str = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c == "(":
+            depth += 1
+            if depth == 2:
+                start = i
+        elif c == ")":
+            if depth == 2 and start >= 0:
+                spans.append((start, i + 1))
+                start = -1
+            depth -= 1
+        i += 1
+    return spans
+
+
+def strip_edge_cuts(text: str) -> Tuple[str, int]:
+    """Remove board-level Edge.Cuts graphics by text (``BOARD.Remove`` breaks later SWIG
+    wrapping in KiCad 10). Returns (text, removed count)."""
+    out, last, removed = [], 0, 0
+    for a, b in top_level_spans(text):
+        chunk = text[a:b]
+        if chunk.startswith("(gr_") and '(layer "Edge.Cuts")' in chunk:
+            cut = a
+            while cut > last and text[cut - 1] in " \t":
+                cut -= 1
+            if cut > last and text[cut - 1] == "\n":
+                cut -= 1
+            out.append(text[last:cut])
+            last = b
+            removed += 1
+    out.append(text[last:])
+    return "".join(out), removed
+
+
+def merge_dru(texts: List[str]) -> str:
+    """One .kicad_dru from several: the first file's version line, every distinct rule once."""
+    rules, seen = [], set()
+    version = "(version 1)"
+    for t in texts:
+        for a, b in _root_children(t):
+            chunk = t[a:b]
+            if chunk.startswith("(version"):
+                version = version if rules or seen else chunk
+                continue
+            key = " ".join(chunk.split())
+            if key not in seen:
+                seen.add(key)
+                rules.append(chunk)
+    return version + "\n" + "\n".join(rules) + ("\n" if rules else "")
+
+
+def _root_children(text: str) -> List[Tuple[int, int]]:
+    """Top-level ``(...)`` nodes of a file that has no single root (a .kicad_dru)."""
+    spans, depth, start, in_str, i = [], 0, -1, False, 0
+    while i < len(text):
+        c = text[i]
+        if in_str:
+            if c == "\\":
+                i += 2
+                continue
+            in_str = c != '"'
+        elif c == '"':
+            in_str = True
+        elif c == "#" and depth == 0:
+            j = text.find("\n", i)
+            i = len(text) if j < 0 else j
+            continue
+        elif c == "(":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0 and start >= 0:
+                spans.append((start, i + 1))
+        i += 1
+    return spans
+
+
+# --------------------------------------------------------------------------- #
+# Seams and tab analysis (pure)
+# --------------------------------------------------------------------------- #
+
+
+def seams_between(
+    pieces: List[g.Polygon], max_gap: float = 10.0, min_len: float = 1.0
+) -> List[Dict[str, Any]]:
+    """Axis-aligned gaps between piece bboxes that face each other."""
+    boxes = [g.bbox(p) for p in pieces]
+    seams = []
+    for i, a in enumerate(boxes):
+        for j, b in enumerate(boxes):
+            if i == j:
+                continue
+            gap = b[1] - a[3]
+            if 0 < gap <= max_gap:
+                s0, s1 = max(a[0], b[0]), min(a[2], b[2])
+                if s1 - s0 >= min_len:
+                    seams.append({"axis": "h", "c0": a[3], "c1": b[1], "s0": s0, "s1": s1,
+                                  "pieces": [i, j]})  # fmt: skip
+            gap = b[0] - a[2]
+            if 0 < gap <= max_gap:
+                s0, s1 = max(a[1], b[1]), min(a[3], b[3])
+                if s1 - s0 >= min_len:
+                    seams.append({"axis": "v", "c0": a[2], "c1": b[0], "s0": s0, "s1": s1,
+                                  "pieces": [i, j]})  # fmt: skip
+    return seams
+
+
+def seam_from_line(
+    line: Dict[str, Any], pieces: List[g.Polygon], gap: Optional[float], max_gap: float = 10.0
+) -> Dict[str, Any]:
+    """``{x1, y1, x2, y2}`` (a line in the gap) -> seam with the facing edges found in the
+    piece outlines (or ``line +- gap/2``)."""
+    x1, y1, x2, y2 = (float(line[k]) for k in ("x1", "y1", "x2", "y2"))
+    if abs(y1 - y2) <= EDGE_TOL:
+        axis, at, s0, s1 = "h", (y1 + y2) / 2, min(x1, x2), max(x1, x2)
+    elif abs(x1 - x2) <= EDGE_TOL:
+        axis, at, s0, s1 = "v", (x1 + x2) / 2, min(y1, y2), max(y1, y2)
+    else:
+        raise ValueError("seam must be horizontal or vertical")
+    below, above = None, None
+    for poly in pieces:
+        n = len(poly)
+        for k in range(n):
+            p, q = poly[k], poly[(k + 1) % n]
+            if axis == "h":
+                if abs(p[1] - q[1]) > EDGE_TOL or min(p[0], q[0]) >= s1 or max(p[0], q[0]) <= s0:
+                    continue
+                c = p[1]
+            else:
+                if abs(p[0] - q[0]) > EDGE_TOL or min(p[1], q[1]) >= s1 or max(p[1], q[1]) <= s0:
+                    continue
+                c = p[0]
+            if at - max_gap <= c <= at + EDGE_TOL and (below is None or c > below):
+                below = c
+            if at - EDGE_TOL <= c <= at + max_gap and (above is None or c < above):
+                above = c
+    if below is None or above is None or above - below <= EDGE_TOL:
+        if gap is None:
+            raise ValueError("no board edges found on both sides of the seam; pass gapMm")
+        below, above = at - gap / 2, at + gap / 2
+    return {"axis": axis, "c0": below, "c1": above, "s0": s0, "s1": s1}
+
+
+def edge_intervals(seam: Dict[str, Any], pieces: List[g.Polygon], which: str) -> List[pg.Interval]:
+    c = seam[which]
+    out = []
+    for poly in pieces:
+        n = len(poly)
+        for k in range(n):
+            p, q = poly[k], poly[(k + 1) % n]
+            if seam["axis"] == "h":
+                if abs(p[1] - c) <= EDGE_TOL and abs(q[1] - c) <= EDGE_TOL:
+                    out.append((min(p[0], q[0]), max(p[0], q[0])))
+            elif abs(p[0] - c) <= EDGE_TOL and abs(q[0] - c) <= EDGE_TOL:
+                out.append((min(p[1], q[1]), max(p[1], q[1])))
+    return pg.merge_intervals(out)
+
+
+def seam_blockers(
+    seam: Dict[str, Any],
+    obstacles: List[Dict[str, Any]],
+    courtyard_clr: float,
+    copper_depth: float,
+    copper_clr: float,
+) -> List[Dict[str, Any]]:
+    """Obstacles (``{label, kind: courtyard|copper|hole, bbox}``) near the seam, projected
+    onto the seam axis."""
+    out = []
+    h = seam["axis"] == "h"
+    for ob in obstacles:
+        x0, y0, x1, y1 = ob["bbox"]
+        across = (y0, y1) if h else (x0, x1)
+        along = (x0, x1) if h else (y0, y1)
+        if ob["kind"] == "copper":
+            depth, lateral = copper_depth, copper_clr
+        else:
+            depth, lateral = courtyard_clr, courtyard_clr
+        if across[1] < seam["c0"] - depth or across[0] > seam["c1"] + depth:
+            continue
+        if along[1] < seam["s0"] - lateral or along[0] > seam["s1"] + lateral:
+            continue
+        out.append(
+            {
+                "label": ob["label"],
+                "kind": ob["kind"],
+                "interval": (along[0] - lateral, along[1] + lateral),
+            }
+        )
+    return out
+
+
+def analyze_seam(
+    seam: Dict[str, Any],
+    pieces: List[g.Polygon],
+    obstacles: List[Dict[str, Any]],
+    opts: Dict[str, Any],
+) -> Dict[str, Any]:
+    tab_w = opts["tabWidthMm"]
+    hole_d = opts["holeDiameterMm"]
+    blockers = seam_blockers(
+        seam,
+        obstacles,
+        opts["courtyardClearanceMm"],
+        hole_d + opts["copperClearanceMm"],
+        opts["copperClearanceMm"],
+    )
+    res = pg.free_spans(
+        (seam["s0"], seam["s1"]),
+        edge_intervals(seam, pieces, "c0"),
+        edge_intervals(seam, pieces, "c1"),
+        blockers,
+        tab_w,
+    )
+    length = seam["s1"] - seam["s0"]
+    count = opts.get("tabsPerSeam") or max(2, int(math.ceil(length / opts["tabSpacingMm"])))
+    tabs = pg.pick_tabs(res["spans"], tab_w, int(count), (seam["s0"], seam["s1"]))
+    grouped: Dict[str, List[pg.Interval]] = {}
+    for b in blockers:
+        grouped.setdefault(b["label"], []).append(b["interval"])
+    blk = sorted(
+        (
+            {"item": k, "fromMm": _r(a, 2), "toMm": _r(z, 2)}
+            for k, ivs in grouped.items()
+            for a, z in pg.merge_intervals(ivs)
+        ),
+        key=lambda e: (e["fromMm"], e["item"]),
+    )
+    return {
+        "seam": {
+            "axis": "horizontal" if seam["axis"] == "h" else "vertical",
+            "edges": [_r(seam["c0"]), _r(seam["c1"])],
+            "span": [_r(seam["s0"]), _r(seam["s1"])],
+        },
+        "spans": [
+            {"fromMm": _r(a, 2), "toMm": _r(b, 2), "lengthMm": _r(b - a, 2)}
+            for a, b in res["spans"]
+        ],
+        "tabs": tabs,
+        "tabsWanted": int(count),
+        "blockers": blk,
+        "edgeCoverageMm": _r(sum(b - a for a, b in res["edgeSpans"]), 2),
+    }
+
+
+def board_obstacles(board: Any) -> List[Dict[str, Any]]:
+    obs = []
+    for p in pb.read_parts(board):
+        obs.append({"label": f"{p['ref']} courtyard", "kind": "courtyard", "bbox": p["shape"].bbox})
+        for pad in p["pads"]:
+            kind = "hole" if pad["npth"] else "copper"
+            obs.append({"label": f"{p['ref']}.{pad['num']}", "kind": kind, "bbox": pad["bbox"]})
+    for it in pb.copper_items(board):
+        obs.append({"label": f"{it['kind']} {it['net'] or '(no net)'}", "kind": "copper",
+                    "bbox": pb.item_bbox(it)})  # fmt: skip
+    return obs
+
+
+def tab_opts(spec: Dict[str, Any]) -> Dict[str, Any]:
+    spec = spec or {}
+    return {
+        "tabWidthMm": float(spec.get("tabWidthMm", 4.0)),
+        "holeDiameterMm": float(spec.get("holeDiameterMm", 0.5)),
+        "holePitchMm": float(spec.get("holePitchMm", 0.8)),
+        "holeOffsetMm": float(spec.get("holeOffsetMm", 0.1)),
+        "courtyardClearanceMm": float(spec.get("courtyardClearanceMm", 0.5)),
+        "copperClearanceMm": float(spec.get("copperClearanceMm", 0.5)),
+        "tabSpacingMm": float(spec.get("tabSpacingMm", 50.0)),
+        "tabsPerSeam": spec.get("tabsPerSeam"),
+        "maxSeamGapMm": float(spec.get("maxSeamGapMm", 10.0)),
+    }
+
+
+def hole_positions(
+    seam: Dict[str, Any], centre: float, opts: Dict[str, Any]
+) -> List[Tuple[float, float]]:
+    w, d, pitch = opts["tabWidthMm"], opts["holeDiameterMm"], opts["holePitchMm"]
+    n = max(1, int(math.floor((w - d - 0.5) / pitch)) + 1)
+    start = centre - (n - 1) * pitch / 2
+    off = opts["holeOffsetMm"]
+    rows = [seam["c0"] + off, seam["c1"] - off]
+    out = []
+    for k in range(n):
+        s = start + k * pitch
+        for c in rows:
+            out.append((s, c) if seam["axis"] == "h" else (c, s))
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# pcbnew builders
+# --------------------------------------------------------------------------- #
+
+
+def _dup(item: Any) -> Any:
+    try:
+        d = item.Duplicate(False)
+    except TypeError:
+        d = item.Duplicate()
+    return d.Cast() if hasattr(d, "Cast") else d
+
+
+def _transform(item: Any, angle: float, centre: Tuple[float, float], d: Tuple[float, float]):
+    if angle:
+        item.Rotate(pb.vec(*centre), pcbnew.EDA_ANGLE(angle, pcbnew.DEGREES_T))
+    if d != (0.0, 0.0):
+        item.Move(pb.vec(*d))
+
+
+def _npth_footprint(board, ref, value, holes, diameter, fpid=("Panel", "MouseBite")):
+    fp = pcbnew.FOOTPRINT(board)
+    fp.SetReference(ref)
+    fp.SetValue(value)
+    fp.SetFPID(pcbnew.LIB_ID(*fpid))
+    cx = sum(h[0] for h in holes) / len(holes)
+    cy = sum(h[1] for h in holes) / len(holes)
+    fp.SetPosition(pb.vec(cx, cy))
+    mask = pcbnew.LSET()
+    mask.AddLayer(pcbnew.F_Mask)
+    mask.AddLayer(pcbnew.B_Mask)
+    for x, y in holes:
+        pad = pcbnew.PAD(fp)
+        pad.SetNumber("")
+        pad.SetShape(pcbnew.PAD_SHAPE_CIRCLE)
+        pad.SetAttribute(pcbnew.PAD_ATTRIB_NPTH)
+        pad.SetSize(pb.vec(diameter, diameter))
+        pad.SetDrillSize(pb.vec(diameter, diameter))
+        pad.SetLayerSet(mask)
+        fp.Add(pad)
+        pad.SetPosition(pb.vec(x, y))
+    _board_only(fp)
+    board.Add(fp)
+    return fp
+
+
+def _board_only(fp) -> None:
+    attrs = 0
+    for name in ("FP_EXCLUDE_FROM_BOM", "FP_EXCLUDE_FROM_POS_FILES", "FP_BOARD_ONLY"):
+        attrs |= int(getattr(pcbnew, name, 0))
+    try:
+        fp.SetAttributes(attrs)
+    except Exception:
+        pass
+
+
+def _fiducial(board, ref, x, y, copper_d, mask_d, back=False):
+    fp = pcbnew.FOOTPRINT(board)
+    fp.SetReference(ref)
+    fp.SetValue("Fiducial")
+    fp.SetFPID(pcbnew.LIB_ID("Panel", f"Fiducial_{copper_d:g}mm_Mask{mask_d:g}mm"))
+    fp.SetPosition(pb.vec(x, y))
+    cu, msk = (pcbnew.B_Cu, pcbnew.B_Mask) if back else (pcbnew.F_Cu, pcbnew.F_Mask)
+    pad = pcbnew.PAD(fp)
+    pad.SetNumber("1")
+    pad.SetShape(pcbnew.PAD_SHAPE_CIRCLE)
+    pad.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+    pad.SetSize(pb.vec(copper_d, copper_d))
+    ls = pcbnew.LSET()
+    ls.AddLayer(cu)
+    ls.AddLayer(msk)
+    pad.SetLayerSet(ls)
+    fp.Add(pad)
+    pad.SetPosition(pb.vec(x, y))
+    ap = pcbnew.PAD(fp)  # mask-only aperture pad: the clear ring around the fiducial
+    ap.SetNumber("")
+    ap.SetShape(pcbnew.PAD_SHAPE_CIRCLE)
+    ap.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+    ap.SetSize(pb.vec(mask_d, mask_d))
+    ls2 = pcbnew.LSET()
+    ls2.AddLayer(msk)
+    ap.SetLayerSet(ls2)
+    fp.Add(ap)
+    ap.SetPosition(pb.vec(x, y))
+    _board_only(fp)
+    board.Add(fp)
+    return fp
+
+
+def _poly_set(polys: List[g.Polygon]) -> Any:
+    ps = pcbnew.SHAPE_POLY_SET()
+    for poly in polys:
+        ps.NewOutline()
+        for x, y in poly:
+            ps.Append(pb.nm(x), pb.nm(y))
+    return ps
+
+
+def _union(polys: List[g.Polygon]) -> List[Tuple[g.Polygon, List[g.Polygon]]]:
+    acc = None
+    for poly in polys:
+        ps = _poly_set([poly])
+        if acc is None:
+            acc = ps
+            continue
+        try:
+            acc.BooleanAdd(ps)
+        except TypeError:
+            acc.BooleanAdd(ps, pcbnew.SHAPE_POLY_SET.PM_FAST)
+    return g.swig_poly_points(acc) if acc is not None else []
+
+
+def _draw_outline(board, contours) -> int:
+    n = 0
+    for outline, holes in contours:
+        for poly in [outline] + holes:
+            for k in range(len(poly)):
+                a, b = poly[k], poly[(k + 1) % len(poly)]
+                if math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-6:
+                    continue
+                s = pcbnew.PCB_SHAPE(board)
+                s.SetShape(pcbnew.SHAPE_T_SEGMENT)
+                s.SetStart(pb.vec(*a))
+                s.SetEnd(pb.vec(*b))
+                s.SetLayer(pcbnew.Edge_Cuts)
+                s.SetWidth(pb.nm(0.1))
+                board.Add(s)
+                n += 1
+    return n
+
+
+def _nets_by_name(board) -> Dict[str, Any]:
+    out = {}
+    try:
+        for name, net in board.GetNetsByName().items():
+            out[str(name)] = net
+    except Exception:
+        for net in board.GetNetInfo().NetsByNetcode().values():
+            out[net.GetNetname()] = net
+    return out
+
+
+class _Placement:
+    def __init__(self, spec: Dict[str, Any], index: int):
+        self.path = str(spec["path"])
+        self.spec = spec
+        self.index = index
+        self.angle = float(spec.get("rotation", 0.0) or 0.0)
+        self.centre = (0.0, 0.0)
+        self.d = (0.0, 0.0)
+        self.outline: List[Tuple[g.Polygon, List[g.Polygon]]] = []
+
+    def tf(self, p):
+        return pg.transform_point(p, self.angle, self.centre, self.d)
+
+    def polys(self):
+        return [([self.tf(p) for p in o], [[self.tf(p) for p in h] for h in hs])
+                for o, hs in self.outline]  # fmt: skip
+
+
+def build_panel(params: Dict[str, Any], output: str, with_tabs: bool = True) -> Dict[str, Any]:
+    """Build the panel and save it to ``output``. Returns a summary (no pcbnew objects)."""
+    specs = params.get("boards") or []
+    if not isinstance(specs, list) or not specs:
+        raise ValueError("boards must be a non-empty list of {path, x, y, rotation}")
+    placements = []
+    for i, s in enumerate(specs):
+        if not isinstance(s, dict) or not s.get("path"):
+            raise ValueError(f"boards[{i}] needs a path")
+        if not os.path.isfile(s["path"]):
+            raise ValueError(f"boards[{i}]: {s['path']} not found")
+        if os.path.abspath(s["path"]) == os.path.abspath(output):
+            raise ValueError("output must not be one of the input boards")
+        placements.append(_Placement(s, i))
+    opts = tab_opts(params.get("mouseBites") or {})
+    spacing = float(params.get("spacingMm", 2.0))
+    warnings: List[str] = []
+
+    # 1. outlines and transforms
+    sources = []
+    prev_box = None
+    for pl in placements:
+        src = pcbnew.LoadBoard(pl.path)
+        sources.append(src)
+        pl.outline = pb.outline(src)
+        if not pl.outline:
+            raise ValueError(f"{pl.path} has no closed Edge.Cuts outline")
+        box = g.bbox([p for o, _ in pl.outline for p in o])
+        pl.centre = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+        rb = g.bbox([g.rotate(p, pl.angle, pl.centre) for o, _ in pl.outline for p in o])
+        if "x" in pl.spec and "y" in pl.spec:
+            tx, ty = float(pl.spec["x"]), float(pl.spec["y"])
+        elif prev_box is None:
+            tx, ty = rb[0], rb[1]
+        else:
+            tx, ty = prev_box[0], prev_box[3] + spacing
+        pl.d = (tx - rb[0], ty - rb[1])
+        prev_box = g.bbox([p for o, _ in pl.polys() for p in o])
+
+    # 2. base = first board without its Edge.Cuts, with its project files
+    out_path = Path(output)
+    stem = out_path.with_suffix("")
+    first = Path(placements[0].path)
+    text, _ = strip_edge_cuts(first.read_text(encoding="utf-8"))
+    out_path.write_text(text, encoding="utf-8", newline="\n")
+    if first.with_suffix(".kicad_pro").is_file():
+        shutil.copyfile(first.with_suffix(".kicad_pro"), str(stem) + ".kicad_pro")
+    base = pcbnew.LoadBoard(str(out_path))
+    board_of: Dict[str, int] = {}
+    pl0 = placements[0]
+    for fp in base.GetFootprints():
+        _transform(fp, pl0.angle, pl0.centre, pl0.d)
+    for t in base.GetTracks():
+        _transform(t, pl0.angle, pl0.centre, pl0.d)
+    for z in base.Zones():
+        _transform(z, pl0.angle, pl0.centre, pl0.d)
+    for d in base.GetDrawings():
+        _transform(d, pl0.angle, pl0.centre, pl0.d)
+    ref_prefix0 = pl0.spec.get("refPrefix")
+    if ref_prefix0:
+        for fp in base.GetFootprints():
+            fp.SetReference(ref_prefix0 + fp.GetReference())
+
+    # 3. the other boards
+    rename_nets = params.get("renameCollidingNets", True)
+    renamed: Dict[str, int] = {}
+    net_classes: Dict[str, str] = {}
+    for name, net in _nets_by_name(sources[0]).items():
+        try:
+            net_classes[name] = net.GetNetClassName()
+        except Exception:
+            pass
+    counts = {"footprints": 0, "tracks": 0, "zones": 0, "drawings": 0}
+    for pl, src in zip(placements[1:], sources[1:]):
+        existing = _nets_by_name(base)
+        prefix = pl.spec.get("netPrefix") or f"B{pl.index + 1}_"
+        net_map: Dict[str, Any] = {}
+        n_renamed = 0
+        for name, net in _nets_by_name(src).items():
+            if not name:
+                net_map[name] = existing.get("")
+                continue
+            new = name
+            if name in existing and rename_nets:
+                new = prefix + name.lstrip("/")
+                n_renamed += 1
+            target = existing.get(new)
+            if target is None:
+                target = pcbnew.NETINFO_ITEM(base, new)
+                base.Add(target)
+                existing[new] = target
+            net_map[name] = target
+            try:
+                net_classes[new] = net.GetNetClassName()
+            except Exception:
+                pass
+        renamed[pl.path] = n_renamed
+        rp = pl.spec.get("refPrefix")
+        for fp in src.GetFootprints():
+            d = _dup(fp)
+            for pad in d.Pads():
+                tgt = net_map.get(pad.GetNetname())
+                if tgt is not None:
+                    pad.SetNet(tgt)
+            if rp:
+                d.SetReference(rp + d.GetReference())
+            _transform(d, pl.angle, pl.centre, pl.d)
+            base.Add(d)
+            board_of[pb.uuid(d) or str(id(d))] = pl.index
+            counts["footprints"] += 1
+        for t in src.GetTracks():
+            d = _dup(t)
+            tgt = net_map.get(t.GetNetname())
+            if tgt is not None:
+                d.SetNet(tgt)
+            _transform(d, pl.angle, pl.centre, pl.d)
+            base.Add(d)
+            counts["tracks"] += 1
+        for z in src.Zones():
+            d = _dup(z)
+            if not z.GetIsRuleArea():
+                tgt = net_map.get(z.GetNetname())
+                if tgt is not None:
+                    d.SetNet(tgt)
+            _transform(d, pl.angle, pl.centre, pl.d)
+            base.Add(d)
+            counts["zones"] += 1
+        for dr in src.GetDrawings():
+            if dr.GetLayer() == pcbnew.Edge_Cuts:
+                continue
+            d = _dup(dr)
+            _transform(d, pl.angle, pl.centre, pl.d)
+            base.Add(d)
+            counts["drawings"] += 1
+
+    # 4. pieces: boards + rails
+    pieces: List[g.Polygon] = []
+    holes_all: List[g.Polygon] = []
+    for pl in placements:
+        for o, hs in pl.polys():
+            pieces.append(o)
+            holes_all += hs
+    box = g.bbox([p for poly in pieces for p in poly])
+    rails = params.get("rails") or {}
+    rail_pieces, rail_rects = [], {}
+    if rails:
+        w = float(rails.get("widthMm", 5.0))
+        gap = float(rails.get("gapMm", 0.0))
+        edges = [e.lower() for e in rails.get("edges", ["top", "bottom"])]
+        bad = [e for e in edges if e not in ("top", "bottom", "left", "right")]
+        if bad:
+            raise ValueError(f"rails.edges: unknown edge(s) {bad}")
+        lx = box[0] - (w + gap if "left" in edges else 0)
+        hx = box[2] + (w + gap if "right" in edges else 0)
+        for e in edges:
+            if e == "top":
+                r = (lx, box[1] - gap - w, hx, box[1] - gap)
+            elif e == "bottom":
+                r = (lx, box[3] + gap, hx, box[3] + gap + w)
+            elif e == "left":
+                r = (box[0] - gap - w, box[1], box[0] - gap, box[3])
+            else:
+                r = (box[2] + gap, box[1], box[2] + gap + w, box[3])
+            rail_rects[e] = r
+            rail_pieces.append(g.rect_polygon(*r))
+    all_pieces = pieces + rail_pieces
+
+    # 5. seams and tabs
+    seam_spec = (params.get("mouseBites") or {}).get("seams", "auto")
+    if seam_spec == "auto" or seam_spec is None:
+        seams = seams_between(all_pieces, opts["maxSeamGapMm"], opts["tabWidthMm"])
+    else:
+        seams = [seam_from_line(s, all_pieces, s.get("gapMm")) for s in seam_spec]
+    obstacles = board_obstacles(base)
+    explicit = (params.get("mouseBites") or {}).get("tabs")
+    seam_reports, tab_polys, hole_groups = [], [], []
+    for k, seam in enumerate(seams):
+        rep = analyze_seam(seam, all_pieces, obstacles, opts)
+        if isinstance(explicit, list):
+            pos = [t for t in explicit if isinstance(t, dict) and int(t.get("seam", 0)) == k]
+            if pos:
+                rep["tabs"] = sorted(float(v) for v in pos[0].get("at", []))
+                rep["tabsSource"] = "explicit"
+        if with_tabs and not rep["tabs"]:
+            warnings.append(
+                f"seam {k} ({rep['seam']['axis']} at {rep['seam']['edges']}): no clear spot "
+                f"for a {opts['tabWidthMm']} mm tab; the pieces on both sides are not joined"
+            )
+        elif with_tabs and len(rep["tabs"]) < rep["tabsWanted"]:
+            warnings.append(f"seam {k}: only {len(rep['tabs'])} of {rep['tabsWanted']} tabs fit")
+        for t in rep["tabs"] if with_tabs else []:
+            half = opts["tabWidthMm"] / 2
+            lo, hi = seam["c0"] - 0.01, seam["c1"] + 0.01
+            tab_polys.append(
+                g.rect_polygon(t - half, lo, t + half, hi)
+                if seam["axis"] == "h"
+                else g.rect_polygon(lo, t - half, hi, t + half)
+            )
+            hole_groups.append(hole_positions(seam, t, opts))
+        seam_reports.append(rep)
+
+    # 6. outline
+    contours = _union(all_pieces + tab_polys)
+    for h in holes_all:
+        contours.append((h, []))
+    edge_segments = _draw_outline(base, contours)
+
+    # 7. holes, fiducials, tooling holes
+    for n, holes in enumerate(hole_groups, start=1):
+        _npth_footprint(base, f"MB{n}", "MouseBite", holes, opts["holeDiameterMm"])
+    fid = params.get("fiducials") or {}
+    fid_pos = []
+    if fid:
+        cd, md = float(fid.get("diameterMm", 1.0)), float(fid.get("maskDiameterMm", 2.0))
+        if isinstance(fid.get("positions"), list):
+            fid_pos = [g.parse_point(p) for p in fid["positions"]]
+        elif rail_rects:
+            fid_pos = _rail_points(rail_rects, int(fid.get("count", 3)), 10.0)
+        else:
+            warnings.append("fiducials: no rails and no positions given; none added")
+        for n, (x, y) in enumerate(fid_pos, start=1):
+            _fiducial(base, f"FID{n}", x, y, cd, md)
+            if fid.get("bothSides"):
+                _fiducial(base, f"FID{n}B", x, y, cd, md, back=True)
+    tool = params.get("toolingHoles") or {}
+    tool_pos = []
+    if tool:
+        dia = float(tool.get("diameterMm", 1.152))
+        if isinstance(tool.get("positions"), list):
+            tool_pos = [g.parse_point(p) for p in tool["positions"]]
+        elif rail_rects:
+            tool_pos = _rail_points(rail_rects, int(tool.get("count", 4)), 5.0)
+        else:
+            warnings.append("toolingHoles: no rails and no positions given; none added")
+        for n, (x, y) in enumerate(tool_pos, start=1):
+            _npth_footprint(base, f"TH{n}", "ToolingHole", [(x, y)], dia, ("Panel", "ToolingHole"))
+
+    cross = cross_board_overlaps(base, board_of)
+    if cross:
+        warnings.append(
+            f"{len(cross)} courtyard overlap(s) between different boards (e.g. "
+            f"{', '.join('/'.join(c) for c in cross[:3])}): an overhanging part reaches over "
+            "the other board; fit it after depanelling or space the boards"
+        )
+    refs = [fp.GetReference() for fp in base.GetFootprints()]
+    dups = sorted({r for r in refs if refs.count(r) > 1})
+    if dups:
+        warnings.append(
+            f"{len(dups)} duplicate reference(s) across boards (e.g. {', '.join(dups[:5])}); "
+            "pass refPrefix per board if the assembler needs unique refs"
+        )
+    pcbnew.SaveBoard(str(out_path), base)
+    _merge_project_files(placements, stem, net_classes)
+    pbox = g.bbox([p for o, _ in contours for p in o])
+    return {
+        "output": str(out_path),
+        "panelSizeMm": [_r(pbox[2] - pbox[0], 2), _r(pbox[3] - pbox[1], 2)],
+        "panelBBox": [_r(v, 3) for v in pbox],
+        "boards": [
+            {
+                "path": pl.path,
+                "rotation": pl.angle,
+                "bbox": [_r(v, 3) for v in g.bbox([p for o, _ in pl.polys() for p in o])],
+                "netsRenamed": renamed.get(pl.path, 0),
+            }
+            for pl in placements
+        ],
+        "copied": counts,
+        "seams": seam_reports,
+        "tabs": len(hole_groups),
+        "mouseBiteHoles": sum(len(h) for h in hole_groups),
+        "fiducials": len(fid_pos) * (2 if fid.get("bothSides") else 1) if fid else 0,
+        "toolingHoles": len(tool_pos),
+        "rails": sorted(rail_rects),
+        "edgeSegments": edge_segments,
+        "duplicateRefs": len(dups),
+        "crossBoardOverlaps": [list(c) for c in cross[:20]],
+        "warnings": warnings,
+    }
+
+
+def cross_board_overlaps(board: Any, board_of: Dict[str, int]) -> List[Tuple[str, str]]:
+    """Courtyard overlaps between footprints that came from different boards
+    (footprints not in ``board_of`` belong to board 0; panel features are ignored)."""
+    parts = []
+    for fp in board.GetFootprints():
+        ref = fp.GetReference()
+        if pg.ref_prefix(ref) in ("MB", "FID", "TH"):
+            continue
+        info = pb.part_info(fp)
+        info["board"] = board_of.get(pb.uuid(fp) or "", 0)
+        parts.append(info)
+    out = set()
+    for side in "FB":
+        idx = pg.SpatialIndex()
+        for i, p in enumerate(parts):
+            sh = pb.side_shapes(p).get(side)
+            if sh is not None:
+                idx.add(i, sh)
+        for i, p in enumerate(parts):
+            sh = pb.side_shapes(p).get(side)
+            if sh is None:
+                continue
+            for j in idx.hits(sh, 0.0, ignore=[i]):
+                if parts[j]["board"] != p["board"]:
+                    out.add(tuple(sorted((p["ref"], parts[j]["ref"]))))
+    return sorted(out)
+
+
+def _rail_points(rails: Dict[str, Tuple], count: int, inset: float) -> List[Tuple[float, float]]:
+    """Points on the rails' centre lines, ``inset`` from their ends: corners first, asymmetric
+    for three (so a rotated panel cannot be mistaken for the right one)."""
+    pts = []
+    for e in ("top", "bottom", "left", "right"):
+        if e not in rails:
+            continue
+        x0, y0, x1, y1 = rails[e]
+        if e in ("top", "bottom"):
+            cy = (y0 + y1) / 2
+            pts.append([(x0 + inset, cy), (x1 - inset, cy)])
+        else:
+            cx = (x0 + x1) / 2
+            pts.append([(cx, y0 + inset), (cx, y1 - inset)])
+    order = []
+    for pair in pts:
+        order.append(pair[0])
+    for pair in pts:
+        order.append(pair[1])
+    return [(_r(x), _r(y)) for x, y in order[:count]]
+
+
+def _merge_project_files(placements, stem: Path, net_classes: Dict[str, str]) -> None:
+    pro = Path(str(stem) + ".kicad_pro")
+    if pro.is_file():
+        try:
+            data = json.loads(pro.read_text(encoding="utf-8"))
+            ns = data.setdefault("net_settings", {})
+            classes = ns.setdefault("classes", [])
+            names = {c.get("name") for c in classes}
+            for pl in placements[1:]:
+                other = Path(pl.path).with_suffix(".kicad_pro")
+                if not other.is_file():
+                    continue
+                od = json.loads(other.read_text(encoding="utf-8"))
+                for c in (od.get("net_settings") or {}).get("classes", []):
+                    if c.get("name") not in names:
+                        classes.append(c)
+                        names.add(c.get("name"))
+            assign = ns.get("netclass_assignments") or {}
+            for net, cls in net_classes.items():
+                if net and cls and cls != "Default" and net not in assign:
+                    assign[net] = [cls]
+            ns["netclass_assignments"] = assign
+            # the copied exclusions refer to the first board's positions only
+            ds = (data.get("board") or {}).get("design_settings") or {}
+            if ds.get("drc_exclusions"):
+                ds["drc_exclusions"] = []
+            pro.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
+        except (OSError, ValueError):
+            logger.warning("panel project merge failed", exc_info=True)
+    dru_texts = []
+    for pl in placements:
+        p = Path(pl.path).with_suffix(".kicad_dru")
+        if p.is_file():
+            dru_texts.append(p.read_text(encoding="utf-8"))
+    if dru_texts:
+        Path(str(stem) + ".kicad_dru").write_text(
+            merge_dru(dru_texts), encoding="utf-8", newline="\n"
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
+
+
+class PanelCommands:
+    def __init__(self, board_provider: Callable[[], Any]):
+        self._board = board_provider
+
+    def panelize(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        output = params.get("output")
+        if not output or not str(output).endswith(".kicad_pcb"):
+            return _fail("output must be a .kicad_pcb path")
+        if os.path.exists(output) and not params.get("overwrite"):
+            return _fail(f"{output} exists; pass overwrite: true to replace it")
+        if not os.path.isdir(os.path.dirname(os.path.abspath(output))):
+            return _fail(f"The folder of {output} does not exist")
+        try:
+            rep = build_panel(params, str(output))
+        except ValueError as exc:
+            return _fail(str(exc))
+        except Exception as exc:
+            logger.error("panelize failed", exc_info=True)
+            return _fail(f"panelize failed: {exc}")
+        limit = resolve_limit(params, 5)
+        seams = rep.pop("seams")
+        for s in seams:
+            s.update(summarize_items(s.pop("blockers"), limit, "blockers"))
+        rep["seams"] = seams
+        return {
+            "success": True,
+            "message": f"Panel {rep['panelSizeMm'][0]} x {rep['panelSizeMm'][1]} mm written to "
+            f"{rep['output']}: {len(rep['boards'])} board(s), {rep['tabs']} tab(s), "
+            f"{rep['mouseBiteHoles']} mouse-bite hole(s)"
+            + (f"; {len(rep['warnings'])} warning(s)" if rep["warnings"] else "")
+            + ". Refill zones and run DRC on the panel before ordering.",
+            **rep,
+        }
+
+    def find_panel_tabs(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            opts = tab_opts(params)
+        except (TypeError, ValueError) as exc:
+            return _fail(f"Bad parameter: {exc}")
+        tmpdir = None
+        try:
+            if params.get("boards"):
+                tmpdir = tempfile.mkdtemp(prefix="kicad_mcp_panel_")
+                out = os.path.join(tmpdir, "panel.kicad_pcb")
+                build_panel(dict(params, mouseBites={"seams": []}), out, with_tabs=False)
+                board = pcbnew.LoadBoard(out)
+            elif params.get("panelPath"):
+                board = pcbnew.LoadBoard(str(params["panelPath"]))
+            else:
+                board = self._board()
+                if not board:
+                    return _fail("No board is loaded; pass boards or panelPath")
+            pieces = [o for o, _ in pb.outline(board)]
+            if params.get("seam"):
+                seams = [seam_from_line(params["seam"], pieces, params.get("gapMm"))]
+            else:
+                seams = seams_between(pieces, opts["maxSeamGapMm"], opts["tabWidthMm"])
+                if not seams:
+                    return _fail(
+                        "No seam found between separate board outlines; pass seam {x1,y1,x2,y2}"
+                    )
+            obstacles = board_obstacles(board)
+            limit = resolve_limit(params)
+            reports = []
+            for seam in seams:
+                rep = analyze_seam(seam, pieces, obstacles, opts)
+                rep.update(summarize_items(rep.pop("blockers"), limit, "blockers"))
+                reports.append(rep)
+        except ValueError as exc:
+            return _fail(str(exc))
+        finally:
+            if tmpdir:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+        total = sum(len(r["spans"]) for r in reports)
+        return {
+            "success": True,
+            "message": f"{len(reports)} seam(s): {total} span(s) where a "
+            f"{opts['tabWidthMm']} mm tab fits; suggested tab centres in each seam's 'tabs'",
+            "seams": reports,
+        }
