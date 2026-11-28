@@ -185,7 +185,9 @@ def test_plan_failure_reports_closest_point_and_blocking_rim():
         cg.Shape("capsule", (2, 12, 6, 12, 0.125), ["F.Cu"], "OTHER", "track"),
     ]
     ctx = _ctx(box)
-    plan, st = rc._plan(ctx, "SIG", [(4, 10, "F.Cu")], [(17, 10, "F.Cu")], _opts())
+    plan, st = rc._plan(
+        ctx, "SIG", [(4, 10, "F.Cu")], [(17, 10, "F.Cu")], _opts(), window=(1, 1, 19, 19)
+    )
     assert plan is None and st["enclosed"] is True
     assert "boxed in" in st["reason"]
     assert st["closest"]["remainingMm"] > 10

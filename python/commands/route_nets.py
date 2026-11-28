@@ -55,7 +55,7 @@ PRES_BASE = 4.0  # per-step cost multiplier per overlapping net, at presentFacto
 PRES_GROWTH = 2.0
 HIST_STEP = 1.0
 DEFAULT_PATIENCE = 4
-DEFAULT_MARGIN = 5.0
+DEFAULT_MARGIN = 8.0
 MAX_GLOBAL_CELLS = 30_000_000
 
 ROUTE_KEYS = (
@@ -92,6 +92,7 @@ class Task:
         self.opts = opts
         self.clusters = clusters  # [[(x, y, layer), ...], ...]
         self.labels = labels  # cluster -> label (first pad)
+        self.no_board_path = False  # a whole-board search already failed
 
 
 class Negotiator:
@@ -107,8 +108,10 @@ class Negotiator:
         deadline: Optional[float] = None,
         progress: Optional[Callable[[float, str], None]] = None,
         cancelled: Optional[Callable[[], bool]] = None,
+        board_fallback: bool = True,
     ) -> None:
         self.planner = planner
+        self.board_fallback = board_fallback
         self.ctx = ctx
         self.tasks = list(tasks)
         self.layers = list(layers)
@@ -126,6 +129,14 @@ class Negotiator:
         gy0 = max(min(ys) - margin, min(bys) - 1.0)
         gx1 = min(max(xs) + margin, max(bxs) + 1.0)
         gy1 = min(max(ys) + margin, max(bys) + 1.0)
+        if board_fallback:
+            # whole-board searches need congestion everywhere, when that fits
+            cells = (
+                len(layers) * ((max(bxs) - min(bxs)) / res + 4) * ((max(bys) - min(bys)) / res + 4)
+            )
+            if cells <= MAX_GLOBAL_CELLS:
+                gx0, gy0 = min(bxs) - 1.0, min(bys) - 1.0
+                gx1, gy1 = max(bxs) + 1.0, max(bys) + 1.0
         self.gx0 = math.floor(gx0 / res) * res
         self.gy0 = math.floor(gy0 / res) * res
         self.nx = int(math.ceil((gx1 - self.gx0) / res)) + 1
@@ -267,13 +278,23 @@ class Negotiator:
         while remaining:
             dst = [a for ci in remaining for a in task.clusters[ci]]
             plan, st = None, {}
-            for step in steps:
+            tries = [(step, window) for step in steps]
+            if self.board_fallback and not task.no_board_path:
+                tries.append((task.opts["gridStep"], None))
+            enclosed = False
+            for step, win in tries:
+                if win is None and enclosed:
+                    break
                 o = dict(task.opts, gridStep=step, deadline=self.deadline)
                 plan, st = self.planner._plan(
-                    self.ctx, task.net, tree, dst, o, (), window, cost_fn=cost_fn, cache=self.cache
+                    self.ctx, task.net, tree, dst, o, (), win, cost_fn=cost_fn, cache=self.cache
                 )
                 if plan is not None or st.get("timedOut"):
                     break
+                enclosed = enclosed or bool(st.get("enclosed"))
+                if win is None:
+                    # soft costs never block: a whole-board failure is permanent
+                    task.no_board_path = True
             if plan is None:
                 errors.append(
                     f"{task.labels[remaining[0]]}: {st.get('reason', 'no route')}"
@@ -453,7 +474,17 @@ class NetsRouter:
         }
 
         def compute(deadline, progress=None, cancelled=None) -> Dict[str, Any]:
-            neg = Negotiator(rc, ctx, tasks, layers, margin, deadline, progress, cancelled)
+            neg = Negotiator(
+                rc,
+                ctx,
+                tasks,
+                layers,
+                margin,
+                deadline,
+                progress,
+                cancelled,
+                bool(params.get("boardFallback", True)),
+            )
             return neg.run(iterations, patience)
 
         if params.get("async"):

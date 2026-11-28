@@ -444,7 +444,7 @@ export function registerRoutingWorkflowTools(server: McpServer, callKicadScript:
       searchMargin: z
         .number()
         .optional()
-        .describe("Search window margin around each net's copper in mm (default 5)"),
+        .describe("Search window margin around each net's copper in mm (default 8)"),
       locked: routeParams.locked,
       dryRun: routeParams.dryRun,
       limit: z.number().optional().describe("Max nets/iterations listed (default 10)"),
