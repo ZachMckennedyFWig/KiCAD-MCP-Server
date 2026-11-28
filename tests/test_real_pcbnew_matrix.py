@@ -253,7 +253,7 @@ def test_create_netclass_assigns_nets_that_kicad_enforces(tmp_path: Path) -> Non
     assert result["success"] is True, result
     assert result["netsAssigned"] == ["HV_BUS"]
     assert result["netsNotAssigned"] == ["NOT_ON_BOARD"]
-    assert result["netClass"]["nets"] == ["HV_BUS"]
+    assert result["netsAssignedCount"] == 1
     assert "NOT_ON_BOARD" in result["warning"]
     pro = json.loads(board_path.with_suffix(".kicad_pro").read_text())
     assert pro["net_settings"]["netclass_assignments"]["HV_BUS"] == ["HV"]

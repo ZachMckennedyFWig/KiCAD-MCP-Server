@@ -138,6 +138,9 @@ export const toolCategories: ToolCategory[] = [
       "list_drc_rules",
       "remove_drc_rule",
       "check_standards",
+      "set_board_rules",
+      "set_neck_down",
+      "copy_stackup_from",
     ],
   },
   {
@@ -283,6 +286,7 @@ export const toolCategories: ToolCategory[] = [
       "batch_connect",
       "batch_add_and_connect",
       "apply_property_map",
+      "apply_design_file",
     ],
   },
   {
@@ -437,7 +441,13 @@ export const toolCategories: ToolCategory[] = [
     name: "snapshots",
     description:
       "Undo and scripting: list, diff and restore project snapshots (automatic pre-mutation snapshots with KICAD_MCP_AUTO_SNAPSHOT=1), and run a pcbnew Python script in a separate process (arbitrary code)",
-    tools: ["list_snapshots", "diff_snapshots", "restore_snapshot", "run_pcbnew_script"],
+    tools: [
+      "list_snapshots",
+      "diff_snapshots",
+      "restore_snapshot",
+      "run_pcbnew_script",
+      "project_file_history",
+    ],
   },
 ];
 

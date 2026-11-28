@@ -25,6 +25,7 @@ from utils.board_items import delete_board_item
 from utils.impedance import ACCURACY_NOTE as IMPEDANCE_ACCURACY_NOTE
 from utils.impedance import ImpedanceError
 from utils.project_netclasses import load_project_net_classes, netclass_pattern_for_net
+from utils.summarize import resolve_limit
 
 logger = logging.getLogger("kicad_interface")
 
@@ -192,7 +193,9 @@ def apply_netclass_to_project_settings(
         template = next((c for c in classes if c.get("name") == "Default"), None)
         cls = dict(template) if template else dict(_DEFAULT_NETCLASS_TEMPLATE)
         cls["name"] = name
-        cls["priority"] = 0  # custom classes; the Default class keeps its own priority
+        # Custom classes get 0; a Default class missing from the file gets KiCad's own
+        # (lowest) priority, so it never outranks a custom class.
+        cls["priority"] = 2147483647 if name == "Default" else 0
         classes.append(cls)
 
     for key in _NETCLASS_NUMERIC_FIELDS:
@@ -2318,6 +2321,7 @@ class RoutingCommands:
             # Which board nets each name / pattern matches (C1).
             assignments: List[Dict[str, Any]] = []
             board_nets = self._board_net_names()
+            unmatched_warnings: List[str] = []
             if board_nets is not None:
                 for pattern in nets + [p for p in patterns if p not in nets]:
                     matched = match_netclass_pattern(pattern, board_nets)
@@ -2330,7 +2334,7 @@ class RoutingCommands:
                         suggestions = suggest_net_names(pattern, board_nets)
                         if suggestions:
                             entry["suggestions"] = suggestions
-                        warnings.append(
+                        unmatched_warnings.append(
                             f"pattern '{pattern}' matches no net on the board"
                             + (
                                 f"; did you mean {', '.join(repr(s) for s in suggestions)}? "
@@ -2340,6 +2344,12 @@ class RoutingCommands:
                             )
                         )
                     assignments.append(entry)
+            # One warning per unmatched pattern, up to 5; the rest are counted.
+            warnings.extend(unmatched_warnings[:5])
+            if len(unmatched_warnings) > 5:
+                warnings.append(
+                    f"... and {len(unmatched_warnings) - 5} more pattern(s) match no net"
+                )
 
             in_memory_warning = None
             try:
@@ -2387,6 +2397,20 @@ class RoutingCommands:
             if missing:
                 warnings.append("nets not on the board, not assigned: " + ", ".join(missing))
 
+            neck_result = None
+            if params.get("neckDown"):
+                from commands.neck_down import apply_neck_down
+
+                nd = params["neckDown"] if isinstance(params["neckDown"], dict) else {}
+                neck_result = apply_neck_down(
+                    self.board,
+                    {**nd, "netClass": name, "classValues": cls},
+                )
+                if not neck_result.get("success"):
+                    warnings.append(f"neckDown not applied: {neck_result.get('message')}")
+                for w in neck_result.get("warnings", []):
+                    warnings.append(f"neckDown: {w}")
+
             net_class_values = {
                 "clearance": cls.get("clearance"),
                 "trackWidth": cls.get("track_width"),
@@ -2398,22 +2422,44 @@ class RoutingCommands:
                 "diffPairGap": cls.get("diff_pair_gap"),
                 "unit": "mm",
             }
+            # Counts only (MCP_ISSUES Part 4 #6: the reply used to echo every net three
+            # times): the class values, how many nets/patterns were assigned, the first
+            # `limit` nets, and in full only the problems (unmatched entries, missing nets).
+            limit = resolve_limit(params)
+            full = limit is None
+            matched_total = len({n for a in assignments for n in a.get("matchedNets", [])})
             result: Dict[str, Any] = {
                 "success": True,
-                "message": f"Created net class: {name}"
-                + (f" with {len(assigned)} of {len(nets)} nets" if nets else ""),
-                "netClass": {"name": name, "nets": assigned, **net_class_values},
-                "patterns": patterns,
-                "assignments": assignments,
+                "message": f"{'Updated' if name == 'Default' else 'Created'} net class: {name}"
+                + (f" with {len(assigned)} of {len(nets)} nets" if nets else "")
+                + (f", {len(patterns)} pattern(s)" if patterns else "")
+                + (f" matching {matched_total} net(s)" if assignments else ""),
+                "netClass": {"name": name, **net_class_values},
+                "patternsCount": len(patterns),
+                "matchedNetCount": matched_total,
+                "assignments": (
+                    assignments if full else [a for a in assignments if not a["matchCount"]][:limit]
+                ),
                 "persisted": persist.get("persisted", False),
-                "patternsPersisted": persist.get("patternsPersisted", []),
                 "appliedInMemory": in_memory_warning is None,
             }
+            if full:
+                result["netClass"]["nets"] = assigned
+                result["patterns"] = patterns
             if nets:
-                result["netsAssigned"] = assigned
+                result["netsAssignedCount"] = len(assigned)
+                result["netsAssigned"] = assigned if full else assigned[:limit]
                 result["netsNotAssigned"] = [n for n in nets if n not in assigned]
+            if neck_result is not None and neck_result.get("success"):
+                result["neckDown"] = {
+                    k: neck_result[k]
+                    for k in ("settings", "rule", "druFile", "kicadAccepted")
+                    if k in neck_result
+                }
             if persist.get("reassigned"):
-                result["reassigned"] = persist["reassigned"]
+                reassigned = persist["reassigned"]
+                result["reassignedCount"] = len(reassigned)
+                result["reassigned"] = reassigned if full else reassigned[:limit]
             if persist.get("projectFile"):
                 result["projectFile"] = persist["projectFile"]
             if warnings:

@@ -36,6 +36,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import sexpdata
 from sexpdata import Symbol
+from utils.summarize import resolve_limit, summarize_items
 
 logger = logging.getLogger("kicad_interface")
 
@@ -749,6 +750,64 @@ def _resolve_targets(params: Dict[str, Any]) -> Tuple[Path, Path]:
     raise ValueError("schematicPath or projectPath is required")
 
 
+def load_expectations_file(path: Path) -> Dict[str, Dict[str, Any]]:
+    """Read a pin->net expectation map from a JSON or CSV file.
+
+    JSON: ``{ref: {pin: net}}``, the same under an ``"expectations"`` key, or a list of
+    ``{"ref", "pin", "net"}`` rows. CSV (or TSV): rows ``ref,pin,net`` or ``REF.PIN,net``
+    (also ``REF:PIN`` / ``REF/PIN``); an optional header row naming ref/pin/net is skipped,
+    and ``#`` starts a comment line. An empty net, ``NC`` or ``null`` means "must stay
+    unconnected".
+    """
+    import csv
+
+    text = Path(path).read_text(encoding="utf-8-sig")
+    out: Dict[str, Dict[str, Any]] = {}
+
+    def put(ref: Any, pin: Any, net: Any) -> None:
+        ref, pin = str(ref).strip(), str(pin).strip()
+        if not ref or not pin:
+            raise ValueError(f"expectation row without ref/pin: {ref!r} {pin!r}")
+        out.setdefault(ref, {})[pin] = None if net is None else str(net).strip()
+
+    if Path(path).suffix.lower() == ".json" or text.lstrip()[:1] in ("{", "["):
+        data = json.loads(text)
+        if isinstance(data, dict) and isinstance(data.get("expectations"), (dict, list)):
+            data = data["expectations"]
+        if isinstance(data, dict):
+            for ref, pins in data.items():
+                if not isinstance(pins, dict):
+                    raise ValueError(f"expectations['{ref}'] must be {{pin: net}}")
+                for pin, net in pins.items():
+                    put(ref, pin, net)
+        elif isinstance(data, list):
+            for row in data:
+                if not isinstance(row, dict):
+                    raise ValueError("a JSON expectation list must hold {ref, pin, net} objects")
+                put(row.get("ref") or row.get("reference"), row.get("pin"), row.get("net"))
+        else:
+            raise ValueError("JSON expectations must be an object or a list")
+        return out
+
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    tab = chr(9)
+    dialect = "excel-tab" if lines and tab in lines[0] and "," not in lines[0] else "excel"
+    for i, row in enumerate(csv.reader(lines, dialect=dialect)):
+        cells = [c.strip() for c in row]
+        if i == 0 and any(c.lower() in ("ref", "reference", "pin", "net") for c in cells):
+            continue
+        if len(cells) >= 3:
+            put(cells[0], cells[1], cells[2])
+        elif len(cells) == 2:
+            m = re.match(r"^(.+?)[.:/]([^.:/]+)$", cells[0])
+            if not m:
+                raise ValueError(f"line {i + 1}: expected REF.PIN,net, got {row!r}")
+            put(m.group(1), m.group(2), cells[1])
+        else:
+            raise ValueError(f"line {i + 1}: expected ref,pin,net, got {row!r}")
+    return out
+
+
 def assert_connectivity(params: Dict[str, Any]) -> Dict[str, Any]:
     """Compare intended pin->net assignments with kicad-cli's netlist (S2)."""
     try:
@@ -773,6 +832,15 @@ def assert_connectivity(params: Dict[str, Any]) -> Dict[str, Any]:
             }
         for ref, pins in stored_set.items():
             expectations.setdefault(ref, {}).update({str(k): v for k, v in pins.items()})
+    exp_file = params.get("expectationsFile")
+    if exp_file:
+        try:
+            for ref, pins in load_expectations_file(Path(exp_file)).items():
+                expectations.setdefault(ref, {}).update(pins)
+        except FileNotFoundError:
+            return {"success": False, "message": f"expectationsFile not found: {exp_file}"}
+        except (OSError, ValueError) as e:
+            return {"success": False, "message": f"expectationsFile {exp_file}: {e}"}
     given = params.get("expectations") or {}
     if not isinstance(given, dict):
         return {"success": False, "message": "expectations must be {ref: {pin: net}}"}
@@ -781,7 +849,10 @@ def assert_connectivity(params: Dict[str, Any]) -> Dict[str, Any]:
             return {"success": False, "message": f"expectations['{ref}'] must be {{pin: net}}"}
         expectations.setdefault(str(ref), {}).update({str(k): v for k, v in pins.items()})
     if not expectations:
-        return {"success": False, "message": "expectations (or useStored) is required"}
+        return {
+            "success": False,
+            "message": "expectations, expectationsFile or useStored is required",
+        }
 
     saved_to = None
     save_as = params.get("saveAs")
@@ -913,12 +984,18 @@ def assert_connectivity(params: Dict[str, Any]) -> Dict[str, Any]:
             f"{len(unexpected_nc)} unexpected no-connect(s)"
         ),
         "checkedPins": checked,
-        "mismatches": mismatches,
-        "missing": missing,
-        "singlePinNets": single_pin,
-        "unexpectedNoConnects": unexpected_nc,
         "rootSchematic": str(root),
     }
+    # Summary-first: counts plus the first `limit` problems of each kind (a 1400-pin
+    # expectation file can produce hundreds); detail="full" returns them all.
+    limit = resolve_limit(params)
+    for key, items in (
+        ("mismatches", mismatches),
+        ("missing", missing),
+        ("singlePinNets", single_pin),
+        ("unexpectedNoConnects", unexpected_nc),
+    ):
+        result.update(summarize_items(items, limit, key))
     if saved_to:
         result["savedTo"] = saved_to
     return result

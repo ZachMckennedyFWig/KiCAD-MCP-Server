@@ -223,7 +223,8 @@ def test_create_netclass_writes_and_reports_only_the_nets_it_assigned(tmp_path):
     assert result["success"] is True
     assert result["netsAssigned"] == ["HV_BUS", "HV_SENSE"]
     assert result["netsNotAssigned"] == ["TYPO"]
-    assert result["netClass"]["nets"] == ["HV_BUS", "HV_SENSE"]
+    assert result["netsAssignedCount"] == 2
+    assert "nets" not in result["netClass"]  # counts only (MCP_ISSUES Part 4 #6)
     assert "TYPO" in result["warning"]
     assignments = json.loads(pro.read_text())["net_settings"]["netclass_assignments"]
     assert assignments == {"HV_BUS": ["HV"], "HV_SENSE": ["HV"]}
