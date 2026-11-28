@@ -1379,11 +1379,24 @@ class RoutingCommands:
 
             # Find track by UUID
             if trace_uuid:
-                track = None
-                for item in list(self.board.Tracks()):
-                    if item.m_Uuid.AsString() == trace_uuid:
-                        track = item
-                        break
+                # Exact uuid, or a unique prefix such as the 8-character ids query_region
+                # returns (MCP_WISHLIST): an ambiguous prefix is refused, never guessed.
+                key = str(trace_uuid).strip().lower()
+                tracks = list(self.board.Tracks())
+                track = next((t for t in tracks if t.m_Uuid.AsString() == key), None)
+                if track is None and len(key) >= 4:
+                    hits = [t for t in tracks if t.m_Uuid.AsString().startswith(key)]
+                    if len(hits) > 1:
+                        return {
+                            "success": False,
+                            "message": "Ambiguous uuid prefix",
+                            "errorDetails": (
+                                f"'{trace_uuid}' matches {len(hits)} tracks/vias "
+                                f"({', '.join(h.m_Uuid.AsString() for h in hits[:5])}); "
+                                "give more characters"
+                            ),
+                        }
+                    track = hits[0] if hits else None
 
                 if not track:
                     return {
@@ -1392,10 +1405,15 @@ class RoutingCommands:
                         "errorDetails": f"Could not find track with UUID: {trace_uuid}",
                     }
 
+                full_uuid = track.m_Uuid.AsString()
                 delete_board_item(self.board, track)
                 track = None
                 self.board.SetModified()
-                return {"success": True, "message": f"Deleted track: {trace_uuid}"}
+                return {
+                    "success": True,
+                    "message": f"Deleted track: {full_uuid}",
+                    "uuid": full_uuid,
+                }
 
             # No valid parameters provided
             if not position:

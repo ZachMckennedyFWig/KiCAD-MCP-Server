@@ -418,6 +418,10 @@ _NOT_SCHEMATIC_WRITERS = {
             "tune_length",
             "job_apply",
             "job_cancel",
+            # board-repair.ts
+            "drop_plane_vias",
+            "merge_close_vias",
+            "merge_routes",
         ],
         "writes the board",
     ),

@@ -416,6 +416,7 @@ try:
     from commands.board.origin import BoardOriginCommands
     from commands.board_edit import BoardEditCommands
     from commands.board_query import BoardQueryCommands
+    from commands.board_repair import board_repair_routes
     from commands.bom_tools import apply_property_map
     from commands.component import ComponentCommands
     from commands.component_groups import group_components
@@ -960,6 +961,13 @@ class KiCADInterface(SchematicHandlersMixin):
             # runs a Python program that chains them through handle_command and saves the
             # board once at the end (its own save logic; not in _BOARD_MUTATING_COMMANDS).
             **code_mode_routes(self),
+            # Copper repair (commands/board_repair.py): drop_plane_vias, merge_close_vias,
+            # merge_routes, escape_audit, check_decap_orientation. Live board via the provider.
+            **board_repair_routes(
+                lambda: self.board,
+                save_board=self._auto_save_board,
+                run_drc=self.design_rule_commands.run_drc,
+            ),
             # Eagle import commands
             "import_eagle_project": self.eagle_commands.import_eagle_project,
             # Finishing tools and reference-layout transplant (MCP_ISSUES F1, F2,
@@ -1651,6 +1659,10 @@ class KiCADInterface(SchematicHandlersMixin):
         "route_bus",
         # tune_length returns dryRun / _skipAutoSave when it wrote nothing.
         "tune_length",
+        # copper repair (commands/board_repair.py); _skipAutoSave on dry runs / no-ops
+        "drop_plane_vias",
+        "merge_close_vias",
+        "merge_routes",
     }
 
     # Commands that write a .kicad_sch file. They are refused while the target

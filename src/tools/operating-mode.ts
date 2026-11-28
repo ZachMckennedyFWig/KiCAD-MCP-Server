@@ -145,6 +145,9 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   "net_report",
   "connected_items",
   "why_unconnected",
+  // Pin audits (board_repair.py): escape corridors and decap orientation.
+  "escape_audit",
+  "check_decap_orientation",
   "run_drc",
   "check_standards",
   "list_drc_rules",

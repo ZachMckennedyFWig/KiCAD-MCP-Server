@@ -313,6 +313,18 @@ export const toolCategories: ToolCategory[] = [
     ],
   },
   {
+    name: "board_repair",
+    description:
+      "Copper repair after routing: plane vias for leftover plane-net gaps, merging close same-net vias, merging a routed board copy back by region (UUIDs kept), pin escape audit and decoupling-cap orientation check",
+    tools: [
+      "drop_plane_vias",
+      "merge_close_vias",
+      "merge_routes",
+      "escape_audit",
+      "check_decap_orientation",
+    ],
+  },
+  {
     name: "inspection",
     description:
       "Board inspection: what is inside a window, per-net routing reports (length per layer, vias, plane-split crossings), connectivity islands of an item or net and the gaps between them",

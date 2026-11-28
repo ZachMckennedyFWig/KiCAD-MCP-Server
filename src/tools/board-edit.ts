@@ -172,14 +172,64 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
 
   server.tool(
     "unroute",
-    "Remove all tracks and vias of the given nets (MCP_ISSUES E1). Freerouting imports its " +
-      "routing locked, so pass includeLocked=true to rip that up. Returns {success, message, " +
-      "removed: {count, byKind, byNet}, skippedLocked?, hint?, drc?}.",
+    "Rip up routing (MCP_ISSUES E1, MCP_WISHLIST rip-up by region/DRC/pads). Select with any of: " +
+      "nets (names/globs); region (box or polygon, regionMode inside|touch; layers narrows any " +
+      "selection); fromDrc (run DRC, or read drcReport, and take every track/via named by an " +
+      "error of these types; true = shorting_items, clearance, hole_clearance, hole_to_hole, " +
+      "solder_mask_bridge, items_not_allowed, copper_edge_clearance, tracks_crossing, " +
+      "track_width); nearPads + radius (other nets' copper within radius mm of boxed-in pins; " +
+      "rippedNets lists what to re-route). Every selector given must match. Locked copper is " +
+      "kept unless keepLocked=false (Freerouting imports its routing locked); keepNets are " +
+      "never touched. Returns {removed: {count, byKind, byNet}, items (first `limit`), " +
+      "skippedLocked?, keptByKeepNets?, drc?, rippedNets?, hint?}.",
     {
-      nets: z.array(z.string()).min(1).describe("Net names or globs"),
-      includeLocked: z.boolean().optional().describe("Also remove locked copper (default false)"),
+      nets: z.array(z.string()).optional().describe("Net names or globs"),
+      region: z
+        .union([
+          z.array(point).min(3),
+          z.object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() }),
+        ])
+        .optional()
+        .describe("Box {x1, y1, x2, y2} or polygon [[x, y], ...] (mm)"),
+      regionMode: z
+        .enum(["inside", "touch"])
+        .optional()
+        .describe("inside (default): wholly inside the region; touch: any part"),
+      layers: z
+        .array(z.string())
+        .optional()
+        .describe("Only these copper layers (vias spanning them)"),
+      fromDrc: z
+        .union([z.boolean(), z.array(z.string())])
+        .optional()
+        .describe(
+          "Violation types whose tracks/vias to remove, e.g. ['shorting_items','clearance']; true = all copper types. Saves the board and runs DRC unless drcReport is given",
+        ),
+      drcReport: z
+        .string()
+        .optional()
+        .describe(
+          "Use this kicad-cli DRC JSON (or run_drc violations file) instead of running DRC",
+        ),
+      includeWarnings: z
+        .boolean()
+        .optional()
+        .describe("fromDrc: also warnings (default: errors only)"),
+      nearPads: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "Boxed-in pins 'REF.PAD', e.g. ['U101.7']: remove OTHER nets' copper around them",
+        ),
+      radius: z
+        .number()
+        .optional()
+        .describe("nearPads radius in mm from the pad centre to the copper edge (default 0.5)"),
+      keepLocked: z.boolean().optional().describe("Keep locked copper (default true)"),
+      includeLocked: z.boolean().optional().describe("Older spelling of keepLocked=false"),
+      keepNets: z.array(z.string()).optional().describe("Nets (names/globs) never removed"),
       keepVias: z.boolean().optional().describe("Remove tracks only (default false)"),
-      limit: z.number().int().min(0).optional().describe("Max removed items listed (default 20)"),
+      limit: z.number().int().min(0).optional().describe("Max removed items listed (default 10)"),
       ...mutationParams,
     },
     async (args) => formatKicadResult(await callKicadScript("unroute", args)),

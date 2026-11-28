@@ -193,7 +193,12 @@ export function registerRoutingTools(server: McpServer, callKicadScript: Functio
     "delete_trace",
     "Delete traces from the PCB. Can delete by UUID, position, or bulk-delete all traces on a net.",
     {
-      traceUuid: z.string().optional().describe("UUID of a specific trace to delete"),
+      traceUuid: z
+        .string()
+        .optional()
+        .describe(
+          "UUID of a specific track/via, or a unique prefix of it (e.g. the 8-character ids query_region returns); an ambiguous prefix is refused",
+        ),
       position: z
         .object({
           x: z.number(),

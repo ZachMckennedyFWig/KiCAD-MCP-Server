@@ -346,3 +346,20 @@ def test_delete_without_a_selector_is_an_error(monkeypatch):
     result = _api(monkeypatch, board).delete_tracks()
     assert result["success"] is False
     assert board.removed == []
+
+
+def test_delete_by_unique_uuid_prefix(monkeypatch):
+    """query_region hands out 8-character uuid prefixes; a unique one deletes its item."""
+    board = _LiveBoard([_track(T1), _track(T2)])
+    result = _api(monkeypatch, board).delete_tracks(uuid=T2[:8])
+    assert result["success"], result
+    assert [i.id.value for i in board.items] == [T1]
+
+
+def test_delete_by_ambiguous_uuid_prefix_touches_nothing(monkeypatch):
+    t3 = "11111111-9999-1111-1111-111111111111"
+    board = _LiveBoard([_track(T1), _track(t3)])
+    result = _api(monkeypatch, board).delete_tracks(uuid="11111111")
+    assert result["success"] is False and result["message"] == "Ambiguous uuid prefix"
+    assert board.removed == []
+    board.begin_commit.assert_not_called()

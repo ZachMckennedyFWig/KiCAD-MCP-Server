@@ -5,8 +5,8 @@ MCP_ISSUES §2.5 E1-E3 (and principles 1, 4, 5):
 * ``add_copper``      -- batch tracks (polylines) and vias, validated first, all or nothing
 * ``remove_copper``   -- remove tracks/arcs/vias by nets, region, lock state, layer, kind
                          or endpoint proximity
-* ``unroute``         -- remove the routing of whole nets (``includeLocked`` for the
-                         locked copper Freerouting imports)
+* ``unroute``         -- remove routing by nets, region, DRC violations (``fromDrc``) or
+                         around boxed-in pads (``nearPads``); locked copper kept by default
 * ``move_components`` -- move/rotate/flip several footprints and report courtyard
                          overlaps, board-edge and keepout problems and airwire lengths
 * ``place_relative``  -- place a part relative to another part or one of its pads
@@ -40,6 +40,7 @@ import os
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pcbnew
+from commands import board_repair as br
 from utils import check_summary
 from utils import poly2d as g
 from utils.board_items import delete_board_item
@@ -677,7 +678,13 @@ class BoardEditCommands:
             "success": True,
             "dryRun": dry,
             "message": f"{'Would remove' if dry else 'Removed'} {len(items)} item(s){label}",
-            "removed": {"count": len(items), "byKind": by_kind, "byNet": by_net},
+            "removed": {
+                "count": len(items),
+                "byKind": by_kind,
+                # Summary-first: the 20 nets losing most copper; netCount says how many.
+                "byNet": dict(sorted(by_net.items(), key=lambda kv: -kv[1])[:20]),
+                "netCount": len(by_net),
+            },
             "items": infos[:limit],
             "itemsTruncated": len(infos) > limit,
             **extra,
@@ -734,10 +741,23 @@ class BoardEditCommands:
         return self._remove(items, params, "", extra)
 
     def unroute(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Remove all tracks and vias of ``nets`` (globs allowed).
+        """Remove tracks and vias selected by nets, region, DRC violations or pad proximity.
 
-        ``includeLocked`` (default false) also removes locked copper --
-        Freerouting's SES import comes back locked. ``keepVias`` keeps vias.
+        Selectors (every one given must match; at least one is required):
+
+        * ``nets`` -- names or globs;
+        * ``region`` -- box {x1, y1, x2, y2} or polygon (mm), ``regionMode`` inside
+          (default) / touch; ``layers`` narrows any selection;
+        * ``fromDrc`` -- violation types (``true`` = ``COPPER_DRC_TYPES``): run DRC (or
+          read ``drcReport``) and take every track/via a matching error names
+          (port of drc_ripup.py);
+        * ``nearPads`` + ``radius`` -- other nets' copper whose edge is within
+          ``radius`` mm of these pads' centres (port of ripup_near.py); ``rippedNets``
+          in the reply are the nets to re-route.
+
+        ``keepLocked`` (default true; ``includeLocked: true`` is the older spelling of
+        false) keeps locked copper -- Freerouting imports its routing locked.
+        ``keepNets`` (names/globs) are never touched; ``keepVias`` removes tracks only.
         """
         err = self._no_board()
         if err:
@@ -745,26 +765,161 @@ class BoardEditCommands:
         nets = params.get("nets") or ([params["net"]] if params.get("net") else None)
         if isinstance(nets, str):
             nets = [nets]
-        if not nets:
-            return _fail("nets is required (names or globs, e.g. ['/Audio/*'])")
-        flt = {
-            "nets": nets,
-            "locked": (
-                "any" if params.get("includeLocked", params.get("include_locked")) else "unlocked"
-            ),
-            "kinds": ["track", "arc"] if params.get("keepVias") else list(_KINDS),
-        }
-        items, skipped, error = self._select_copper(flt)
-        if error:
-            return _fail(error)
-        extra: Dict[str, Any] = {"nets": nets}
-        if skipped.get("locked"):
-            extra["skippedLocked"] = skipped["locked"]
+        region = params.get("region")
+        from_drc = params.get("fromDrc", params.get("from_drc"))
+        near = params.get("nearPads", params.get("near_pads"))
+        if isinstance(near, str):
+            near = [near]
+        if not nets and region is None and not from_drc and not near:
+            return _fail(
+                "Nothing selected: give nets, region, fromDrc or nearPads",
+                "e.g. {nets: ['/Audio/*']}, {region: {x1, y1, x2, y2}}, "
+                "{fromDrc: ['shorting_items', 'clearance']} or {nearPads: ['U101.7'], radius: 0.6}",
+            )
+        if "includeLocked" in params or "include_locked" in params:
+            keep_locked = not params.get("includeLocked", params.get("include_locked"))
+        else:
+            keep_locked = params.get("keepLocked", True) is not False
+        keep_nets = params.get("keepNets") or []
+        if isinstance(keep_nets, str):
+            keep_nets = [keep_nets]
+        kinds = ["track", "arc"] if params.get("keepVias") else list(_KINDS)
+
+        if nets or region is not None:
+            flt: Dict[str, Any] = {"locked": "any", "kinds": kinds}
+            if nets:
+                flt["nets"] = nets
+            for key in ("region", "regionMode", "layers", "layer"):
+                if params.get(key) is not None:
+                    flt[key] = params[key]
+            items, _, error = self._select_copper(flt)
+            if error:
+                return _fail(error)
+        else:
+            items, error = self._tracks_on_layers(
+                kinds, params.get("layers") or params.get("layer")
+            )
+            if error:
+                return _fail(error)
+
+        extra: Dict[str, Any] = {}
+        if from_drc:
+            types = list(br.COPPER_DRC_TYPES) if from_drc is True else from_drc
+            if isinstance(types, str):
+                types = [types]
+            if not isinstance(types, list) or not all(isinstance(t, str) for t in types):
+                return _fail("fromDrc must be true or a list of DRC violation types")
+            severities = ["error", "warning"] if params.get("includeWarnings") else ["error"]
+            violations, info, derr = br.fetch_drc(params, self.save_board, self.run_drc)
+            if derr:
+                return _fail("Could not get DRC violations; nothing was removed", derr)
+            hits, by_type = br.drc_copper_uuids(violations or [], types, severities)
+            items = [t for t in items if _uuid(t) in hits]
+            extra["drc"] = {
+                **info,
+                "violationsByType": by_type,
+                "itemsNamed": len(hits),
+                "copperItemsMatched": len(items),
+            }
+
+        if near:
+            try:
+                radius = float(params.get("radius", 0.5))
+            except (TypeError, ValueError):
+                return _fail("radius must be a number (mm)")
+            if radius <= 0:
+                return _fail("radius must be > 0 (mm)")
+            pads = []
+            for spec in near:
+                pad, perr = br.find_pad(self.board, spec)
+                if pad is None:
+                    return _fail(f"nearPads: {perr}")
+                pads.append((str(spec), _xy(pad.GetPosition()), pad.GetNetname()))
+            items, ripped_from = self._near_pads(items, pads, radius)
+
+        skipped_locked = 0
+        if keep_locked:
+            skipped_locked = sum(1 for t in items if t.IsLocked())
+            items = [t for t in items if not t.IsLocked()]
+        kept_by_net = 0
+        if keep_nets:
+            kept_by_net = sum(1 for t in items if net_matches_any(t.GetNetname(), keep_nets))
+            items = [t for t in items if not net_matches_any(t.GetNetname(), keep_nets)]
+        if nets:
+            extra["nets"] = nets
+        if near:
+            gone = sorted({t.GetNetname() for t in items})
+            extra["rippedNets"] = gone
+            extra["rippedNear"] = {n: ripped_from[n] for n in gone}
+            extra["hint"] = "route the boxed pins first, then re-route rippedNets"
+        if skipped_locked:
+            extra["skippedLocked"] = skipped_locked
             extra["hint"] = (
-                f"{skipped['locked']} locked item(s) kept; pass includeLocked=true to remove them "
+                f"{skipped_locked} locked item(s) kept; pass keepLocked=false to remove them "
                 "(Freerouting imports its routing locked)"
             )
-        return self._remove(items, params, f" from {len(nets)} net pattern(s)", extra)
+        if kept_by_net:
+            extra["keptByKeepNets"] = kept_by_net
+        label = f" from {len(nets)} net pattern(s)" if nets else ""
+        return self._remove(items, {"limit": 10, **params}, label, extra)
+
+    def _tracks_on_layers(self, kinds: List[str], layers: Any) -> Tuple[List[Any], Optional[str]]:
+        """Every track/arc/via of ``kinds``, optionally only those on ``layers``."""
+        layer_ids = None
+        if layers:
+            layer_ids, err = self._copper_layers(layers)
+            if err:
+                return [], err
+        stack = list(self.board.GetEnabledLayers().CuStack())
+        out = []
+        for t in self.board.GetTracks():
+            kind = {"PCB_VIA": "via", "PCB_ARC": "arc"}.get(t.GetClass(), "track")
+            if kind not in kinds:
+                continue
+            if layer_ids is not None:
+                if kind == "via":
+                    try:
+                        span = stack[stack.index(t.TopLayer()) : stack.index(t.BottomLayer()) + 1]
+                    except ValueError:
+                        span = stack
+                    if not set(span) & set(layer_ids):
+                        continue
+                elif t.GetLayer() not in layer_ids:
+                    continue
+            out.append(t)
+        return out, None
+
+    @staticmethod
+    def _near_pads(
+        items: List[Any], pads: List[Tuple[str, Tuple[float, float], str]], radius: float
+    ) -> Tuple[List[Any], Dict[str, List[str]]]:
+        """Items of other nets whose copper edge comes within ``radius`` of a pad centre."""
+        chosen: List[Any] = []
+        ripped: Dict[str, List[str]] = {}
+        for t in items:
+            net = t.GetNetname()
+            if t.GetClass() == "PCB_VIA":
+                c = _xy(t.GetPosition())
+                try:
+                    half = t.GetWidth(pcbnew.F_Cu) / MM / 2
+                except TypeError:
+                    half = t.GetWidth() / MM / 2
+                ends = (c, c)
+            else:
+                ends = (_xy(t.GetStart()), _xy(t.GetEnd()))
+                half = t.GetWidth() / MM / 2
+            hit = [
+                spec
+                for spec, at, pnet in pads
+                if net != pnet and g.point_segment_distance(at, ends[0], ends[1]) - half < radius
+            ]
+            if hit:
+                chosen.append(t)
+                for spec in hit:
+                    ripped.setdefault(net, [])
+                    if spec not in ripped[net]:
+                        ripped[net].append(spec)
+        return chosen, ripped
 
     # ================================================================ E2: placement
 

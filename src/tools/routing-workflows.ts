@@ -92,7 +92,7 @@ const routeParams = {
 export function registerRoutingWorkflowTools(server: McpServer, callKicadScript: Function) {
   server.tool(
     "fanout_to_planes",
-    "Plane fan-out (R1): for every SMD pad on the given plane nets (e.g. GND, +3V3) that has no same-net via within servedRadius, place a short stub on the pad's layer and a via toward free space, so autorouters and zone fills connect it to the inner plane. Exposed (centre) pads get a via grid instead; fine-pitch pins are skipped. Every site is checked against all other-net copper (with the project's net-class clearances), same-net drills, the board edge, rule areas that forbid vias/tracks, optional courtyards, and the vias placed earlier in the run. regionPolicy 'zone' (default) only places a via where it lands in a same-net zone on another layer. All units mm. Returns {placed:{vias,stubs,pads}, skipped:{alreadyServed,finePitch,notInPlaneRegion,noRoom,notSmd}, noRoom:[\"REF.PAD (NET)\"], items:[{pad,net,kind:'stub'|'exposedPadGrid',via:{x,y},stub?:{from,to,width,layer}}]}. Nothing is written with dryRun; the board is unchanged on failure.",
+    "Plane fan-out (R1): for every SMD pad on the given plane nets (e.g. GND, +3V3) that has no same-net via within servedRadius, place a short stub on the pad's own layer (F.Cu or B.Cu) and a via toward free space, so autorouters and zone fills connect it to the inner plane. Exposed (centre) pads get a via grid instead; fine-pitch pins are skipped. Every site is checked against all other-net copper (with the project's net-class clearances), same-net drills, the board edge, rule areas that forbid vias/tracks, optional courtyards, and the vias placed earlier in the run. regionPolicy 'zone' (default) only places a via where it lands in a same-net zone on another layer. All units mm. Returns {placed:{vias,stubs,pads}, skipped:{alreadyServed,finePitch,notInPlaneRegion,noRoom,notSmd,excluded}, noRoom:[\"REF.PAD (NET)\"], items:[{pad,net,kind:'stub'|'exposedPadGrid',via:{x,y},stub?:{from,to,width,layer}}]}. Nothing is written with dryRun; the board is unchanged on failure.",
     {
       nets: z.array(z.string()).describe('Plane nets to fan out, e.g. ["GND", "+3V3"]'),
       via: viaSpec,
@@ -134,6 +134,25 @@ export function registerRoutingWorkflowTools(server: McpServer, callKicadScript:
         .describe("Vias per large pad (area >= 2.5 mm^2, default 2)"),
       stubWidth: z.number().optional().describe("Stub width in mm (default: net class, <= pad)"),
       refs: z.array(z.string()).optional().describe("Only these footprints"),
+      exclude: z
+        .object({
+          refs: z.array(z.string()).optional().describe("Footprints to leave alone"),
+          regions: z
+            .array(
+              z.union([
+                z.object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() }),
+                z.array(z.array(z.number()).length(2)).min(3),
+              ]),
+            )
+            .optional()
+            .describe(
+              "Boxes {x1,y1,x2,y2} or polygons [[x,y],...] (mm): no pad fanned out, no via placed inside",
+            ),
+        })
+        .optional()
+        .describe(
+          "Exclusions for re-runs, e.g. an antenna area. Rule areas that forbid vias (also those inside footprints) are always avoided",
+        ),
       locked: z.boolean().optional().describe("Lock the new stubs/vias (default true)"),
       limit: z.number().optional().describe("Max items listed in the response (default 100)"),
       dryRun: z.boolean().optional().describe("Report what would be placed; write nothing"),

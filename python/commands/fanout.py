@@ -102,6 +102,15 @@ class FanoutCommands:
         only_refs = set(params.get("refs") or [])
         court = params.get("avoidCourtyards", False)
         limit = int(params.get("limit", 100))
+        excl_refs, excl_regions = _parse_exclude(params.get("exclude"))
+
+        def in_excluded(x: float, y: float, margin: float = 0.0) -> bool:
+            for pts in excl_regions:
+                if cg.point_in_polygon(x, y, pts) or (
+                    margin and cg.poly_point_dist(x, y, pts) < margin
+                ):
+                    return True
+            return False
 
         shapes, cu_names = cg.collect_copper(board, pcbnew)
         cu = list(cu_names.values())
@@ -160,6 +169,7 @@ class FanoutCommands:
             "notInPlaneRegion": 0,
             "noRoom": 0,
             "notSmd": 0,
+            "excluded": 0,
         }
         no_room: List[str] = []
 
@@ -168,6 +178,8 @@ class FanoutCommands:
         ) -> Optional[str]:
             if not cg.inside_board(x, y, outlines):
                 return "outside board"
+            if in_excluded(x, y, vr):
+                return "excluded region"
             for e in edges.query(x - 3, y - 3, x + 3, y + 3):
                 if e.distance(x, y) - vr < rules.edge_clearance - 1e-6:
                     return "board edge"
@@ -252,6 +264,9 @@ class FanoutCommands:
             ref = fp.GetReference()
             if only_refs and ref not in only_refs:
                 continue
+            if ref in excl_refs:
+                skipped["excluded"] += 1
+                continue
             fpos = fp.GetPosition()
             fcx, fcy = cg.mm(fpos.x), cg.mm(fpos.y)
             pads = list(fp.Pads())
@@ -265,13 +280,19 @@ class FanoutCommands:
                     skipped["notSmd"] += 1
                     continue
                 x, y = centres[pi]
+                if in_excluded(x, y):
+                    skipped["excluded"] += 1
+                    continue
                 rules_n = rules.for_net(net)
                 vsize = float(via_p.get("size") or rules_n["via_diameter"])
                 vdrill = float(via_p.get("drill") or rules_n["via_drill"])
                 vr = vsize / 2
-                layer = cu_names.get(pad.GetLayer()) or (
-                    cu[0] if pad.IsOnLayer(cu_ids[cu[0]]) else cu[-1]
-                )
+                # PAD.GetLayer() says F.Cu for pads of a flipped footprint (KiCad 10),
+                # which put B.Cu pads' stubs on F.Cu; read the layer from IsOnLayer.
+                layer = cg.pad_copper_layer(pad, cu_names)
+                if layer is None:
+                    skipped["notSmd"] += 1
+                    continue
                 bb = pad.GetBoundingBox()
                 w, h = cg.mm(bb.GetWidth()), cg.mm(bb.GetHeight())
                 served = [
@@ -475,6 +496,31 @@ class FanoutCommands:
                 except Exception:
                     pass
             raise
+
+
+def _parse_exclude(spec: Any) -> Tuple[Set[str], List[List[Tuple[float, float]]]]:
+    """``exclude: {refs: [...], regions: [box | polygon, ...]}`` -> (refs, polygons)."""
+    if not spec:
+        return set(), []
+    if not isinstance(spec, dict):
+        raise ValueError(
+            "exclude must be {refs?: [...], regions?: [{x1, y1, x2, y2} | [[x, y], ...]]}"
+        )
+    from utils import poly2d
+
+    refs = spec.get("refs") or []
+    if isinstance(refs, str):
+        refs = [refs]
+    regions = spec.get("regions") or []
+    if isinstance(regions, dict):
+        regions = [regions]
+    polys = []
+    for r in regions:
+        try:
+            polys.append(poly2d.parse_polygon(r))
+        except ValueError as exc:
+            raise ValueError(f"exclude.regions: {exc}")
+    return {str(r) for r in refs}, polys
 
 
 def _any_site_in_region(zones, pad_layer: str, x: float, y: float, reach: float) -> bool:
