@@ -47,7 +47,8 @@ def save(any_project_file: str, data: Dict[str, Any]) -> Optional[str]:
     if path is None:
         return None
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
     os.replace(tmp, path)
     return str(path)
 
