@@ -182,6 +182,12 @@ export const MEDIUM_COMMANDS = [
   // fan-out, and job_apply's board reload can each pass 30 s on a big board.
   "route_connection",
   "fanout_to_planes",
+  // Copper repair: whole-board geometry scans; merge_routes loads a second board.
+  "drop_plane_vias",
+  "merge_close_vias",
+  "merge_routes",
+  "escape_audit",
+  "check_decap_orientation",
   // Per-slot clearance searches over several segments and nets.
   "tune_length",
   "job_apply",
@@ -287,6 +293,16 @@ function policyTimeout(command: string, params: unknown, env: Env): number {
     // again on a dense board.
     const budgetSec = Math.min(toPositiveNumber(p.timeBudget) ?? 60, 1800);
     return Math.max(2 * budgetSec * 1000 + SCRIPT_OVERHEAD_MS, LONG_COMMAND_TIMEOUT_MS);
+  }
+
+  // Rip-up / plane vias driven by a fresh DRC run (fromDrc without a drcReport).
+  if (
+    (command === "unroute" || command === "drop_plane_vias") &&
+    p.fromDrc &&
+    p.fromDrc !== false &&
+    !p.drcReport
+  ) {
+    return CHECK_COMMAND_TIMEOUT_MS;
   }
 
   // Board edits with `drcDelta` save and run a full DRC (two when the last

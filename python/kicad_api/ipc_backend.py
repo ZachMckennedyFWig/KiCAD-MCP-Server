@@ -1623,6 +1623,20 @@ class IPCBoardAPI(BoardAPI):
                     if item.id.value == uuid:
                         targets.append(item)
                         break
+                key = str(uuid).strip().lower()
+                if not targets and len(key) >= 4:
+                    # A unique prefix (query_region hands out 8-character ids).
+                    hits = [i for i in [*tracks, *vias] if str(i.id.value).startswith(key)]
+                    if len(hits) > 1:
+                        return {
+                            "success": False,
+                            "message": "Ambiguous uuid prefix",
+                            "errorDetails": (
+                                f"'{uuid}' matches {len(hits)} live tracks/vias; "
+                                "give more characters"
+                            ),
+                        }
+                    targets.extend(hits)
                 if not targets:
                     return {
                         "success": False,

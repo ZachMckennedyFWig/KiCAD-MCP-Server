@@ -465,10 +465,23 @@ def track_shapes(board: Any, t: Any, pcbnew: Any, cu_names: Dict[int, str]) -> L
     ]
 
 
+def rule_area_zones(board: Any) -> List[Any]:
+    """Board rule areas plus those inside footprints (an antenna keepout usually lives in
+    the module's footprint, and ``BOARD.Zones()`` does not list footprint zones)."""
+    zones = list(board.Zones())
+    for fp in board.GetFootprints():
+        try:
+            zones.extend(fp.Zones())
+        except Exception:
+            continue
+    return zones
+
+
 def keepout_shapes(board: Any, pcbnew: Any, cu_names: Dict[int, str]) -> List[Shape]:
-    """Rule areas that forbid tracks and/or vias (pour-only ones are ignored)."""
+    """Rule areas (board and footprint) that forbid tracks and/or vias (pour-only ones are
+    ignored)."""
     out = []
-    for z in board.Zones():
+    for z in rule_area_zones(board):
         try:
             if not z.GetIsRuleArea():
                 continue
@@ -525,6 +538,25 @@ def inside_board(x: float, y: float, polys: Sequence[Sequence[Tuple[float, float
     """Inside an outer outline and outside its holes (even-odd over all rings)."""
     count = sum(1 for pts in polys if point_in_polygon(x, y, pts))
     return count % 2 == 1
+
+
+def pad_copper_layer(pad: Any, cu_names: Dict[int, str]) -> Optional[str]:
+    """The outer copper layer an SMD pad sits on (front if it is on F.Cu, else the back,
+    else the first inner layer it is on).
+
+    ``PAD.GetLayer()`` reports F.Cu for the pads of a flipped footprint (KiCad 10), so
+    the layer is read with ``IsOnLayer``.
+    """
+    ids = list(cu_names)
+    if not ids:
+        return None
+    for lid in [ids[0], ids[-1]] + ids[1:-1]:
+        try:
+            if pad.IsOnLayer(lid):
+                return cu_names[lid]
+        except Exception:
+            continue
+    return None
 
 
 def collect_copper(board: Any, pcbnew: Any) -> Tuple[List[Shape], Dict[int, str]]:
