@@ -458,6 +458,7 @@ try:
     from commands.project import ProjectCommands
     from commands.routing import RoutingCommands
     from commands.routing_workflows import routing_workflow_routes
+    from commands.code_mode import code_mode_routes
     from commands.schematic import SchematicLoadError, SchematicManager
     from commands.schematic_batch import SchematicBatchCommands
     from commands.schematic_connectivity import assert_connectivity, relabel_net
@@ -948,6 +949,10 @@ class KiCADInterface(SchematicHandlersMixin):
             # job_list, job_cancel, job_apply). Handlers read the live board through
             # the provider, so reloads need no _update_command_handlers entry.
             **routing_workflow_routes(lambda: self.board),
+            # Code Mode (commands/code_mode.py): kicad_search finds commands, kicad_execute
+            # runs a Python program that chains them through handle_command and saves the
+            # board once at the end (its own save logic; not in _BOARD_MUTATING_COMMANDS).
+            **code_mode_routes(self),
             # Eagle import commands
             "import_eagle_project": self.eagle_commands.import_eagle_project,
             # Finishing tools and reference-layout transplant (MCP_ISSUES F1, F2,

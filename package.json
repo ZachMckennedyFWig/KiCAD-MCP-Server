@@ -5,7 +5,7 @@
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/generate-tool-categories.mjs",
     "freerouting:install": "node scripts/install-freerouting.mjs",
     "freerouting:check": "node scripts/install-freerouting.mjs --check",
     "build:watch": "tsc --watch",

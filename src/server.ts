@@ -43,11 +43,18 @@ import { registerValidationTools } from "./tools/validation.js";
 import { registerFabBomTools } from "./tools/fab-bom.js";
 import { registerRouterTools } from "./tools/router.js";
 import {
-  parseToolboxSetting,
   registerToolboxTools,
   ToolboxManager,
+  toolboxSettingForLayout,
   TOOLBOXES_ENV,
 } from "./tools/toolboxes.js";
+import {
+  effectiveLayout,
+  LAYOUT_ENV,
+  parseLayout,
+  registerCodeModeTools,
+  type ToolLayout,
+} from "./tools/code-mode.js";
 import { OPERATING_MODE_ENV, parseOperatingMode } from "./tools/operating-mode.js";
 import { registerGuiDriverTools } from "./tools/gui-driver.js";
 
@@ -97,11 +104,31 @@ export function resolveDeferAfterMs(
   return transport === "http" ? DEFAULT_HTTP_DEFER_AFTER_MS : 0;
 }
 
+/** The tool layout in effect for this process (code-mode.ts). */
+export function resolveLayout(env: Record<string, string | undefined> = process.env): ToolLayout {
+  return effectiveLayout(
+    parseLayout(env[LAYOUT_ENV]).layout,
+    parseOperatingMode(env[OPERATING_MODE_ENV]).mode,
+  );
+}
+
+/** MCP `instructions` for the code layout: search, then run a program. */
+const CODE_LAYOUT_INSTRUCTIONS =
+  "KiCad PCB and schematic design in Code Mode. kicad_search finds operations (no arguments: " +
+  "categories and a guide; query: matching operations as Python signatures). kicad_execute " +
+  "runs a short Python program that calls them as kicad.<name>(**params), loops over nets or " +
+  "parts, checks results and prints a compact summary: use one program instead of many tool " +
+  "calls. Open a design first (kicad.open_project(filename=...)). Coordinates are mm. Board " +
+  "changes are saved once per program. get_board_2d_view and get_schematic_view return " +
+  "images; open_toolbox exposes a category's tools directly.";
+
 /** MCP `instructions`: what a client should know before it calls anything. */
-export function serverInstructions(deferAfterMs: number): string {
+export function serverInstructions(deferAfterMs: number, layout: ToolLayout = "classic"): string {
   return [
-    "KiCad PCB and schematic design tools. Open a design first (open_project), then inspect " +
-      "(get_project_info, project_status, query_* tools) before editing. Coordinates are mm.",
+    layout === "code"
+      ? CODE_LAYOUT_INSTRUCTIONS
+      : "KiCad PCB and schematic design tools. Open a design first (open_project), then inspect " +
+        "(get_project_info, project_status, query_* tools) before editing. Coordinates are mm.",
     "Long-running tools (autoroute, run_drc, run_erc, refill_zones, export_* and fab_package, " +
       "sync_schematic_to_board, the batch_* schematic tools, and others whose description says " +
       "'Long-running') can take minutes. Call them with async:true: the reply is {jobId} at " +
@@ -448,7 +475,7 @@ export class KiCADMcpServer {
         version: "2.9.0",
         description: "MCP server for KiCAD PCB design operations",
       },
-      { instructions: serverInstructions(this.deferAfterMs) },
+      { instructions: serverInstructions(this.deferAfterMs, resolveLayout()) },
     );
     const toolboxes = this.registerAll(server);
     return { server, toolboxes };
@@ -473,12 +500,18 @@ export class KiCADMcpServer {
     flagBackendFailuresAsErrors(server);
     // Long tools take async:true; over HTTP slow calls are answered with a jobId.
     enableBackgroundCalls(server, this.backgroundCalls, { deferAfterMs: this.deferAfterMs });
+    const layout = resolveLayout();
     const toolboxes = new ToolboxManager(
       server,
-      parseToolboxSetting(process.env[TOOLBOXES_ENV]),
+      toolboxSettingForLayout(layout, process.env[TOOLBOXES_ENV]),
       operatingMode.mode,
+      layout,
     );
     toolboxes.captureRegistrations();
+    const rawLayout = parseLayout(process.env[LAYOUT_ENV]).unrecognised;
+    if (rawLayout !== undefined) {
+      logger.warn(`${LAYOUT_ENV}=${rawLayout} is not a layout (code, classic); using code`);
+    }
     if (toolboxes.setting.mode === "toolboxes" && toolboxes.setting.unknown.length > 0) {
       logger.warn(
         `${TOOLBOXES_ENV}: ignoring unknown toolbox name(s): ${toolboxes.setting.unknown.join(", ")}`,
@@ -521,6 +554,7 @@ export class KiCADMcpServer {
     registerVariantTools(server, this.callKicadScript.bind(this));
     registerValidationTools(server, this.callKicadScript.bind(this));
     registerFabBomTools(server, this.callKicadScript.bind(this));
+    registerCodeModeTools(server, this.callKicadScript.bind(this));
     // Register all resources
     registerProjectResources(server, this.callKicadScript.bind(this));
     registerBoardResources(server, this.callKicadScript.bind(this));

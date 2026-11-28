@@ -281,6 +281,14 @@ function policyTimeout(command: string, params: unknown, env: Env): number {
     return Math.max(scriptSec * 1000 + SCRIPT_OVERHEAD_MS, MEDIUM_COMMAND_TIMEOUT_MS);
   }
 
+  if (command === "kicad_execute") {
+    // The Python side stops the program at `timeoutSec` (default 120, max 1800),
+    // checked between statements; an operation already running finishes first.
+    // Never below the long allowance, so the tool gets the `async` parameter.
+    const programSec = Math.min(toPositiveNumber(p.timeoutSec) ?? 120, 1800);
+    return Math.max(programSec * 1000 + SCRIPT_OVERHEAD_MS, LONG_COMMAND_TIMEOUT_MS);
+  }
+
   if (command === "route_bus") {
     // Parallel mode searches for up to `timeBudget` seconds (default 60), then
     // may fall back to routing each member in turn, which takes about as long

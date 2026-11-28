@@ -439,6 +439,12 @@ export const toolCategories: ToolCategory[] = [
       "Undo and scripting: list, diff and restore project snapshots (automatic pre-mutation snapshots with KICAD_MCP_AUTO_SNAPSHOT=1), and run a pcbnew Python script in a separate process (arbitrary code)",
     tools: ["list_snapshots", "diff_snapshots", "restore_snapshot", "run_pcbnew_script"],
   },
+  {
+    name: "code_mode",
+    description:
+      "Code Mode: search every KiCad operation (kicad_search) and run a Python program that chains them in one call (kicad_execute)",
+    tools: ["kicad_search", "kicad_execute"],
+  },
 ];
 
 /**
