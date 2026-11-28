@@ -9,12 +9,21 @@ apply step, ...) need no ``_update_command_handlers`` bookkeeping.
 from typing import Any, Callable, Dict
 
 from commands.astar_router import RouterCommands
+from commands.diff_pair_router import DiffPairRouter
 from commands.fanout import FanoutCommands
 from commands.job_commands import JobCommands
 from commands.length_tuning import LengthTuner
+from commands.route_nets import NetsRouter
 
 # Tools here that change the board in memory (auto-saved by the dispatcher).
-BOARD_MUTATING = ("fanout_to_planes", "route_connection", "route_bus", "tune_length")
+BOARD_MUTATING = (
+    "fanout_to_planes",
+    "route_connection",
+    "route_bus",
+    "tune_length",
+    "route_nets",
+    "route_diff_pair",
+)
 
 
 def routing_workflow_routes(board_provider: Callable[[], Any]) -> Dict[str, Callable]:
@@ -26,6 +35,8 @@ def routing_workflow_routes(board_provider: Callable[[], Any]) -> Dict[str, Call
         "fanout_to_planes": fanout.fanout_to_planes,
         "route_connection": router.route_connection,
         "route_bus": router.route_bus,
+        "route_nets": NetsRouter(router).route_nets,
+        "route_diff_pair": DiffPairRouter(router).route_diff_pair,
         "length_match": router.length_match,
         "tune_length": tuner.tune_length,
         "job_status": jobs.job_status,

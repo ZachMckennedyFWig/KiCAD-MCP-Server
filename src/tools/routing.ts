@@ -657,7 +657,7 @@ export function registerRoutingTools(server: McpServer, callKicadScript: Functio
   // Route differential pair tool
   server.tool(
     "route_differential_pair",
-    "Route a differential pair as two parallel straight segments. startPos and endPos are the pair's centreline; looking from start to end on the board (y down), the positive trace runs on the right and the negative on the left, each offset by (gap + width) / 2. Pass targetImpedance (differential ohms) to size width or gap from the layer's stackup. The result always reports impedance: the estimated Zdiff, Zodd and Zeven for the width and gap actually used (closed-form, about +/-5% of a field solver; solder mask not modelled).",
+    "Route a differential pair as two parallel straight segments (for a coupled pad-to-pad route around obstacles use route_diff_pair). startPos and endPos are the pair's centreline; looking from start to end on the board (y down), the positive trace runs on the right and the negative on the left, each offset by (gap + width) / 2. Pass targetImpedance (differential ohms) to size width or gap from the layer's stackup. The result always reports impedance: the estimated Zdiff, Zodd and Zeven for the width and gap actually used (closed-form, about +/-5% of a field solver; solder mask not modelled).",
     {
       startPos: z
         .object({

@@ -33,7 +33,27 @@ try:
 except ImportError:  # pragma: no cover - KiCad builds without numpy
     np = None  # type: ignore[assignment]
 
+from commands.astar_support import (
+    blocker_summary,
+    layer_aliases,
+    escape_corridors,
+    even_odd_mask,
+    frontier_cells,
+    items_near,
+    mark_shape,
+    penalty_cost_fn,
+    plane_goal_fn,
+    record_item,
+    resolve_layer,
+    resolve_layers,
+    restore_items,
+    sanity_check,
+    tags_for,
+    zone_rings,
+)
+from commands.bus_corridor import route_corridor_bus
 from utils import copper_geometry as cg
+from utils import mcp_project_settings
 from utils.board_items import delete_board_item
 
 logger = logging.getLogger("kicad_interface")
@@ -42,6 +62,45 @@ logger = logging.getLogger("kicad_interface")
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
 TURN_COST = [0.0, 0.35, 1.2, 8.0, 20.0]
 MAX_EXPANSIONS = 4_000_000
+# Largest search grid (cells x layers) before a search is refused (memory).
+MAX_GRID_CELLS = 40_000_000
+# Blocked rim cells sampled for the "what blocked the search" summary.
+FRONTIER_SAMPLE = 1500
+# route_connection: default and largest maxSeconds (src/command-timeout.ts adds
+# 60 s to maxSeconds for the bridge timeout, so a call never outlives it).
+DEFAULT_MAX_SECONDS = 60.0
+MAX_MAX_SECONDS = 1500.0
+# Extra per-step cost (x the base step) inside other pads' escape corridors.
+ESCAPE_PENALTY = 3.0
+# Search margin around the pad for to: {plane} (mm).
+PLANE_SEARCH_MARGIN = 5.0
+# Keys kept in the default (lean) route_connection reply.
+LEAN_KEYS = (
+    "success",
+    "message",
+    "errorDetails",
+    "net",
+    "from",
+    "to",
+    "alreadyConnected",
+    "lengthMm",
+    "segments",
+    "vias",
+    "layersUsed",
+    "written",
+    "dryRun",
+    "locked",
+    "refused",
+    "netTags",
+    "warnings",
+    "notes",
+    "neckDown",
+    "planeVia",
+    "ripup",
+    "diagnostics",
+    "clearanceViolations",
+    "seconds",
+)
 
 
 def _fail(message: str, details: str = "", **extra: Any) -> Dict[str, Any]:
@@ -60,6 +119,9 @@ class _Plan:
         self.tracks: List[Tuple[str, Tuple[float, float], Tuple[float, float], float]] = []
         self.vias: List[Tuple[float, float]] = []
         self.length = 0.0
+        # neck-down: indices of narrowed tracks and their clearance (None = rule)
+        self.neck_tracks: Set[int] = set()
+        self.neck_clearance: Optional[float] = None
 
 
 class RouterCommands:
@@ -79,6 +141,13 @@ class RouterCommands:
         self._board_provider = None
 
     # ------------------------------------------------------------------ setup
+    def _layer_aliases(self) -> Dict[str, str]:
+        import pcbnew
+
+        board = self.board
+        cu_names = {lid: board.GetLayerName(lid) for lid in board.GetEnabledLayers().CuStack()}
+        return layer_aliases(cu_names, pcbnew)
+
     def _context(self) -> Dict[str, Any]:
         import pcbnew
 
@@ -94,6 +163,7 @@ class RouterCommands:
             "keepouts": cg.keepout_shapes(board, pcbnew, cu_names),
             "cu": list(cu_names.values()),
             "cu_ids": {name: lid for lid, name in cu_names.items()},
+            "aliases": layer_aliases(cu_names, pcbnew),
             "outlines": cg.board_outlines(board, pcbnew),
             "rules": cg.Rules(board),
         }
@@ -142,8 +212,16 @@ class RouterCommands:
                 continue
         return anchors, ids
 
-    def _missing_connection(self, net: str) -> Optional[Tuple[Any, Any, float]]:
-        """The closest pair of pads of ``net`` that KiCad does not see as connected."""
+    def _missing_connection(
+        self, net: str, prefer: Optional[str] = None, ctx: Optional[Dict[str, Any]] = None
+    ) -> Optional[Tuple[Any, Any, float]]:
+        """A pair of pads of ``net`` that KiCad does not see as connected.
+
+        ``prefer``: "easiest" (default) = the closest pair; "hardest" = the
+        pad with the most other-net copper within 1 mm, paired with its
+        closest pad in another cluster; "REF.PAD" = that pad, paired the same
+        way.
+        """
         conn = self.board.GetConnectivity()
         pads = [p for fp in self.board.GetFootprints() for p in fp.Pads() if p.GetNetname() == net]
         cluster: Dict[str, int] = {}
@@ -164,8 +242,52 @@ class RouterCommands:
                 if qid not in cluster and q.GetNetname() == net:
                     cluster[qid] = cid
                     clusters[cid].append(q)
+        explicit = prefer not in (None, "", "easiest", "hardest")
+        if explicit and not any(_pad_label(q) == prefer for q in pads):
+            raise ValueError(
+                f'prefer must be "easiest", "hardest" or a pad of net {net} like '
+                f'"{_pad_label(pads[0]) if pads else "U1.1"}" (got {prefer!r})'
+            )
         if len(clusters) < 2:
             return None
+
+        def closest_to(p: Any, cid: int):
+            pp = p.GetPosition()
+            best = None
+            for c2, members in enumerate(clusters):
+                if c2 == cid:
+                    continue
+                for q in members:
+                    qp = q.GetPosition()
+                    d = math.hypot(pp.x - qp.x, pp.y - qp.y) / cg.NM
+                    if best is None or d < best[2]:
+                        best = (p, q, d)
+            return best
+
+        if prefer == "hardest":
+            if ctx is None:
+                ctx = self._context()
+            index = ctx.get("_allIndex")
+            if index is None:
+                index = cg.SpatialIndex(ctx["shapes"])
+                ctx["_allIndex"] = index
+            scored = []
+            for cid, members in enumerate(clusters):
+                for p in members:
+                    x, y = cg.mm(p.GetPosition().x), cg.mm(p.GetPosition().y)
+                    crowd = sum(
+                        1
+                        for s in index.query(x - 1, y - 1, x + 1, y + 1)
+                        if s.net != net and s.distance(x, y) < 1.0
+                    )
+                    scored.append((crowd, cid, p))
+            scored.sort(key=lambda t: (-t[0], _pad_label(t[2])))
+            return closest_to(scored[0][2], scored[0][1])
+        if explicit:
+            for cid, members in enumerate(clusters):
+                for p in members:
+                    if _pad_label(p) == prefer:
+                        return closest_to(p, cid)
         best = None
         for a in range(len(clusters)):
             for b in range(a + 1, len(clusters)):
@@ -188,7 +310,22 @@ class RouterCommands:
         opts: Dict[str, Any],
         extra: Sequence[cg.Shape] = (),
         window: Optional[Tuple[float, float, float, float]] = None,
+        *,
+        cost_fn: Any = None,
+        goal_fn: Any = None,
+        cache: Optional[Dict[Any, Any]] = None,
     ) -> Tuple[Optional[_Plan], Dict[str, Any]]:
+        """Grid A* from ``src`` anchors to ``dst`` anchors (or to ``goal_fn`` cells).
+
+        ``opts["deadline"]`` (epoch seconds) stops rasterising/searching with
+        reason "time limit reached". ``opts["neck"]`` ({width, withinMm,
+        clearance?, points}) lets the track narrow near ``points``.
+        ``cost_fn(x0, y0, nx, ny, res)`` returns an extra per-step cost grid
+        (layers, nx, ny) or None. ``goal_fn(x0, y0, nx, ny, res)`` returns a
+        (nx, ny) mask of goal cells (a via is placed at the end of the path).
+        ``cache`` (a dict) keeps the obstacle raster per window between calls
+        with the same net/options and no ``extra``.
+        """
         res = float(opts["gridStep"])
         layers: List[str] = opts["layers"]
         nl = len(layers)
@@ -197,7 +334,10 @@ class RouterCommands:
         rules: cg.Rules = ctx["rules"]
         margin = 0.15 * res + 0.002
         t0 = time.time()
+        deadline = opts.get("deadline")
+        neck = opts.get("neck")
 
+        whole_board = window is None
         if window is None:
             xs = [x for poly in ctx["outlines"] for x, _ in poly]
             ys = [y for poly in ctx["outlines"] for _, y in poly]
@@ -208,77 +348,136 @@ class RouterCommands:
         x0, y0 = math.floor(x0 / res) * res, math.floor(y0 / res) * res
         nx = int(math.ceil((x1 - x0) / res)) + 1
         ny = int(math.ceil((y1 - y0) / res)) + 1
+        if nl * nx * ny > MAX_GRID_CELLS:
+            return None, {
+                "reason": (
+                    f"search grid too large ({nx} x {ny} x {nl} cells); "
+                    "use a larger gridStep or a smaller searchMargin"
+                ),
+                "grid": [nx, ny, nl],
+                "gridStep": res,
+            }
         gxs = x0 + np.arange(nx) * res
         gys = y0 + np.arange(ny) * res
-        trk = np.zeros((nl, nx, ny), dtype=bool)
-        via = np.zeros((nx, ny), dtype=bool)
-
-        def mark(grid: np.ndarray, shape: cg.Shape, r: float) -> None:
-            bx0, by0, bx1, by1 = shape.bbox
-            i0 = max(0, int((bx0 - r - x0) / res))
-            i1 = min(nx - 1, int((bx1 + r - x0) / res) + 1)
-            j0 = max(0, int((by0 - r - y0) / res))
-            j1 = min(ny - 1, int((by1 + r - y0) / res) + 1)
-            if i0 > i1 or j0 > j1:
-                return
-            gx, gy = np.meshgrid(gxs[i0 : i1 + 1], gys[j0 : j1 + 1], indexing="ij")
-            grid[i0 : i1 + 1, j0 : j1 + 1] |= shape.distance_grid(gx, gy) < r
-
         clr_override = opts.get("clearance")
         lindex = {L: k for k, L in enumerate(layers)}
-        obstacles = [s for s in ctx["shapes"] if s.net != net or s.role == "hole"]
-        obstacles += list(extra)
-        for s in obstacles:
-            bx0, by0, bx1, by1 = s.bbox
-            if bx1 < x0 - 2 or bx0 > x1 + 2 or by1 < y0 - 2 or by0 > y1 + 2:
-                continue
-            if s.role == "hole":
-                clr = max(rules.hole_clearance, clr_override or 0.0)
-            elif s.extra_clearance:
-                clr = s.extra_clearance
-            else:
-                clr = clr_override if clr_override is not None else rules.clearance(net, s.net)
-            for L in s.layers:
-                k = lindex.get(L)
-                if k is not None:
-                    mark(trk[k], s, clr + hw + margin)
-            if s.layers:
-                mark(via, s, clr + vr + margin)
-        for s in ctx["keepouts"]:
-            if s.meta.get("noTracks"):
+        key = None
+        if cache is not None and not extra:
+            key = (
+                net,
+                round(x0, 6),
+                round(y0, 6),
+                nx,
+                ny,
+                res,
+                tuple(layers),
+                hw,
+                vr,
+                clr_override,
+                repr(sorted((neck or {}).items())) if neck else None,
+                len(opts.get("avoid") or []),
+            )
+        cached = cache.get(key) if key is not None else None
+        if cached is not None:
+            trk, via = cached[0].copy(), cached[1].copy()
+        else:
+            trk = np.zeros((nl, nx, ny), dtype=bool)
+            via = np.zeros((nx, ny), dtype=bool)
+            trk_n = np.zeros((nl, nx, ny), dtype=bool) if neck else None
+            hwn = neck["width"] / 2 if neck else hw
+            neck_clr = neck.get("clearance") if neck else None
+
+            def mark_multi(shape: cg.Shape, targets) -> None:
+                rmax = max(r for _, r in targets)
+                bx0, by0, bx1, by1 = shape.bbox
+                i0 = max(0, int((bx0 - rmax - x0) / res))
+                i1 = min(nx - 1, int((bx1 + rmax - x0) / res) + 1)
+                j0 = max(0, int((by0 - rmax - y0) / res))
+                j1 = min(ny - 1, int((by1 + rmax - y0) / res) + 1)
+                if i0 > i1 or j0 > j1:
+                    return
+                gx, gy = np.meshgrid(gxs[i0 : i1 + 1], gys[j0 : j1 + 1], indexing="ij")
+                d = shape.distance_grid(gx, gy)
+                for grid, r in targets:
+                    grid[i0 : i1 + 1, j0 : j1 + 1] |= d < r
+
+            obstacles = [s for s in ctx["shapes"] if s.net != net or s.role == "hole"]
+            obstacles += list(extra)
+            for n_done, s in enumerate(obstacles):
+                if deadline and (n_done & 255) == 0 and time.time() > deadline:
+                    return None, {
+                        "reason": "time limit reached (maxSeconds) while building the grid",
+                        "timedOut": True,
+                        "grid": [nx, ny, nl],
+                        "gridStep": res,
+                    }
+                bx0, by0, bx1, by1 = s.bbox
+                if bx1 < x0 - 2 or bx0 > x1 + 2 or by1 < y0 - 2 or by0 > y1 + 2:
+                    continue
+                if s.role == "hole":
+                    clr = max(rules.hole_clearance, clr_override or 0.0)
+                    clr_n = clr
+                elif s.extra_clearance:
+                    clr = clr_n = s.extra_clearance
+                else:
+                    clr = clr_override if clr_override is not None else rules.clearance(net, s.net)
+                    clr_n = clr
+                    if neck_clr is not None and clr_override is None:
+                        other = rules.for_net(s.net)["clearance"] if s.net else neck_clr
+                        clr_n = min(clr, max(neck_clr, other))
+                targets = []
                 for L in s.layers:
                     k = lindex.get(L)
                     if k is not None:
-                        mark(trk[k], s, hw + margin)
-            if s.meta.get("noVias") and s.layers:
-                mark(via, s, vr + margin)
-        for poly, layer_names in opts.get("avoid") or []:
-            reg = cg.Shape("poly", (tuple(poly),), layer_names or layers, "", "keepout")
-            for L in reg.layers:
-                k = lindex.get(L)
-                if k is not None:
-                    mark(trk[k], reg, hw + margin)
-            mark(via, reg, vr + margin)
-        # board edge: outside the outline, or too close to an edge
-        gx, gy = np.meshgrid(gxs, gys, indexing="ij")
-        inside = np.zeros((nx, ny), dtype=bool)
-        for poly in ctx["outlines"]:
-            n = len(poly)
-            ring = np.zeros((nx, ny), dtype=bool)
-            for i in range(n):
-                ax, ay = poly[i]
-                bx, by = poly[(i + 1) % n]
-                if ay == by:
-                    continue
-                ring ^= ((ay > gy) != (by > gy)) & (gx < ax + (gy - ay) * (bx - ax) / (by - ay))
-            inside ^= ring
-        outside = ~inside
-        trk |= outside[None, :, :]
-        via |= outside
-        for e in cg.outline_edges(ctx["outlines"]):
-            for k in range(nl):
-                mark(trk[k], e, rules.edge_clearance + hw + margin)
-            mark(via, e, rules.edge_clearance + vr + margin)
+                        targets.append((trk[k], clr + hw + margin))
+                        if trk_n is not None:
+                            targets.append((trk_n[k], clr_n + hwn + margin))
+                if s.layers:
+                    targets.append((via, clr + vr + margin))
+                if targets:
+                    mark_multi(s, targets)
+            for s in ctx["keepouts"]:
+                targets = []
+                if s.meta.get("noTracks"):
+                    for L in s.layers:
+                        k = lindex.get(L)
+                        if k is not None:
+                            targets.append((trk[k], hw + margin))
+                            if trk_n is not None:
+                                targets.append((trk_n[k], hwn + margin))
+                if s.meta.get("noVias") and s.layers:
+                    targets.append((via, vr + margin))
+                if targets:
+                    mark_multi(s, targets)
+            for poly, layer_names in opts.get("avoid") or []:
+                reg = cg.Shape("poly", (tuple(poly),), layer_names or layers, "", "keepout")
+                targets = [(via, vr + margin)]
+                for L in reg.layers:
+                    k = lindex.get(L)
+                    if k is not None:
+                        targets.append((trk[k], hw + margin))
+                        if trk_n is not None:
+                            targets.append((trk_n[k], hwn + margin))
+                mark_multi(reg, targets)
+            if trk_n is not None:
+                # narrow track only within withinMm (less one cell) of the neck points
+                gx, gy = np.meshgrid(gxs, gys, indexing="ij")
+                near = np.zeros((nx, ny), dtype=bool)
+                r_near = max(0.0, float(neck["withinMm"]) - res)
+                for px, py in neck.get("points") or []:
+                    near |= np.hypot(gx - px, gy - py) <= r_near
+                trk = np.where(near[None, :, :], trk_n, trk)
+            # board edge: outside the outline, or too close to an edge
+            gx, gy = np.meshgrid(gxs, gys, indexing="ij")
+            outside = ~even_odd_mask(ctx["outlines"], gx, gy)
+            trk |= outside[None, :, :]
+            via |= outside
+            for e in cg.outline_edges(ctx["outlines"]):
+                targets = [(trk[k], rules.edge_clearance + hw + margin) for k in range(nl)]
+                targets.append((via, rules.edge_clearance + vr + margin))
+                mark_multi(e, targets)
+            if key is not None:
+                cache[key] = (trk.copy(), via.copy())
         t_raster = time.time() - t0
 
         def cell(x: float, y: float) -> Optional[Tuple[int, int]]:
@@ -287,24 +486,51 @@ class RouterCommands:
                 return i, j
             return None
 
+        # the window border is blocked, so moves never need bounds checks
+        border = np.zeros((nx, ny), dtype=bool)
+        border[0, :] = border[-1, :] = border[:, 0] = border[:, -1] = True
         starts: Dict[Tuple[int, int, int], Tuple[float, float]] = {}
         goals: Dict[Tuple[int, int, int], Tuple[float, float]] = {}
-        for pts, target in ((src, starts), (dst, goals)):
-            for x, y, L in pts:
+        goal_set: Set[int] = set()
+        n_cells = nx * ny
+        for x, y, L in src:
+            c = cell(x, y)
+            if c is None or L not in lindex:
+                continue
+            k = lindex[L]
+            starts[(c[0], c[1], k)] = (x, y)
+            trk[k, c[0], c[1]] = False  # the anchor's own cell is always enterable
+        goal_cells: List[Tuple[int, int]] = []
+        if goal_fn is not None:
+            gmask = np.asarray(goal_fn(x0, y0, nx, ny, res), dtype=bool) & ~via & ~border
+            for k in range(nl):
+                ok = gmask & ~trk[k]
+                for flat in np.flatnonzero(ok):
+                    goal_set.add(k * n_cells + int(flat))
+            ij = np.argwhere(gmask)
+            if len(ij):
+                sx = np.mean([i for i, _, _ in starts]) if starts else nx / 2
+                sy = np.mean([j for _, j, _ in starts]) if starts else ny / 2
+                d2 = (ij[:, 0] - sx) ** 2 + (ij[:, 1] - sy) ** 2
+                take = np.argsort(d2)[:64]
+                goal_cells = [(int(ij[t, 0]), int(ij[t, 1])) for t in take]
+        else:
+            for x, y, L in dst:
                 c = cell(x, y)
                 if c is None or L not in lindex:
                     continue
                 k = lindex[L]
-                target[(c[0], c[1], k)] = (x, y)
-                trk[k, c[0], c[1]] = False  # the anchor's own cell is always enterable
-        if not starts or not goals:
-            return None, {
-                "reason": "an endpoint lies outside the search window",
-                "raster": t_raster,
-            }
+                goals[(c[0], c[1], k)] = (x, y)
+                trk[k, c[0], c[1]] = False
+            goal_set = {k * n_cells + i * ny + j for i, j, k in goals}
+            goal_cells = list({(i, j) for i, j, _ in goals})
+        if not starts or not goal_set:
+            reason = "an endpoint lies outside the search window"
+            if goal_fn is not None and starts:
+                reason = "no spot for a via inside the plane zone within the search window"
+            return None, {"reason": reason, "raster": round(t_raster, 3)}
 
         # heuristic: distance (cells) to the nearest goal anchor, subsampled
-        goal_cells = list({(i, j) for i, j, _ in goals})
         if len(goal_cells) > 64:
             sx = np.mean([i for i, _, _ in starts])
             sy = np.mean([j for _, j, _ in starts])
@@ -319,16 +545,20 @@ class RouterCommands:
             )
         min_cost = min(opts["layerCost"].values()) if opts.get("layerCost") else 1.0
         h = (hmap.ravel() * min_cost).tolist()
-        # the window border is blocked, so moves never need bounds checks
-        border = np.zeros((nx, ny), dtype=bool)
-        border[0, :] = border[-1, :] = border[:, 0] = border[:, -1] = True
         for k in range(nl):
             trk[k] |= border
         via |= border
         border_b = border.ravel().tobytes()
-        n_cells = nx * ny
         blocked = trk.reshape(-1).tobytes()  # index k * n_cells + idx
         vblocked = via.ravel().tobytes()
+        penl = None
+        soft_mask = None
+        if cost_fn is not None:
+            pen = cost_fn(x0, y0, nx, ny, res)
+            if pen is not None:
+                pen = np.asarray(pen, dtype=np.float64).reshape(-1)
+                penl = pen.tolist()
+                soft_mask = pen > 0
         lcost = [opts.get("layerCost", {}).get(L, 1.0) for L in layers]
         via_cost = opts["viaCost"] / res
         moves = []
@@ -341,7 +571,6 @@ class RouterCommands:
         ]
         turn_tab.append([0.0] * 8)  # arrival direction 8 = start / after a via
 
-        goal_set = {k * n_cells + i * ny + j for i, j, k in goals}
         # State = cell on a layer (s = k * n_cells + idx). The arrival direction
         # of the best path to a state is kept alongside so turns can be charged;
         # not exactly optimal with turn costs, but 8x smaller than a
@@ -361,6 +590,8 @@ class RouterCommands:
         expanded = 0
         goal_state = None
         touched_edge = False
+        timed_out = False
+        max_exp = int(opts.get("maxExpansions", MAX_EXPANSIONS))
         t1 = time.time()
         heappush, heappop = heapq.heappush, heapq.heappop
         while pq:
@@ -372,10 +603,12 @@ class RouterCommands:
             if st in goal_set:
                 goal_state = st
                 break
-            if expanded > MAX_EXPANSIONS:
+            if expanded > max_exp:
+                break
+            if deadline and (expanded & 4095) == 0 and time.time() > deadline:
+                timed_out = True
                 break
             k, idx = divmod(st, n_cells)
-            base = k * n_cells
             lc = lcost[k]
             g = -ng_neg
             tt = turn_tab[arrive[st]]
@@ -387,7 +620,10 @@ class RouterCommands:
                     continue
                 if diag and (blocked[st + ci] or blocked[st + cj]):
                     continue  # no corner cutting
-                ng = g + (sq2 if diag else 1.0) * lc + tt[nd]
+                stepc = (sq2 if diag else 1.0) * lc
+                if penl is not None:
+                    stepc *= 1.0 + penl[ns]
+                ng = g + stepc + tt[nd]
                 if ng < best[ns] and not closed[ns]:
                     best[ns] = ng
                     arrive[ns] = nd
@@ -398,14 +634,14 @@ class RouterCommands:
                     ns = k2 * n_cells + idx
                     if k2 == k or blocked[ns]:
                         continue
-                    ng = g + via_cost
+                    ng = g + (via_cost * (1.0 + penl[ns]) if penl is not None else via_cost)
                     if ng < best[ns] and not closed[ns]:
                         best[ns] = ng
                         arrive[ns] = 8
                         came[ns] = st
                         heappush(pq, (ng + h[idx] * weight, -ng, ns))
         t_search = time.time() - t1
-        stats = {
+        stats: Dict[str, Any] = {
             "raster": round(t_raster, 3),
             "search": round(t_search, 3),
             "expanded": expanded,
@@ -413,13 +649,54 @@ class RouterCommands:
             "gridStep": res,
         }
         if goal_state is None:
-            stats["enclosed"] = not touched_edge and expanded <= MAX_EXPANSIONS
-            stats["reason"] = (
-                "search limit reached"
-                if expanded > MAX_EXPANSIONS
-                else "no free path in the grid"
-                + (" (the start side is boxed in)" if not touched_edge else "")
+            limit_hit = expanded > max_exp
+            # on the whole board the window border is never reachable, so
+            # "enclosed" (start side boxed in) only means something locally
+            stats["enclosed"] = (
+                not whole_board and not touched_edge and not limit_hit and not timed_out
             )
+            if timed_out:
+                stats["timedOut"] = True
+                stats["reason"] = "time limit reached (maxSeconds) during the search"
+            elif limit_hit:
+                stats["reason"] = "search limit reached"
+            elif whole_board:
+                stats["reason"] = "no free path on the whole board"
+            else:
+                stats["reason"] = "no free path in the grid" + (
+                    " (the start side is boxed in)" if not touched_edge else ""
+                )
+            # diagnostics: the explored state closest to the goal and the
+            # blocked cells along the explored region's rim
+            cl = np.frombuffer(bytes(closed), dtype=np.uint8).reshape(nl, nx, ny).astype(bool)
+            if cl.any():
+                hh = np.where(cl, hmap[None, :, :], np.inf)
+                k, i, j = np.unravel_index(int(np.argmin(hh)), hh.shape)
+                stats["closest"] = {
+                    "x": round(float(x0 + i * res), 3),
+                    "y": round(float(y0 + j * res), 3),
+                    "layer": layers[k],
+                    "remainingMm": round(float(hmap[i, j]) * res, 2),
+                }
+                rim = frontier_cells(cl, trk, border)
+                # keep the rim cells closest to each end, then an even sample
+                foci = [
+                    (np.mean([i for i, _, _ in starts]), np.mean([j for _, j, _ in starts])),
+                    (np.mean([c[0] for c in goal_cells]), np.mean([c[1] for c in goal_cells])),
+                ]
+                if len(rim) > FRONTIER_SAMPLE:
+                    keep = set()
+                    for fi, fj in foci:
+                        d2 = (rim[:, 1] - fi) ** 2 + (rim[:, 2] - fj) ** 2
+                        keep.update(np.argsort(d2)[: FRONTIER_SAMPLE // 3].tolist())
+                    keep.update(
+                        np.linspace(0, len(rim) - 1, FRONTIER_SAMPLE // 3).astype(int).tolist()
+                    )
+                    rim = rim[sorted(keep)]
+                stats["_frontier"] = [
+                    (float(x0 + i * res), float(y0 + j * res), layers[k]) for k, i, j in rim
+                ]
+                stats["_foci"] = [(float(x0 + fi * res), float(y0 + fj * res)) for fi, fj in foci]
             return None, stats
 
         seq = [goal_state]
@@ -427,7 +704,14 @@ class RouterCommands:
             seq.append(came[seq[-1]])
         seq.reverse()
         cells = [divmod(s_, n_cells) for s_ in seq]  # (k, idx)
-        cells = _straighten(cells, blocked, n_cells, ny)
+        if soft_mask is not None and soft_mask.any():
+            # straightening must not cut back through soft-cost cells the
+            # search avoided: treat them as blocked except where the path is
+            sb = np.frombuffer(blocked, dtype=np.uint8).astype(bool) | soft_mask
+            sb[np.array(seq, dtype=np.int64)] = False
+            cells = _straighten(cells, sb.astype(np.uint8).tobytes(), n_cells, ny)
+        else:
+            cells = _straighten(cells, blocked, n_cells, ny)
         pts: List[Tuple[float, float, str]] = []
         for k, idx in cells:
             i, j = divmod(idx, ny)
@@ -437,10 +721,20 @@ class RouterCommands:
         k0, idx0 = cells[0]
         k1, idx1 = cells[-1]
         sx, sy = starts[(idx0 // ny, idx0 % ny, k0)]
-        ex, ey = goals[(idx1 // ny, idx1 % ny, k1)]
+        if goal_fn is not None:
+            ex, ey = pts[-1][0], pts[-1][1]
+        else:
+            ex, ey = goals[(idx1 // ny, idx1 % ny, k1)]
         pts[0] = (sx, sy, pts[0][2])
         pts[-1] = (ex, ey, pts[-1][2])
+        if len(pts) == 1:
+            pts.append(pts[0])
         plan = _simplify(pts, opts["width"])
+        if goal_fn is not None:
+            plan.vias.append((ex, ey))
+            stats["planeVia"] = [round(ex, 4), round(ey, 4)]
+        if neck:
+            _apply_neck(plan, neck)
         return plan, stats
 
     def _check(
@@ -473,7 +767,23 @@ class RouterCommands:
                 return s.extra_clearance
             return clr_override if clr_override is not None else rules.clearance(net, s.net)
 
-        for layer, a, b, w in plan.tracks:
+        neck_idx = getattr(plan, "neck_tracks", None) or set()
+        neck_clr = getattr(plan, "neck_clearance", None)
+
+        def need_track(ti: int, s: cg.Shape) -> float:
+            req = need(s)
+            if (
+                ti in neck_idx
+                and neck_clr is not None
+                and clr_override is None
+                and s.role not in ("hole", "keepout")
+                and not s.extra_clearance
+            ):
+                other = rules.for_net(s.net)["clearance"] if s.net else neck_clr
+                req = min(req, max(neck_clr, other))
+            return req
+
+        for ti, (layer, a, b, w) in enumerate(plan.tracks):
             r = w / 2
             box = (
                 min(a[0], b[0]) - 3,
@@ -485,8 +795,9 @@ class RouterCommands:
                 if layer not in s.layers or (s.role == "keepout" and not s.meta.get("noTracks")):
                     continue
                 gap = s.segment_distance(a, b) - r
-                if gap < need(s) - tol:
-                    bad.append(_viol("track", layer, a, b, s, gap, need(s)))
+                req = need_track(ti, s)
+                if gap < req - tol:
+                    bad.append(_viol("track", layer, a, b, s, gap, req))
             for e in edges.query(*box):
                 gap = e.segment_distance(a, b) - r
                 if gap < rules.edge_clearance - tol:
@@ -508,17 +819,21 @@ class RouterCommands:
     def _options(self, ctx: Dict[str, Any], net: str, params: Dict[str, Any]) -> Dict[str, Any]:
         rules = ctx["rules"].for_net(net)
         cu = ctx["cu"]
+        aliases = ctx.get("aliases") or {L: L for L in cu}
         layers = params.get("layersAllowed")
         if layers:
-            unknown = [L for L in layers if L not in cu]
+            layers, unknown = resolve_layers(aliases, layers)
             if unknown:
                 raise ValueError(f"unknown copper layers {unknown}; board has {cu}")
         else:
             layers = [cu[0], cu[-1]] if len(cu) > 1 else list(cu)
         via = params.get("via") or {}
         prefer = params.get("preferLayer")
-        if prefer and prefer not in layers:
-            raise ValueError(f"preferLayer {prefer} is not in layersAllowed {layers}")
+        if prefer:
+            resolved = resolve_layer(aliases, prefer)
+            if resolved is None or resolved not in layers:
+                raise ValueError(f"preferLayer {prefer} is not in layersAllowed {layers}")
+            prefer = resolved
         other_cost = float(params.get("otherLayerCost", 1.5))
         layer_cost = {L: (1.0 if (not prefer or L == prefer) else other_cost) for L in layers}
         grid = float(params.get("gridStep", 0.1))
@@ -530,6 +845,10 @@ class RouterCommands:
 
             poly = normalize_region(reg)
             lays = reg.get("layers") if isinstance(reg, dict) else None
+            if lays:
+                lays, unknown = resolve_layers(aliases, lays)
+                if unknown:
+                    raise ValueError(f"avoidRegions: unknown copper layers {unknown}")
             avoid.append((poly, lays))
         clearance = params.get("clearance")
         opts = {
@@ -544,10 +863,51 @@ class RouterCommands:
             "avoid": avoid,
             "searchMargin": float(params.get("searchMargin", 8.0)),
             "refine": bool(params.get("refine", True)),
+            "deadline": params.get("_deadline"),
         }
         if opts["width"] <= 0 or opts["viaSize"] <= opts["viaDrill"]:
             raise ValueError("width must be > 0 and via size > via drill")
         return opts
+
+    def _neck_spec(
+        self, ctx: Dict[str, Any], net: str, params: Dict[str, Any], width: float
+    ) -> Optional[Dict[str, Any]]:
+        """The neck-down to use: the ``neckDown`` param, else the project's setting for the
+        net's class (``<project>.kicad_mcp.json``). None when off or not narrower."""
+        spec = params.get("neckDown")
+        source = "neckDown"
+        if spec is False:
+            return None
+        if not isinstance(spec, dict):
+            path = _board_path(self.board)
+            spec = None
+            if path:
+                cls = ctx["rules"].class_of(net)
+                spec = mcp_project_settings.neck_down(path).get(cls)
+                source = f"project neckDown for class {cls}"
+        if not isinstance(spec, dict) or not spec.get("width"):
+            return None
+        w = float(spec["width"])
+        if w <= 0 or w >= width - 1e-9:
+            return None
+        out = {
+            "width": w,
+            "withinMm": float(spec.get("withinMm", 1.0)),
+            "mode": str(spec.get("mode", "auto")),
+            "source": source,
+        }
+        if spec.get("clearance") is not None:
+            out["clearance"] = float(spec["clearance"])
+        return out
+
+    def _parse_endpoint(self, ctx: Dict[str, Any], spec: Any) -> Dict[str, Any]:
+        ep = cg.parse_point(spec, self.board)
+        if ep["kind"] == "point" and ep.get("layer"):
+            L = resolve_layer(ctx["aliases"], ep["layer"])
+            if L is None:
+                raise ValueError(f"unknown copper layer '{ep['layer']}'; board has {ctx['cu']}")
+            ep["layer"] = L
+        return ep
 
     def _route_one(
         self,
@@ -558,12 +918,16 @@ class RouterCommands:
     ) -> Dict[str, Any]:
         opts = self._options(ctx, net, params)
         frm, to = params.get("from"), params.get("to")
-        if (frm is None) != (to is None):
+        plane = to.get("plane") if isinstance(to, dict) else None
+        if plane is not None:
+            if frm is None:
+                raise ValueError("to: {plane} needs a from endpoint")
+        elif (frm is None) != (to is None):
             raise ValueError(
                 "give both from and to, or neither (route the closest missing connection)"
             )
         if frm is None:
-            pair = self._missing_connection(net)
+            pair = self._missing_connection(net, params.get("prefer"), ctx)
             if pair is None:
                 return {
                     "success": True,
@@ -574,10 +938,48 @@ class RouterCommands:
             ep_a = {"kind": "pad", "pad": pair[0], "label": _pad_label(pair[0])}
             ep_b = {"kind": "pad", "pad": pair[1], "label": _pad_label(pair[1])}
         else:
-            ep_a, ep_b = cg.parse_point(frm, self.board), cg.parse_point(to, self.board)
+            ep_a = self._parse_endpoint(ctx, frm)
+            ep_b = None if plane is not None else self._parse_endpoint(ctx, to)
+
+        goal_fn = None
+        notes: List[str] = []
+        a0 = _endpoint_xy(ep_a)
+        if plane is not None:
+            plane_layer = resolve_layer(ctx["aliases"], plane)
+            if plane_layer is None:
+                raise ValueError(f"unknown plane layer '{plane}'; board has {ctx['cu']}")
+            if plane_layer in opts["layers"] and len(opts["layers"]) > 1:
+                opts["layers"] = [L for L in opts["layers"] if L != plane_layer]
+                opts["layerCost"].pop(plane_layer, None)
+                notes.append(f"the route itself stays off the plane layer {plane_layer}")
+            rings, znotes = zone_rings(self.board, ctx["pcbnew"], net, ctx["cu_ids"][plane_layer])
+            notes += znotes
+            if not rings:
+                raise ValueError(f"net {net} has no copper zone on {plane_layer}")
+            all_anchors, _ = self._endpoint_group(ctx, ep_a, net, ctx["cu"])
+            for x, y, L in all_anchors:
+                if L == plane_layer and cg.inside_board(x, y, rings):
+                    return {
+                        "success": True,
+                        "alreadyConnected": True,
+                        "message": (
+                            f"{ep_a['label']} already reaches the {net} plane on {plane_layer}"
+                        ),
+                        "net": net,
+                        "from": ep_a["label"],
+                        "to": f"plane {plane_layer}",
+                    }
+            goal_fn = self._plane_goals(ctx, net, rings, opts)
+            ep_b = {"kind": "plane", "label": f"plane {plane_layer}", "layer": plane_layer}
+            b0 = a0
+        else:
+            b0 = _endpoint_xy(ep_b)
         src, src_ids = self._endpoint_group(ctx, ep_a, net, opts["layers"])
-        dst, dst_ids = self._endpoint_group(ctx, ep_b, net, opts["layers"])
-        if not src or not dst:
+        if goal_fn is None:
+            dst, dst_ids = self._endpoint_group(ctx, ep_b, net, opts["layers"])
+        else:
+            dst, dst_ids = [], set()
+        if not src or (goal_fn is None and not dst):
             raise ValueError("an endpoint has no copper on the allowed layers " f"{opts['layers']}")
         if src_ids & dst_ids:
             return {
@@ -585,10 +987,12 @@ class RouterCommands:
                 "alreadyConnected": True,
                 "message": f"{ep_a['label']} and {ep_b['label']} are already connected on {net}",
                 "net": net,
+                "from": ep_a["label"],
+                "to": ep_b["label"],
             }
-        a0 = _endpoint_xy(ep_a)
-        b0 = _endpoint_xy(ep_b)
         m = opts["searchMargin"]
+        if plane is not None and params.get("searchMargin") is None:
+            m = PLANE_SEARCH_MARGIN
         window = (
             min(a0[0], b0[0]) - m,
             min(a0[1], b0[1]) - m,
@@ -601,40 +1005,128 @@ class RouterCommands:
                 p for p in pts if window[0] <= p[0] <= window[2] and window[1] <= p[1] <= window[3]
             ]
 
+        neck = self._neck_spec(ctx, net, params, opts["width"])
+        neck_pts = [a0] if plane is not None else [a0, b0]
+        if neck is not None:
+            neck["points"] = [(round(x, 4), round(y, 4)) for x, y in neck_pts]
+        # whole-board fallback only when searchMargin was not given (it is a hard
+        # bound when it was), unless boardFallback says otherwise
+        board_fallback = params.get("boardFallback")
+        if board_fallback is None:
+            board_fallback = params.get("searchMargin") is None and plane is None
+        escapes = bool(params.get("avoidPinEscapes", True))
+
         # Strategy: local window at gridStep; if no path, the same window at half
-        # the step (narrow pin-escape slots); then the whole board, unless the
-        # local search proved the start side is boxed in.
-        attempts = []
-        plan = None
-        tries = [(opts["gridStep"], window)]
+        # the step (narrow pin-escape slots); then with neck-down (if any); then
+        # the whole board, unless the local search proved the start side is boxed in.
+        local_steps = [opts["gridStep"]]
         if opts["refine"] and opts["gridStep"] / 2 >= 0.025:
-            tries.append((opts["gridStep"] / 2, window))
-        tries.append((opts["gridStep"], None))
-        for step, win in tries:
+            local_steps.append(opts["gridStep"] / 2)
+        tries: List[Tuple[float, Any, bool]] = []
+        neck_always = neck is not None and neck["mode"] == "always"
+        if not neck_always:
+            tries += [(st, window, False) for st in local_steps]
+        if neck is not None:
+            tries += [(st, window, True) for st in local_steps]
+        if board_fallback:
+            tries.append((opts["gridStep"], None, neck_always))
+        attempts: List[Dict[str, Any]] = []
+        plan = None
+        used_neck = False
+        cost_cache: Dict[Any, Any] = {}
+        for step, win, with_neck in tries:
             if win is None and attempts and all(a.get("enclosed") for a in attempts):
                 break
+            if opts["deadline"] and time.time() > opts["deadline"]:
+                attempts.append(
+                    {"reason": "time limit reached (maxSeconds)", "timedOut": True, "skipped": 1}
+                )
+                break
             o = dict(opts, gridStep=step)
+            if with_neck:
+                o["neck"] = neck
             s_pts, d_pts = (near(src), near(dst)) if win is not None else (src, dst)
-            plan, st = self._plan(ctx, net, s_pts, d_pts, o, extra, win)
+            cost_fn = None
+            if escapes:
+                ck = "local" if win is not None else "board"
+                if ck not in cost_cache:
+                    cost_cache[ck] = self._escape_cost(ctx, net, o, win)
+                cost_fn = cost_cache[ck]
+            plan, st = self._plan(
+                ctx, net, s_pts, d_pts, o, extra, win, cost_fn=cost_fn, goal_fn=goal_fn
+            )
             st["window"] = "local" if win is not None else "board"
+            if with_neck:
+                st["neckDown"] = True
             attempts.append(st)
             if plan is not None:
+                used_neck = with_neck
+                break
+            if st.get("timedOut"):
                 break
         stats = {"attempts": attempts}
-        if plan is None:
-            last = attempts[-1]
-            return _fail(
-                f"No route found for {net} from {ep_a['label']} to {ep_b['label']}",
-                last.get("reason", ""),
-                stats=stats,
-                options=_public(opts),
-            )
-        violations = self._check(ctx, net, plan, opts, extra)
-        out = {
-            "success": not violations,
+        straight = math.dist(a0, b0)
+        base = {
             "net": net,
             "from": ep_a["label"],
             "to": ep_b["label"],
+            "_a0": a0,
+            "_b0": b0 if plane is None else None,
+            "_ep": (ep_a, ep_b),
+        }
+        if plan is None:
+            last = attempts[-1] if attempts else {}
+            diag: Dict[str, Any] = {"attempts": len([a for a in attempts if "expanded" in a])}
+            if any(a.get("timedOut") for a in attempts):
+                diag["timedOut"] = True
+            rim = None
+            for a in attempts:
+                # prefer a local attempt that proved the start boxed in, else the last one
+                if a.get("_frontier") and not (rim is not None and rim.get("enclosed")):
+                    rim = a
+            if rim is not None:
+                if rim.get("closest"):
+                    diag["closest"] = rim["closest"]
+                    if rim.get("enclosed"):
+                        diag["boxedEnd"] = "start"
+                    elif rim["closest"]["remainingMm"] <= 3.0 and not rim.get("timedOut"):
+                        diag["boxedEnd"] = "goal"
+                try:
+                    diag["blockers"] = blocker_summary(
+                        ctx,
+                        net,
+                        dict(opts, gridStep=rim["gridStep"]),
+                        rim["_frontier"],
+                        extra,
+                        foci=rim.get("_foci"),
+                    )
+                except Exception as exc:  # diagnostics must never break the reply
+                    diag["blockersError"] = str(exc)
+            for a in attempts:
+                a.pop("_frontier", None)
+                a.pop("_foci", None)
+            reason = last.get("reason", "")
+            if diag.get("timedOut"):
+                reason = "time limit reached (maxSeconds); " + reason
+            out = _fail(
+                f"No route found for {net} from {ep_a['label']} to {ep_b['label']}",
+                reason,
+                diagnostics=diag,
+                stats=stats,
+                options=_public(opts),
+            )
+            out.update(base)
+            if neck is not None and not used_neck:
+                notes.append(f"neck-down {neck['width']} mm within {neck['withinMm']} mm tried")
+            if notes:
+                out["notes"] = notes
+            return out
+        for a in attempts:
+            a.pop("_frontier", None)
+            a.pop("_foci", None)
+        violations = self._check(ctx, net, plan, opts, extra)
+        out = {
+            "success": not violations,
             "plan": plan,
             "lengthMm": round(plan.length, 3),
             "segments": len(plan.tracks),
@@ -643,14 +1135,103 @@ class RouterCommands:
             "path": [{"x": round(x, 4), "y": round(y, 4), "layer": L} for x, y, L in plan.points],
             "stats": stats,
             "options": _public(opts),
+            "_opts": opts,
         }
+        out.update(base)
+        if goal_fn is not None and plan.vias:
+            out["planeVia"] = {
+                "x": round(plan.vias[-1][0], 4),
+                "y": round(plan.vias[-1][1], 4),
+                "layer": ep_b["layer"],
+            }
+        if used_neck:
+            out["neckDown"] = {
+                "width": neck["width"],
+                "withinMm": neck["withinMm"],
+                "segments": len(plan.neck_tracks),
+                "source": neck["source"],
+            }
+            if neck.get("clearance") is not None:
+                out["neckDown"]["clearance"] = neck["clearance"]
+        if notes:
+            out["notes"] = notes
         if violations:
             out["message"] = (
                 "The grid path fails the exact clearance check; nothing was written. "
                 "Try a smaller gridStep or a larger clearance margin."
             )
             out["clearanceViolations"] = violations[:10]
+            return out
+        # length sanity: maxLengthFactor / net tags keepShort, switching
+        if plane is None:
+            tags = self._net_tags(ctx, net)
+            mlf = params.get("maxLengthFactor")
+            refusal, warns = sanity_check(
+                plan.length, straight, len(plan.vias), float(mlf) if mlf else None, tags
+            )
+            if warns:
+                out["warnings"] = warns
+            if refusal:
+                out["success"] = False
+                out["refused"] = True
+                out["message"] = f"Route refused: {refusal}"
+                out["errorDetails"] = refusal
+                if tags:
+                    out["netTags"] = tags
         return out
+
+    def _plane_goals(self, ctx, net, rings, opts):
+        """Goal cells for a plane via: inside the plane zone, not on an SMD pad."""
+        base = plane_goal_fn(rings, opts["viaSize"] / 2)
+        clr = opts.get("clearance")
+        rules: cg.Rules = ctx["rules"]
+        own_smd = [
+            s
+            for s in ctx["shapes"]
+            if s.net == net and s.role == "pad" and not s.meta.get("pth") and s.layers
+        ]
+        r = opts["viaSize"] / 2 + (clr if clr is not None else rules.for_net(net)["clearance"])
+
+        def fn(x0, y0, nx, ny, res):
+            m = base(x0, y0, nx, ny, res)
+            for s in own_smd:
+                bx0, by0, bx1, by1 = s.bbox
+                if (
+                    bx1 + r < x0
+                    or by1 + r < y0
+                    or bx0 - r > x0 + nx * res
+                    or by0 - r > y0 + ny * res
+                ):
+                    continue
+                blocked = np.zeros((nx, ny), dtype=bool)
+                mark_shape(blocked, s, r, x0, y0, res)
+                m &= ~blocked
+            return m
+
+        return fn
+
+    def _escape_cost(self, ctx, net, opts, window):
+        """Soft cost for the escape corridors of unrouted pads (avoidPinEscapes)."""
+        if window is None:
+            xs = [x for poly in ctx["outlines"] for x, _ in poly]
+            ys = [y for poly in ctx["outlines"] for _, y in poly]
+            window = (min(xs), min(ys), max(xs), max(ys))
+        try:
+            corridors = escape_corridors(self.board, ctx, net, window)
+        except Exception:
+            logger.debug("escape corridors failed", exc_info=True)
+            return None
+        r = opts["width"] / 2 + 0.15 * opts["gridStep"]
+        return penalty_cost_fn([(s, r, ESCAPE_PENALTY) for s in corridors], opts["layers"])
+
+    def _net_tags(self, ctx: Dict[str, Any], net: str) -> List[str]:
+        path = _board_path(self.board)
+        if not path:
+            return []
+        try:
+            return tags_for(mcp_project_settings.net_tags(path), net, ctx["rules"].class_of(net))
+        except Exception:
+            return []
 
     def _write(self, net: str, plan: _Plan, opts: Dict[str, Any], locked: bool) -> List[Any]:
         import pcbnew
@@ -683,13 +1264,33 @@ class RouterCommands:
                 board.Add(v)
                 added.append(v)
         except Exception:
-            for item in added:
-                try:
-                    delete_board_item(board, item)
-                except Exception:
-                    pass
+            self._delete(added)
             raise
         return added
+
+    def _delete(self, items: Sequence[Any]) -> None:
+        for item in items:
+            try:
+                delete_board_item(self.board, item)
+            except Exception:
+                pass
+
+    def _add_plan_shapes(self, ctx: Dict[str, Any], net: str, plan: _Plan, opts) -> None:
+        """Make a written plan part of ``ctx``'s obstacle model (no full rebuild)."""
+        for layer, a, b, w in plan.tracks:
+            ctx["shapes"].append(
+                cg.Shape("capsule", (a[0], a[1], b[0], b[1], w / 2), [layer], net, "track")
+            )
+        for x, y in plan.vias:
+            ctx["shapes"].append(
+                cg.Shape("circle", (x, y, opts["viaSize"] / 2), ctx["cu"], net, "via")
+            )
+        ctx.pop("_obstacleIndex", None)
+        ctx.pop("_allIndex", None)
+        try:
+            self.board.BuildConnectivity()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ tools
     def route_connection(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -703,34 +1304,194 @@ class RouterCommands:
             return _fail(f"Net '{net}' not found on the board")
         t0 = time.time()
         try:
-            ctx = self._context()
-            out = self._route_one(ctx, net, params)
+            max_s = _max_seconds(params)
+            ripup_r = params.get("ripupRadius")
+            if ripup_r is not None and (
+                not isinstance(ripup_r, (int, float)) or ripup_r <= 0 or ripup_r > 20
+            ):
+                raise ValueError("ripupRadius must be a number of mm in (0, 20]")
+            prefer = params.get("prefer")
+            if prefer is not None and not isinstance(prefer, str):
+                raise ValueError('prefer must be "easiest", "hardest" or a pad like "U7.44"')
         except ValueError as exc:
-            return _fail("Invalid route_connection request", str(exc))
-        except Exception as exc:
-            logger.exception("route_connection failed")
-            return _fail("route_connection failed", f"{type(exc).__name__}: {exc}")
-        if not out.get("success") or out.get("alreadyConnected"):
-            out.pop("plan", None)
-            out["seconds"] = round(time.time() - t0, 3)
-            return out
-        plan = out.pop("plan")
+            return _reply(_fail("Invalid route_connection request", str(exc)), params, t0)
+        p = dict(params, _deadline=t0 + max_s)
         dry = bool(params.get("dryRun", False))
         locked = bool(params.get("locked", False))
+        try:
+            ctx = self._context()
+            out = self._route_one(ctx, net, p)
+        except ValueError as exc:
+            return _reply(_fail("Invalid route_connection request", str(exc)), params, t0)
+        except Exception as exc:
+            logger.exception("route_connection failed")
+            return _reply(
+                _fail("route_connection failed", f"{type(exc).__name__}: {exc}"), params, t0
+            )
+        if out.get("alreadyConnected"):
+            return _reply(out, params, t0)
+        if not out.get("success"):
+            if ripup_r and not out.get("refused") and not out.get("clearanceViolations"):
+                try:
+                    return _reply(self._route_with_ripup(ctx, net, p, out), params, t0)
+                except Exception as exc:
+                    logger.exception("route_connection rip-up failed")
+                    out["ripup"] = {"error": f"{type(exc).__name__}: {exc}"}
+            return _reply(out, params, t0)
+        plan = out["plan"]
+        if params.get("islandCheck", True):
+            self._island_warnings(ctx, net, plan, out["_opts"], out)
         if not dry:
-            opts = self._options(ctx, net, params)
             try:
-                self._write(net, plan, opts, locked)
+                self._write(net, plan, out["_opts"], locked)
             except Exception as exc:
-                return _fail("Writing the route failed; the board is unchanged", str(exc))
+                return _reply(
+                    _fail("Writing the route failed; the board is unchanged", str(exc)),
+                    params,
+                    t0,
+                )
         out["written"] = not dry
         out["dryRun"] = dry
         out["locked"] = locked
-        out["seconds"] = round(time.time() - t0, 3)
         out["message"] = (
             f"{'Planned' if dry else 'Routed'} {net} {out['from']} -> {out['to']}: "
             f"{out['lengthMm']} mm, {out['segments']} segments, {out['vias']} vias"
         )
+        return _reply(out, params, t0)
+
+    def _island_warnings(self, ctx, net, plan, opts, out) -> None:
+        try:
+            from utils.zone_islands import island_warnings
+
+            warns, unchecked = island_warnings(
+                self.board, ctx, net, plan, opts, deadline=opts.get("deadline")
+            )
+        except Exception as exc:
+            logger.debug("island check failed", exc_info=True)
+            out.setdefault("notes", []).append(f"pour island check failed: {exc}")
+            return
+        if warns:
+            out.setdefault("warnings", []).extend(warns)
+        if unchecked:
+            out.setdefault("notes", []).append(
+                "pour island check skipped for unfilled zones: " + ", ".join(unchecked[:5])
+            )
+
+    def _route_with_ripup(
+        self, ctx: Dict[str, Any], net: str, p: Dict[str, Any], failed: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """ripupRadius: rip up non-locked other-net copper near the ends, route, re-route."""
+        import pcbnew
+
+        board = self.board
+        radius = float(p["ripupRadius"])
+        dry = bool(p.get("dryRun", False))
+        locked = bool(p.get("locked", False))
+        protect = [str(x) for x in (p.get("ripupProtect") or [])]
+        ends = [failed["_a0"]] + ([failed["_b0"]] if failed.get("_b0") else [])
+        items = items_near(board, ends, radius, net, protect)
+        if not items:
+            failed["ripup"] = {
+                "radiusMm": radius,
+                "ripped": 0,
+                "note": "no unlocked other-net copper within the radius",
+            }
+            return failed
+        records = [record_item(board, pcbnew, it) for it in items]
+        ripped_nets = sorted({r["net"] for r in records})
+        self._delete(items)
+        added: List[Any] = []
+
+        def rollback() -> None:
+            self._delete(added)
+            restore_items(board, pcbnew, records)
+            try:
+                board.BuildConnectivity()
+            except Exception:
+                pass
+
+        info: Dict[str, Any] = {
+            "radiusMm": radius,
+            "ripped": len(records),
+            "rippedNets": ripped_nets,
+        }
+        try:
+            ctx2 = self._context()
+            out = self._route_one(ctx2, net, p)
+            if not out.get("success") or out.get("alreadyConnected"):
+                rollback()
+                info["restored"] = True
+                failed["ripup"] = info
+                if out.get("errorDetails"):
+                    failed["ripup"]["afterRipup"] = out["errorDetails"]
+                return failed
+            plan = out["plan"]
+            added += self._write(net, plan, out["_opts"], locked)
+            self._add_plan_shapes(ctx2, net, plan, out["_opts"])
+            reroute_keys = (
+                "layersAllowed",
+                "gridStep",
+                "refine",
+                "viaCost",
+                "avoidRegions",
+                "avoidPinEscapes",
+                "_deadline",
+            )
+            shared = {k: p[k] for k in reroute_keys if k in p}
+            per_net = {n: sum(1 for r in records if r["net"] == n) for n in ripped_nets}
+            rerouted = []
+            for rn in ripped_nets:
+                row: Dict[str, Any] = {"net": rn, "connections": 0}
+                for _ in range(per_net[rn] + 2):
+                    if time.time() > p["_deadline"]:
+                        row["success"] = False
+                        row["reason"] = "time limit reached (maxSeconds)"
+                        break
+                    r = self._route_one(ctx2, rn, dict(shared))
+                    if r.get("alreadyConnected"):
+                        row["success"] = True
+                        break
+                    if not r.get("success"):
+                        row["success"] = False
+                        row["reason"] = r.get("errorDetails") or r.get("message")
+                        break
+                    added += self._write(rn, r["plan"], r["_opts"], False)
+                    self._add_plan_shapes(ctx2, rn, r["plan"], r["_opts"])
+                    row["connections"] += 1
+                else:
+                    row["success"] = False
+                    row["reason"] = "still unconnected after several connections"
+                rerouted.append(row)
+            info["rerouted"] = rerouted
+            info["reroutedOk"] = sum(1 for r in rerouted if r.get("success"))
+            info["reroutedFailed"] = [r["net"] for r in rerouted if not r.get("success")]
+        except Exception:
+            rollback()
+            raise
+        out["ripup"] = info
+        if dry:
+            rollback()
+            info["dryRunRestored"] = True
+        out["written"] = not dry
+        out["dryRun"] = dry
+        out["locked"] = locked
+        failed_n = len(info["reroutedFailed"])
+        out["message"] = (
+            f"{'Planned' if dry else 'Routed'} {net} {out['from']} -> {out['to']} after ripping "
+            f"{len(records)} items of {len(ripped_nets)} nets within {radius} mm: "
+            f"{out['lengthMm']} mm, {out['vias']} vias; re-routed {info['reroutedOk']}/"
+            f"{len(ripped_nets)} nets"
+            + (
+                f" ({failed_n} left unrouted: {', '.join(info['reroutedFailed'][:5])})"
+                if failed_n
+                else ""
+            )
+        )
+        if failed_n:
+            out.setdefault("warnings", []).append(
+                f"{failed_n} ripped net(s) could not be re-routed: "
+                + ", ".join(info["reroutedFailed"][:10])
+            )
         return out
 
     def route_bus(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -758,9 +1519,26 @@ class RouterCommands:
             net = c.get("net") if isinstance(c, dict) else None
             if not net or self.board.FindNet(net) is None:
                 return _fail(f"connections[{i}]: unknown or missing net {net!r}")
-        mode = params.get("mode", "parallel")
-        if mode not in ("parallel", "sequential"):
-            return _fail("mode must be 'parallel' or 'sequential'")
+        mode = params.get("mode", "corridor" if params.get("corridor") else "parallel")
+        if mode not in ("parallel", "sequential", "corridor"):
+            return _fail("mode must be 'parallel', 'sequential' or 'corridor'")
+        if mode == "corridor":
+            try:
+                return route_corridor_bus(self, params)
+            except Exception as exc:
+                logger.exception("route_bus corridor failed")
+                return _fail("route_bus failed", f"{type(exc).__name__}: {exc}")
+        if params.get("layer") or params.get("layersAllowed") or params.get("preferLayer"):
+            # accept canonical and user layer names (In1.Cu / "In1.Cu.GND")
+            try:
+                aliases = self._layer_aliases()
+            except Exception:
+                aliases = {}
+            if aliases:
+                params = dict(params)
+                for key in ("layer", "preferLayer"):
+                    if params.get(key):
+                        params[key] = resolve_layer(aliases, params[key]) or params[key]
         if mode == "sequential":
             return self._route_bus_sequential(params, mode)
         for key in ("breakoutRadius", "legRoom", "timeBudget", "pitch"):
@@ -1118,3 +1896,77 @@ def _simplify(pts: List[Tuple[float, float, str]], width: float) -> _Plan:
         plan.tracks.append((a[2], (a[0], a[1]), (c[0], c[1]), width))
         plan.length += math.hypot(c[0] - a[0], c[1] - a[1])
     return plan
+
+
+def _apply_neck(plan: _Plan, neck: Dict[str, Any]) -> None:
+    """Narrow the parts of ``plan``'s tracks within ``withinMm`` of the neck points."""
+    pts = neck.get("points") or []
+    r = float(neck["withinMm"])
+    w_n = float(neck["width"])
+    out = []
+    narrowed = set()
+    for layer, a, b, w in plan.tracks:
+        ts = {0.0, 1.0}
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        qa = dx * dx + dy * dy
+        for px, py in pts:
+            if qa < 1e-12:
+                continue
+            fx, fy = a[0] - px, a[1] - py
+            qb = 2 * (fx * dx + fy * dy)
+            qc = fx * fx + fy * fy - r * r
+            disc = qb * qb - 4 * qa * qc
+            if disc <= 0:
+                continue
+            sq = math.sqrt(disc)
+            for t in ((-qb - sq) / (2 * qa), (-qb + sq) / (2 * qa)):
+                if 1e-6 < t < 1 - 1e-6:
+                    ts.add(t)
+        cuts = sorted(ts)
+        for t0, t1 in zip(cuts, cuts[1:]):
+            p0 = (round(a[0] + dx * t0, 4), round(a[1] + dy * t0, 4))
+            p1 = (round(a[0] + dx * t1, 4), round(a[1] + dy * t1, 4))
+            if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 1e-6:
+                continue
+            tm = (t0 + t1) / 2
+            mx, my = a[0] + dx * tm, a[1] + dy * tm
+            inside = any(math.hypot(mx - px, my - py) <= r for px, py in pts)
+            if inside:
+                narrowed.add(len(out))
+            out.append((layer, p0, p1, w_n if inside else w))
+    plan.tracks = out
+    plan.neck_tracks = narrowed
+    plan.neck_clearance = neck.get("clearance")
+
+
+def _board_path(board: Any) -> Optional[str]:
+    try:
+        path = board.GetFileName()
+    except Exception:
+        return None
+    return str(path) if path else None
+
+
+def _max_seconds(params: Dict[str, Any]) -> float:
+    val = params.get("maxSeconds")
+    if val is None:
+        return DEFAULT_MAX_SECONDS
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+        raise ValueError("maxSeconds must be a positive number of seconds")
+    return min(float(val), MAX_MAX_SECONDS)
+
+
+def _reply(out: Dict[str, Any], params: Dict[str, Any], t0: float) -> Dict[str, Any]:
+    """Summary-first reply: lean keys by default, path/stats/options with detail="full"."""
+    full = str(params.get("detail", "")).lower() in ("full", "all")
+    out["seconds"] = round(time.time() - t0, 3)
+    if full:
+        return {k: v for k, v in out.items() if not k.startswith("_") and k != "plan"}
+    res = {k: out[k] for k in LEAN_KEYS if k in out}
+    if "clearanceViolations" in res:
+        res["clearanceViolationCount"] = len(res["clearanceViolations"])
+        res["clearanceViolations"] = res["clearanceViolations"][:3]
+    rip = res.get("ripup")
+    if isinstance(rip, dict) and len(rip.get("rerouted") or []) > 10:
+        res["ripup"] = dict(rip, rerouted=rip["rerouted"][:10], reroutedTruncated=True)
+    return res

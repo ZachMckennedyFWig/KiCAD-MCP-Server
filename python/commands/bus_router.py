@@ -387,12 +387,19 @@ def _pad_outward(ep: Dict[str, Any]) -> Optional[Point]:
         return None
 
 
-def _shapes_of(net: str, plan: Any, via_size: float, cu: Sequence[str]) -> List[cg.Shape]:
+def _shapes_of(
+    net: str, plan: Any, via_size: float, cu: Sequence[str], clr: Optional[float] = None
+) -> List[cg.Shape]:
+    """Obstacle shapes of a member's plan; ``clr`` overrides the member-to-member clearance
+    (``memberClearance``, e.g. a differential pair's gap)."""
     out = []
     for layer, a, b, w in plan.tracks:
         out.append(cg.Shape("capsule", (a[0], a[1], b[0], b[1], w / 2), [layer], net, "track"))
     for x, y in plan.vias:
         out.append(cg.Shape("circle", (x, y, via_size / 2), cu, net, "via"))
+    if clr:
+        for sh in out:
+            sh.extra_clearance = clr
     return out
 
 
@@ -461,6 +468,9 @@ class BundlePlanner:
         self.deadline = time.time() + 60.0
         self.guide_failure = "no corridor"
         self.pitch = 0.0
+        # member-to-member clearance override (a differential pair's gap)
+        mc = params.get("memberClearance")
+        self.member_clr: Optional[float] = float(mc) if mc else None
 
     # ----------------------------------------------------------- members
     def _members(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -801,7 +811,7 @@ class BundlePlanner:
         w_max = max(m["opts"]["width"] for m in members)
         clr_override = base["clearance"]
         mutual = 0.0
-        for i in range(n):
+        for i in range(n if self.member_clr is None else 0):
             for j in range(i + 1, n):
                 mutual = max(
                     mutual,
@@ -811,6 +821,8 @@ class BundlePlanner:
                         else rules.clearance(members[i]["net"], members[j]["net"])
                     ),
                 )
+        if self.member_clr is not None:
+            mutual = self.member_clr
         min_pitch = w_max + mutual
         pitch = params.get("pitch")
         if pitch is None:
@@ -935,7 +947,11 @@ class BundlePlanner:
                 for mj in order
                 if mj != mi
                 for s in _shapes_of(
-                    members[mj]["net"], trunk_plans[mj], members[mj]["opts"]["viaSize"], cu
+                    members[mj]["net"],
+                    trunk_plans[mj],
+                    members[mj]["opts"]["viaSize"],
+                    cu,
+                    self.member_clr,
                 )
             ]
             bad = rc._check(ctx, m["net"], trunk_plans[mi], m["opts"], others)
@@ -964,7 +980,11 @@ class BundlePlanner:
                 for mj in order
                 if mj != mi
                 for s in _shapes_of(
-                    members[mj]["net"], full[mj], members[mj]["opts"]["viaSize"], cu
+                    members[mj]["net"],
+                    full[mj],
+                    members[mj]["opts"]["viaSize"],
+                    cu,
+                    self.member_clr,
                 )
             ]
             bad = rc._check(ctx, m["net"], full[mi], m["opts"], others)
@@ -1106,14 +1126,17 @@ class BundlePlanner:
             if mj == mi:
                 continue
             vs = members[mj]["opts"]["viaSize"]
-            extra += _shapes_of(members[mj]["net"], trunk_plans[mj], vs, cu)
+            extra += _shapes_of(members[mj]["net"], trunk_plans[mj], vs, cu, self.member_clr)
             for lg in legs[mj]:
                 if lg is not None:
-                    extra += _shapes_of(members[mj]["net"], lg, vs, cu)
+                    extra += _shapes_of(members[mj]["net"], lg, vs, cu, self.member_clr)
             if legs[mj][side] is None:
                 # reserve the straight approach lane behind the other members'
                 # trunk ends so a leg never cuts across a neighbour's way in
-                extra.append(_lane(members[mj]["net"], trunk_plans[mj], side, lane))
+                ln = _lane(members[mj]["net"], trunk_plans[mj], side, lane)
+                if self.member_clr:
+                    ln.extra_clearance = self.member_clr
+                extra.append(ln)
         lp = dict(m["params"])
         lp.pop("preferLayer", None)
         lp.pop("otherLayerCost", None)

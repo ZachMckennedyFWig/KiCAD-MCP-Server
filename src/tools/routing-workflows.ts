@@ -89,6 +89,79 @@ const routeParams = {
   dryRun: z.boolean().optional().describe("Plan and check only; write nothing"),
 };
 
+const routeConnectionExtras = {
+  maxSeconds: z
+    .number()
+    .positive()
+    .optional()
+    .describe(
+      "Hard time limit in seconds for the whole call, checked inside the search (default 60, max 1500); on the limit the reply carries diagnostics",
+    ),
+  boardFallback: z
+    .boolean()
+    .optional()
+    .describe(
+      "Search the whole board when the local window has no path (default: true unless searchMargin is given)",
+    ),
+  prefer: z
+    .string()
+    .optional()
+    .describe(
+      "Which missing connection when from/to are omitted: 'easiest' (closest pair, default), 'hardest' (most crowded pad first) or a pad 'REF.PAD'",
+    ),
+  ripupRadius: z
+    .number()
+    .optional()
+    .describe(
+      "If no path is found, rip up unlocked other-net tracks/vias within this many mm of the ends, route, then re-route the ripped nets (reported per net); everything is restored if the route still fails",
+    ),
+  ripupProtect: z
+    .array(z.string())
+    .optional()
+    .describe("Net name prefixes never ripped up (e.g. ['SATA_', 'USB_'])"),
+  neckDown: z
+    .union([
+      z.object({
+        width: z.number().describe("Narrow track width in mm near the end pads"),
+        withinMm: z
+          .number()
+          .optional()
+          .describe("Distance from the end pads where the narrow width applies (default 1)"),
+        clearance: z.number().optional().describe("Clearance in mm inside the neck-down zone"),
+        mode: z
+          .enum(["auto", "always"])
+          .optional()
+          .describe("'auto' (default): only when the full width finds no path; 'always'"),
+      }),
+      z.literal(false),
+    ])
+    .optional()
+    .describe(
+      "Neck down near the end pads (fine-pitch pins). Default: the project's neckDown setting for the net class (<project>.kicad_mcp.json); false disables",
+    ),
+  maxLengthFactor: z
+    .number()
+    .positive()
+    .optional()
+    .describe(
+      "Refuse a route longer than this x the straight-line distance (default: none; net tags keepShort = 2, switching = 1.5; without a limit absurd detours only produce a warning)",
+    ),
+  avoidPinEscapes: z
+    .boolean()
+    .optional()
+    .describe(
+      "Make the escape corridor in front of every unrouted pad of multi-pin footprints expensive, so routes do not wall in neighbouring pins (default true)",
+    ),
+  islandCheck: z
+    .boolean()
+    .optional()
+    .describe("Warn when the route cuts another net's filled pour into islands (default true)"),
+  detail: z
+    .enum(["summary", "full"])
+    .optional()
+    .describe("'full' adds path, per-attempt stats and options to the reply"),
+};
+
 export function registerRoutingWorkflowTools(server: McpServer, callKicadScript: Function) {
   server.tool(
     "fanout_to_planes",
@@ -162,19 +235,30 @@ export function registerRoutingWorkflowTools(server: McpServer, callKicadScript:
 
   server.tool(
     "route_connection",
-    "Route one connection of a net with a grid A* router (R3): 45-degree moves on the allowed copper layers, layer changes through vias, obstacles = other-net pads/tracks/vias inflated by clearance + half width, rule areas that forbid tracks/vias, the board edge, and avoidRegions. Same-net copper is free, so the route may start/end anywhere on the copper already connected to each end. from/to are {ref,pad} or {x,y,layer}; omit both to route the closest connection KiCad reports as missing on the net. The path is re-checked with exact geometry before writing. Typical time: well under a second for an open 40 mm route, a few seconds when a fine-pitch pin needs the refined grid. Units mm. Returns {net, from, to, lengthMm, segments, vias, layersUsed, path:[{x,y,layer}], written, stats} or alreadyConnected:true. Nothing is written with dryRun; the board is unchanged on failure.",
+    "Route one connection of a net with a grid A* router (R3): 45-degree moves on the allowed copper layers, layer changes through vias, obstacles = other-net pads/tracks/vias inflated by clearance + half width, rule areas that forbid tracks/vias, the board edge, and avoidRegions. Same-net copper is free, so the route may start/end anywhere on the copper already connected to each end. from/to are {ref,pad} or {x,y,layer}; to:{plane:'In1.Cu'} routes from the pad to the nearest spot where a via lands inside the net's zone on that layer and places the via. Omit from/to to route a missing connection of the net (prefer: 'easiest' = closest pair (default), 'hardest' = the most crowded pad, or 'U7.44'). Layer names may be canonical (In1.Cu) or the board's own (In1.Cu.GND). Hard time limit maxSeconds (default 60); searchMargin is a hard bound when given. Unrouted pads' escape corridors are avoided (avoidPinEscapes). A neck-down width near the pads comes from neckDown or the project's neckDown setting for the net class. The path is re-checked with exact geometry before writing; maxLengthFactor and the net tags keepShort / switching (project netTags) refuse absurd detours. ripupRadius rips up unlocked other-net copper near a boxed-in end, routes, then re-routes the ripped nets. Units mm. Default reply: {success, net, from, to, lengthMm, segments, vias, layersUsed, written, warnings?, neckDown?, planeVia?, ripup?}; on failure {errorDetails, diagnostics:{closest, blockers:{byNet, byRef, nearStart, nearGoal}, timedOut?}}; detail:'full' adds path, stats and options. Nothing is written with dryRun; the board is unchanged on failure.",
     {
       net: z.string().describe("Net name"),
       from: endpoint.optional(),
-      to: endpoint.optional(),
+      to: endpoint
+        .extend({
+          plane: z
+            .string()
+            .optional()
+            .describe(
+              "Route to the net's plane on this layer instead: the path ends in a via inside the net's zone there",
+            ),
+        })
+        .optional()
+        .describe("Either {ref, pad}, {x, y, layer?} (mm) or {plane: layer}"),
       ...routeParams,
+      ...routeConnectionExtras,
     },
     async (args: any) => formatKicadResult(await callKicadScript("route_connection", args)),
   );
 
   server.tool(
     "route_bus",
-    "Route several connections as a bus (e.g. an I2S/MCLK bundle). mode 'parallel' (default) routes a true parallel bundle: one guide corridor wide enough for every member is found with the A* router (on `layer`; layer changes only with allowVias and pitch >= via + clearance), each member's trunk is the guide offset by its lane x pitch with miter joins (octilinear, spacing = pitch measured perpendicular; outer traces are longer on bends), members are ordered across the bundle by their start pads (or `order`), and short A* fan-in/fan-out legs join the pads to the trunk ends. Everything is re-checked with exact clearance before an all-or-nothing write. If no corridor/legs/clearance work it falls back to mode 'sequential' and says why (modeUsed, fallbackReason). mode 'sequential' routes the connections one after another, later ones treating earlier ones as obstacles with mutual clearance pitch - width (no parallel geometry). Typical time: 1-5 s for 3-4 nets over 40 mm on a dense 4-layer board. Units mm. Returns {modeUsed, fallbackReason?, results:[per member: net, from, to, offsetMm, lengthMm, trunkLengthMm, legLengthsMm, segments, vias], lengths, lengthSpreadMm, segments, vias, order, pitch, layer, guide, parallelism:[{nets, trunkAtPitch, routeAtPitch}], notes, written}.",
+    "Route several connections as a bus (e.g. an I2S/MCLK bundle). mode 'parallel' (default) routes a true parallel bundle: one guide corridor wide enough for every member is found with the A* router (on `layer`; layer changes only with allowVias and pitch >= via + clearance), each member's trunk is the guide offset by its lane x pitch with miter joins (octilinear, spacing = pitch measured perpendicular; outer traces are longer on bends), members are ordered across the bundle by their start pads (or `order`), and short A* fan-in/fan-out legs join the pads to the trunk ends. Everything is re-checked with exact clearance before an all-or-nothing write. If no corridor/legs/clearance work it falls back to mode 'sequential' and says why (modeUsed, fallbackReason). mode 'sequential' routes the connections one after another, later ones treating earlier ones as obstacles with mutual clearance pitch - width (no parallel geometry). mode 'corridor' (matrix/display buses): every net gets a lane inside the corridor band, each pin drops onto its lane with a stub on stubLayer (+ a via when the trunk layer differs), and the trunk runs along the lane on layer; checked exactly and written all-or-nothing. Typical time: 1-5 s for 3-4 nets over 40 mm on a dense 4-layer board. Units mm. Returns {modeUsed, fallbackReason?, results:[per member: net, from, to, offsetMm, lengthMm, trunkLengthMm, legLengthsMm, segments, vias], lengths, lengthSpreadMm, segments, vias, order, pitch, layer, guide, parallelism:[{nets, trunkAtPitch, routeAtPitch}], notes, written}.",
     {
       connections: z
         .array(
@@ -183,6 +267,12 @@ export function registerRoutingWorkflowTools(server: McpServer, callKicadScript:
             from: endpoint.optional(),
             to: endpoint.optional(),
             width: z.number().optional(),
+            pins: z
+              .array(endpoint)
+              .optional()
+              .describe(
+                "Corridor mode: pins ({ref, pad}) of this net to tie into its lane (default: every pad of the net along the corridor)",
+              ),
           }),
         )
         .describe(
@@ -195,9 +285,22 @@ export function registerRoutingWorkflowTools(server: McpServer, callKicadScript:
           "Centre-to-centre spacing between bus members in mm (parallel default: width + clearance rounded up to 0.05; raised to that minimum if smaller)",
         ),
       mode: z
-        .enum(["parallel", "sequential"])
+        .enum(["parallel", "sequential", "corridor"])
         .optional()
-        .describe("'parallel' (default): side-by-side bundle; 'sequential': one after another"),
+        .describe(
+          "'parallel' (default): side-by-side bundle; 'sequential': one after another; 'corridor' (default when corridor is given): lanes inside a corridor band, a stub (+ via) per pin",
+        ),
+      corridor: region
+        .optional()
+        .describe(
+          "Corridor mode: the band the bus runs in (rectangle or polygon, mm). Lanes run along its long axis, pitch apart, centred",
+        ),
+      stubLayer: z
+        .string()
+        .optional()
+        .describe(
+          "Corridor mode: layer of the pin-to-lane stubs (default: layer); a via joins stub and trunk when it differs",
+        ),
       order: z
         .array(z.string())
         .optional()
@@ -320,5 +423,99 @@ export function registerRoutingWorkflowTools(server: McpServer, callKicadScript:
       dryRun: z.boolean().optional().describe("Plan and check only; write nothing"),
     },
     async (args: any) => formatKicadResult(await callKicadScript("tune_length", args)),
+  );
+
+  server.tool(
+    "route_nets",
+    "Route a set of nets together with negotiated congestion (PathFinder rip-up and reroute on the A* grid of route_connection): every net is routed as a tree over its unconnected copper clusters; existing copper is a hard obstacle, the other nets' new routes are soft (a present-congestion cost that grows each iteration plus a history cost on cells that keep colliding), and every iteration reroutes every net so later nets push earlier ones. Stops when no routes collide, after `patience` iterations without improvement, after `iterations`, or at maxSeconds. The best iteration is re-checked with the exact clearance check against the board and written (nets that still collide or fail are reported, not written). async:true runs the search as a Python job (job_status, then job_apply writes the result). Units mm. Returns {statusCounts:{routed,partial,rejected,failed}, bestIteration, stopReason, iterations:[{iteration, cleanNets, connectionsFound, connectionsMissing, collisions, lengthMm}], nets:[{net, status, connections, found, lengthMm, vias, reason?}], written}.",
+    {
+      nets: z.array(z.string()).describe("Nets to route together (their missing connections)"),
+      iterations: z
+        .number()
+        .int()
+        .optional()
+        .describe("Most negotiation iterations (default 8, max 50)"),
+      patience: z
+        .number()
+        .int()
+        .optional()
+        .describe("Stop after this many iterations without a better result (default 4)"),
+      maxSeconds: z
+        .number()
+        .positive()
+        .optional()
+        .describe("Hard time limit for the search in seconds (default 120, max 1500)"),
+      async: z
+        .boolean()
+        .optional()
+        .describe(
+          "Run the search as a background job: the reply is {jobId}; poll job_status, then call job_apply to write the best result",
+        ),
+      width: routeParams.width,
+      via: routeParams.via,
+      clearance: routeParams.clearance,
+      layersAllowed: routeParams.layersAllowed,
+      avoidRegions: routeParams.avoidRegions,
+      preferLayer: routeParams.preferLayer,
+      otherLayerCost: routeParams.otherLayerCost,
+      viaCost: routeParams.viaCost,
+      gridStep: routeParams.gridStep,
+      searchMargin: z
+        .number()
+        .optional()
+        .describe("Search window margin around each net's copper in mm (default 8)"),
+      locked: routeParams.locked,
+      dryRun: routeParams.dryRun,
+      limit: z.number().optional().describe("Max nets/iterations listed (default 10)"),
+      detail: z.enum(["summary", "full"]).optional().describe("'full' lists every net"),
+    },
+    async (args: any) => formatKicadResult(await callKicadScript("route_nets", args)),
+  );
+
+  const pairEnd = z
+    .object({
+      positive: endpoint.describe("Pad of the positive net, {ref, pad}"),
+      negative: endpoint.describe("Pad of the negative net, {ref, pad}"),
+    })
+    .describe("The two pads of the pair at one end");
+
+  server.tool(
+    "route_diff_pair",
+    "Route a differential pair as one coupled object between pad pairs (A*): one centreline is routed with the obstacle inflation widened to the whole pair, P and N are offset from it at +-(gap + width)/2 with miter joins (fixed edge-to-edge gap), short A* legs join each pad to its trace, and the result is checked exactly (P-to-N clearance = gap) before an all-or-nothing write. If P and N swap sides between the ends the legs must cross: pass allowCrossingVia. Width/gap default to the net class (or are solved for targetImpedance from the stackup). Omit from/to to route each net's missing connection. For two straight parallel segments between given points use route_differential_pair. Units mm. Returns {positive:{net,from,to,lengthMm,vias}, negative:{...}, skewMm, widthMm, gapMm, layer, coupledFraction, impedance?, notes?, written}.",
+    {
+      positiveNet: z.string().describe("Positive net, e.g. USB_DP"),
+      negativeNet: z.string().describe("Negative net, e.g. USB_DN"),
+      from: pairEnd.optional(),
+      to: pairEnd.optional(),
+      layer: z
+        .string()
+        .optional()
+        .describe("Layer of the coupled section (default: first copper layer)"),
+      width: z.number().optional().describe("Trace width in mm (default: net class)"),
+      gap: z
+        .number()
+        .optional()
+        .describe("Edge-to-edge gap in mm (default: net class diff-pair gap, else 0.2)"),
+      targetImpedance: z
+        .number()
+        .positive()
+        .optional()
+        .describe("Differential impedance target in ohms; solves the missing width or gap"),
+      allowCrossingVia: z
+        .boolean()
+        .optional()
+        .describe("Let the fan-in/out legs use vias, e.g. to swap polarity (default false)"),
+      maxSeconds: z.number().positive().optional().describe("Time budget in seconds (default 60)"),
+      clearance: routeParams.clearance,
+      layersAllowed: routeParams.layersAllowed,
+      avoidRegions: routeParams.avoidRegions,
+      viaCost: routeParams.viaCost,
+      gridStep: routeParams.gridStep,
+      via: routeParams.via,
+      locked: routeParams.locked,
+      dryRun: routeParams.dryRun,
+      detail: z.enum(["summary", "full"]).optional().describe("'full' adds the paths"),
+    },
+    async (args: any) => formatKicadResult(await callKicadScript("route_diff_pair", args)),
   );
 }

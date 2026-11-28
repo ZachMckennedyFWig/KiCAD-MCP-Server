@@ -416,6 +416,8 @@ _NOT_SCHEMATIC_WRITERS = {
             "route_connection",
             "route_bus",
             "tune_length",
+            "route_nets",
+            "route_diff_pair",
             "job_apply",
             "job_cancel",
             # board-repair.ts

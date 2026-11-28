@@ -357,7 +357,15 @@ export const toolCategories: ToolCategory[] = [
     name: "routing_workflows",
     description:
       "Routing workflows: plane fan-out (stub + via per plane pad), grid A* single-connection and bus router, length report, serpentine length tuning",
-    tools: ["fanout_to_planes", "route_connection", "route_bus", "length_match", "tune_length"],
+    tools: [
+      "fanout_to_planes",
+      "route_connection",
+      "route_bus",
+      "length_match",
+      "tune_length",
+      "route_nets",
+      "route_diff_pair",
+    ],
   },
   {
     name: "placement",

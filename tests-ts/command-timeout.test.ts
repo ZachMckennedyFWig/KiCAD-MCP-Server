@@ -154,6 +154,22 @@ describe("per-tool timeouts (MCP_ISSUES #4 / #5m)", () => {
     );
   });
 
+  it("gives the A* routers their maxSeconds plus overhead, never less than MEDIUM", () => {
+    // Default maxSeconds 60 (route_connection / route_diff_pair) and 120 (route_nets).
+    expect(computeCommandTimeout("route_connection", {}, env)).toBe(MEDIUM_COMMAND_TIMEOUT_MS);
+    expect(computeCommandTimeout("route_connection", { maxSeconds: 300 }, env)).toBe(
+      300 * 1000 + SCRIPT_OVERHEAD_MS,
+    );
+    expect(computeCommandTimeout("route_diff_pair", { maxSeconds: 5 }, env)).toBe(
+      MEDIUM_COMMAND_TIMEOUT_MS,
+    );
+    expect(computeCommandTimeout("route_nets", {}, env)).toBe(120 * 1000 + SCRIPT_OVERHEAD_MS);
+    // Python clamps maxSeconds to 1500 s, and so does the bridge.
+    expect(computeCommandTimeout("route_nets", { maxSeconds: 99999 }, env)).toBe(
+      1500 * 1000 + SCRIPT_OVERHEAD_MS,
+    );
+  });
+
   it("extends GUI waits by their own seconds parameters", () => {
     // kicad_run_drc waits 15 s + 60 s by default: more than the old 30 s cap.
     expect(computeCommandTimeout("kicad_run_drc", {}, env)).toBeGreaterThanOrEqual(

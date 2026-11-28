@@ -242,6 +242,12 @@ export const FAB_PACKAGE_TIMEOUT_MS = 1_800_000;
 /** Process start, board load and save around a `run_pcbnew_script` body. */
 export const SCRIPT_OVERHEAD_MS = 60_000;
 
+/** Default `maxSeconds` of route_connection / route_diff_pair (python/commands/astar_router.py). */
+export const ASTAR_DEFAULT_MAX_SECONDS = 60;
+
+/** Default `maxSeconds` of route_nets (python/commands/route_nets.py). */
+export const ROUTE_NETS_DEFAULT_MAX_SECONDS = 120;
+
 type Env = Record<string, string | undefined>;
 
 /**
@@ -332,6 +338,19 @@ function policyTimeout(command: string, params: unknown, env: Env): number {
     !p.drcReport
   ) {
     return CHECK_COMMAND_TIMEOUT_MS;
+  }
+  // Grid A* routers with a hard `maxSeconds` checked inside the search (Python
+  // clamps it to 1500 s). The bridge waits maxSeconds plus the overhead for the
+  // board snapshot, the write and the auto-save, so the worker is never left
+  // running after the caller was answered with a timeout.
+  if (command === "route_connection" || command === "route_diff_pair") {
+    const sec = Math.min(toPositiveNumber(p.maxSeconds) ?? ASTAR_DEFAULT_MAX_SECONDS, 1500);
+    return Math.max(sec * 1000 + SCRIPT_OVERHEAD_MS, MEDIUM_COMMAND_TIMEOUT_MS);
+  }
+  if (command === "route_nets") {
+    // async:true returns a jobId at once; the synchronous search stops at maxSeconds.
+    const sec = Math.min(toPositiveNumber(p.maxSeconds) ?? ROUTE_NETS_DEFAULT_MAX_SECONDS, 1500);
+    return Math.max(sec * 1000 + SCRIPT_OVERHEAD_MS, MEDIUM_COMMAND_TIMEOUT_MS);
   }
 
   // Board edits with `drcDelta` save and run a full DRC (two when the last
