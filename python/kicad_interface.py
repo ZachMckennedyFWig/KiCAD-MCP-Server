@@ -458,6 +458,7 @@ try:
     from commands.net_copper import NetCopperCommands
     from commands.parts_routes import parts_routes
     from commands.pcb_import import PcbImportCommands
+    from commands.placement_routes import placement_routes
     from commands.project import ProjectCommands
     from commands.routing import RoutingCommands
     from commands.routing_workflows import routing_workflow_routes
@@ -975,6 +976,8 @@ class KiCADInterface(SchematicHandlersMixin):
                 save_board=self._auto_save_board,
                 run_drc=self.design_rule_commands.run_drc,
             ),
+            # Placement, DRC exclusions and panels (commands/placement_routes.py)
+            **placement_routes(lambda: self.board),
             # Eagle import commands
             "import_eagle_project": self.eagle_commands.import_eagle_project,
             # Finishing tools and reference-layout transplant (MCP_ISSUES F1, F2,
@@ -1676,6 +1679,10 @@ class KiCADInterface(SchematicHandlersMixin):
         "drop_plane_vias",
         "merge_close_vias",
         "merge_routes",
+        # placement (commands/placement_routes.py); dryRun / _skipAutoSave when unchanged
+        "transform_group",
+        "place_supporting_parts",
+        "resolve_overlaps",
     }
 
     # Commands that write a .kicad_sch file. They are refused while the target

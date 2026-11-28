@@ -35,6 +35,7 @@ import { registerUITools } from "./tools/ui.js";
 import { registerFreeroutingTools } from "./tools/freerouting.js";
 import { registerRoutingWorkflowTools } from "./tools/routing-workflows.js";
 import { registerBoardRepairTools } from "./tools/board-repair.js";
+import { registerPlacementTools } from "./tools/board-placement.js";
 import { registerJobTools } from "./tools/jobs.js";
 import { registerEagleTools } from "./tools/eagle.js";
 import { registerPcbImportTools } from "./tools/pcb-import.js";
@@ -552,6 +553,7 @@ export class KiCADMcpServer {
     registerFreeroutingTools(server, this.callKicadScript.bind(this));
     registerRoutingWorkflowTools(server, this.callKicadScript.bind(this));
     registerBoardRepairTools(server, this.callKicadScript.bind(this));
+    registerPlacementTools(server, this.callKicadScript.bind(this));
     registerJobTools(server, this.callKicadScript.bind(this), this.backgroundCalls);
     registerEagleTools(server, this.callKicadScript.bind(this));
     registerPcbImportTools(server, this.callKicadScript.bind(this));

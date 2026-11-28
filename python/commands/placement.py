@@ -1,0 +1,1335 @@
+"""Placement tools (BC_Player wishlist #5, #8 and the Placement section).
+
+* ``transform_group``         -- rotate/move footprints together with their fan-out copper
+* ``place_supporting_parts``  -- put passives next to the IC pin they serve
+* ``resolve_overlaps``        -- push overlapping parts to the nearest free spot
+* ``check_support_proximity`` -- decaps / charge-pump caps / support parts too far away
+* ``find_free_space``         -- nearest W x H spot clear of courtyards
+* ``footprint_orientation``   -- which way a connector's mouth / actuator faces
+* ``check_mechanical``        -- edge-distance rules and intentional overhangs
+
+The bulk tools end with a support-proximity audit, so a part pushed away from its IC
+shows up in the same reply. Every list in a reply is summary-first (counts plus the
+first ``limit`` items; ``detail: "full"`` for everything).
+"""
+
+import fnmatch
+import logging
+import math
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import pcbnew
+from commands import placement_board as pb
+from commands import placement_geom as pg
+from utils import mcp_project_settings
+from utils import poly2d as g
+from utils.summarize import group_counts, resolve_limit, summarize_items
+
+logger = logging.getLogger("kicad_interface")
+
+DEFAULT_DECAP_MM = 4.0
+EDGES = ("left", "right", "top", "bottom", "nearest")
+
+
+def _fail(message: str, details: Any = None) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"success": False, "message": message}
+    if details is not None:
+        out["errorDetails"] = details
+    return out
+
+
+def _r(v: float, n: int = 3) -> float:
+    return round(float(v), n)
+
+
+def _num(params: Dict[str, Any], key: str, default: Optional[float]) -> Optional[float]:
+    v = params.get(key)
+    if v is None:
+        return default
+    return float(v)
+
+
+def match_refs(patterns: Any, refs: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """``["U1", "C1*"]`` (fnmatch wildcards) -> (matched refs in board order, unmatched patterns)."""
+    if isinstance(patterns, str):
+        patterns = [p.strip() for p in patterns.split(",") if p.strip()]
+    out, missing = [], []
+    seen = set()
+    for pat in patterns or []:
+        pat = str(pat)
+        hits = (
+            [r for r in refs if fnmatch.fnmatchcase(r, pat)]
+            if any(c in pat for c in "*?[")
+            else ([pat] if pat in refs else [])
+        )
+        if not hits:
+            missing.append(pat)
+        for r in hits:
+            if r not in seen:
+                seen.add(r)
+                out.append(r)
+    return out, missing
+
+
+def parse_region(value: Any) -> Optional[g.Polygon]:
+    return None if value is None else g.parse_polygon(value)
+
+
+def mechanical_rules(board_file: str) -> List[Dict[str, Any]]:
+    data = mcp_project_settings.load(board_file).get("mechanical") or {}
+    rules = data.get("rules") if isinstance(data, dict) else data
+    return rules if isinstance(rules, list) else []
+
+
+def overhang_allowed(board_file: str, refs: Sequence[str]) -> set:
+    """Refs that the project's ``mechanical`` rules allow to overhang the board edge."""
+    out: set = set()
+    for rule in mechanical_rules(board_file):
+        if isinstance(rule, dict) and rule.get("allowOverhang"):
+            out |= set(match_refs(rule.get("refs"), refs)[0])
+    return out
+
+
+def overhang(shape: pg.Shape, outlines: List[g.Polygon]) -> float:
+    """How far a courtyard sticks out of the board (0 when inside)."""
+    if not outlines or shape.inside(outlines):
+        return 0.0
+    rays = [pg.edge_distance_toward(shape.bbox, d, outlines) for d in pg.DIR_VECTORS]
+    return max([1e-3] + [-v for v in rays if v is not None])
+
+
+class CopperIndex:
+    """Other-net copper (tracks, vias, pads) a moved part's pads must not land on."""
+
+    def __init__(self, board: Any, parts: Sequence[Dict[str, Any]], clearance: float):
+        self.clearance = clearance
+        self.items: List[Tuple] = []
+        self.index = pg.SpatialIndex(cell=2.0)
+        for it in pb.copper_items(board):
+            geo = ("via", it["a"], it["width"] / 2) if it["kind"] == "via" else (
+                "seg", it["a"], it["b"], it["width"] / 2)  # fmt: skip
+            self._add(it["net"], None, geo, pb.item_bbox(it))
+        for p in parts:
+            for pad in p["pads"]:
+                if pad["net"]:
+                    self._add(pad["net"], p["ref"], ("rect", pad["bbox"]), pad["bbox"])
+
+    def _add(self, net, owner, geo, box) -> None:
+        self.index.add(len(self.items), pg.Shape.rect(*box))
+        self.items.append((net, owner, geo, box))
+
+    def conflicts(self, part: Dict[str, Any], dx: float, dy: float) -> set:
+        """Ids of other-net copper items the part's pads would touch (within clearance)."""
+        c = self.clearance
+        out: set = set()
+        for pad in part["pads"]:
+            b = pad["bbox"]
+            box = (b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy)
+            poly = g.rect_polygon(*box)
+            for k in self.index.query(box, c + 0.5):
+                net, owner, geo, ibox = self.items[k]
+                if owner == part["ref"] or (net and net == pad["net"]):
+                    continue
+                if not g.bbox_overlap(box, ibox, c):
+                    continue
+                if geo[0] == "rect":
+                    hit = g.bbox_overlap(box, geo[1], c - 1e-6)
+                elif geo[0] == "via":
+                    px = min(max(geo[1][0], box[0]), box[2])
+                    py = min(max(geo[1][1], box[1]), box[3])
+                    hit = math.hypot(px - geo[1][0], py - geo[1][1]) < geo[2] + c
+                else:
+                    hit = g.segment_touches_polygon(geo[1], geo[2], poly, geo[3] + c - 1e-6)
+                if hit:
+                    out.add(k)
+        return out
+
+
+class PlacementCommands:
+    def __init__(self, board_provider: Callable[[], Any]):
+        self._board = board_provider
+
+    # ------------------------------------------------------------ helpers
+
+    @property
+    def board(self) -> Any:
+        return self._board()
+
+    def _no_board(self) -> Optional[Dict[str, Any]]:
+        if not self.board:
+            return _fail("No board is loaded", "Open a board first (open_project / open_board)")
+        return None
+
+    def _area(
+        self, params: Dict[str, Any], key: str = "zone"
+    ) -> Tuple[Optional[List[g.Polygon]], Optional[str]]:
+        """A zone polygon/box from params, else the board outline (outer contours)."""
+        if params.get(key) is not None:
+            try:
+                return [g.parse_polygon(params[key])], None
+            except ValueError as exc:
+                return None, f"{key}: {exc}"
+        outlines = [o for o, _ in pb.outline(self.board)]
+        return (outlines or None), None
+
+    @staticmethod
+    def _index(parts: Sequence[Dict[str, Any]], side: Optional[str] = None) -> pg.SpatialIndex:
+        idx = pg.SpatialIndex()
+        for p in parts:
+            shape = pb.side_shapes(p).get(side or p["side"])
+            if shape is not None:
+                idx.add(p["ref"], shape)
+        return idx
+
+    @staticmethod
+    def _audit_opts(params: Dict[str, Any]) -> Dict[str, Any]:
+        opts: Dict[str, Any] = {}
+        if params.get("icPrefixes"):
+            opts["ic_prefixes"] = tuple(params["icPrefixes"])
+        if params.get("supportPrefixes"):
+            opts["support_prefixes"] = tuple(params["supportPrefixes"])
+        if params.get("groundNets"):
+            opts["ground_nets"] = tuple(params["groundNets"])
+        return opts
+
+    def _audit(
+        self,
+        params: Dict[str, Any],
+        parts: Sequence[Dict[str, Any]],
+        refs: Optional[Sequence[str]] = None,
+        limit: Optional[int] = 10,
+    ) -> Dict[str, Any]:
+        max_decap = _num(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
+        max_local = _num(params, "maxSupportDistanceMm", None)
+        kinds = params.get("kinds") or ("decoupling", "flying")
+        res = pg.audit_support(parts, max_decap, max_local, refs, kinds, **self._audit_opts(params))
+        far = res["tooFar"]
+        out = {
+            "checked": len(res["checked"]),
+            "maxDecapDistanceMm": max_decap,
+            "maxSupportDistanceMm": max_local if max_local is not None else 2 * max_decap,
+            "tooFarByIc": group_counts(far, lambda m: m["ic"]),
+        }
+        out.update(summarize_items(far, limit, "tooFar"))
+        return out
+
+    @staticmethod
+    def _dangling_ends(board: Any, old_pads: List[Tuple[str, float, float]]) -> int:
+        """Track ends still sitting where a moved part's pads used to be."""
+        if not old_pads:
+            return 0
+        by_net: Dict[str, List[Tuple[float, float]]] = {}
+        for net, x, y in old_pads:
+            if net:
+                by_net.setdefault(net, []).append((x, y))
+        n = 0
+        for item in pb.copper_items(board, set(by_net)):
+            if item["kind"] == "via":
+                continue
+            for p in (item["a"], item["b"]):
+                if any(math.hypot(p[0] - x, p[1] - y) < 0.01 for x, y in by_net[item["net"]]):
+                    n += 1
+        return n
+
+    # ================================================================ check_support_proximity
+
+    def check_support_proximity(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """List (part, IC, net, distance) of support parts too far from their IC pin."""
+        err = self._no_board()
+        if err:
+            return err
+        parts = pb.read_parts(self.board, with_shape=False)
+        refs = None
+        if params.get("refs"):
+            refs, missing = match_refs(params["refs"], [p["ref"] for p in parts])
+            if missing:
+                return _fail(f"Footprint(s) not found: {', '.join(missing)}")
+        try:
+            audit = self._audit(params, parts, refs, resolve_limit(params))
+        except (TypeError, ValueError) as exc:
+            return _fail(f"Bad parameter: {exc}")
+        n = audit["tooFarCount"]
+        return {
+            "success": True,
+            "message": (
+                f"{n} of {audit['checked']} support part(s) are farther than the limit "
+                f"from the IC pin they serve"
+                if n
+                else f"All {audit['checked']} support part(s) are within the limit"
+            ),
+            **audit,
+        }
+
+    # ================================================================ find_free_space
+
+    def find_free_space(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        err = self._no_board()
+        if err:
+            return err
+        try:
+            width, height = float(params["width"]), float(params["height"])
+            clearance = float(params.get("clearanceMm", 0.25))
+            step = float(params.get("gridMm", 0.25))
+            count = max(1, int(params.get("count", 1)))
+        except (KeyError, TypeError, ValueError) as exc:
+            return _fail(f"width and height (mm) are required numbers: {exc}")
+        if width <= 0 or height <= 0:
+            return _fail("width and height must be positive")
+        area, aerr = self._area(params)
+        if aerr:
+            return _fail(aerr)
+        parts = pb.read_parts(self.board)
+        side = str(params.get("side") or params.get("layer") or "top").lower()
+        sides = {"top": ["F"], "front": ["F"], "f.cu": ["F"], "f": ["F"], "bottom": ["B"]}
+        sides.update({"back": ["B"], "b.cu": ["B"], "b": ["B"], "both": ["F", "B"]})
+        if side not in sides:
+            return _fail("side must be top, bottom or both")
+        idx = pg.SpatialIndex()
+        for p in parts:
+            for s, shape in pb.side_shapes(p).items():
+                if s in sides[side]:
+                    idx.add(f"{p['ref']}:{s}", shape)
+        near = params.get("near")
+        if isinstance(near, str):
+            fp = self.board.FindFootprintByReference(near)
+            if fp is None:
+                return _fail(f"near: footprint {near} not found")
+            near_pt = pb.xy(fp.GetPosition())
+        elif near is not None:
+            try:
+                near_pt = g.parse_point(near)
+            except ValueError as exc:
+                return _fail(f"near: {exc}")
+        elif area:
+            near_pt = (lambda b: ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2))(g.bbox(area[0]))
+        else:
+            return _fail("near is required when the board has no outline and no zone is given")
+        if area:
+            box = g.bbox([p for a in area for p in a])
+            reach = max(
+                math.hypot(near_pt[0] - x, near_pt[1] - y)
+                for x in (box[0], box[2])
+                for y in (box[1], box[3])
+            )
+        else:
+            reach = 100.0
+        max_radius = float(params.get("maxDistanceMm", reach))
+        spots = pg.nearest_free_rect(
+            width,
+            height,
+            near_pt,
+            idx,
+            area,
+            clearance,
+            step,
+            max_radius,
+            bool(params.get("allowRotate", True)),
+            count,
+        )
+        if not spots:
+            return {
+                "success": True,
+                "found": False,
+                "message": f"No {width} x {height} mm spot clear by {clearance} mm within "
+                f"{max_radius:.1f} mm of ({near_pt[0]:.2f}, {near_pt[1]:.2f})",
+            }
+        best = spots[0]
+        return {
+            "success": True,
+            "found": True,
+            "message": f"Nearest free {width} x {height} mm spot: centre ({best['x']}, "
+            f"{best['y']}), {best['distanceMm']} mm away"
+            + (" (rotated 90)" if best["rotated"] else ""),
+            "spot": best,
+            **({"alternatives": spots[1:]} if len(spots) > 1 else {}),
+        }
+
+    # ================================================================ footprint_orientation
+
+    def _orientation(self, fp: Any, outlines: List[g.Polygon]) -> Dict[str, Any]:
+        info = pb.part_info(fp)
+        pos = (info["x"], info["y"])
+        rot = info["rot"]
+        geo = pb.fab_geometry(fp)
+
+        def local(pt: Tuple[float, float]) -> Tuple[float, float]:
+            return g.rotate((pt[0] - pos[0], pt[1] - pos[1]), -rot)
+
+        pads = [
+            p
+            for p in info["pads"]
+            if not p["npth"]
+            and p["num"].upper() not in pg.MECH_PAD_NAMES
+            and not p["num"].upper().startswith(("MP", "SH"))
+        ] or [p for p in info["pads"] if not p["npth"]]
+        pad_pts = [local((p["x"], p["y"])) for p in pads]
+        body_src = "F.Fab" if geo["fab"] else ("courtyard" if info["basis"] == "courtyard" else "")
+        body = geo["fab"] or (
+            [p for poly in info["shape"].polys for p in poly] if body_src else geo["silk"]
+        )
+        body_src = body_src or ("silkscreen" if geo["silk"] else "none")
+        res = pg.infer_facing(pad_pts, [local(p) for p in body], [local(p) for p in geo["edge"]])
+        entry: Dict[str, Any] = {
+            "ref": info["ref"],
+            "footprint": str(fp.GetFPIDAsString()) if hasattr(fp, "GetFPIDAsString") else "",
+            "rotation": _r(rot, 2),
+            "side": "bottom" if info["side"] == "B" else "top",
+        }
+        if res is None:
+            entry.update(facing=None, reason="no signal pads or body outline to judge from")
+            return entry
+        current = (res["angle"] + rot) % 360
+        entry.update(
+            facing=pg.direction_name(current),
+            facingAngleDeg=_r(current, 1),
+            facingAtRotation0=pg.direction_name(res["angle"]),
+            confidence=res["confidence"],
+            evidence=f"{res['evidence']} ({body_src})",
+        )
+        if outlines:
+            sh = info["shape"].bbox
+            name = pg.direction_name(current)
+            gaps = {d: pg.edge_distance_toward(sh, d, outlines) for d in pg.DIR_VECTORS}
+            known = {d: v for d, v in gaps.items() if v is not None}
+            if gaps[name] is not None:
+                entry["edgeInFacingDirectionMm"] = _r(gaps[name])
+                if gaps[name] < 0:
+                    entry["overhangMm"] = _r(-gaps[name])
+            if known:
+                entry["facesNearestEdge"] = min(known, key=lambda k: known[k]) == name
+        if info["side"] == "B":
+            entry["note"] = "bottom side: facingAtRotation0 is for the footprint as flipped"
+        return entry
+
+    def footprint_orientation(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        err = self._no_board()
+        if err:
+            return err
+        all_refs = [fp.GetReference() for fp in self.board.GetFootprints()]
+        pats = params.get("refs")
+        if not pats:
+            pats = [r for r in all_refs if pg.ref_prefix(r) in ("J", "P", "SW", "CN", "USB")]
+        refs, missing = match_refs(pats, all_refs)
+        if missing:
+            return _fail(f"Footprint(s) not found: {', '.join(missing)}")
+        outlines = [o for o, _ in pb.outline(self.board)]
+        out = []
+        for ref in refs:
+            try:
+                out.append(self._orientation(self.board.FindFootprintByReference(ref), outlines))
+            except Exception as exc:
+                logger.warning("orientation of %s failed", ref, exc_info=True)
+                out.append({"ref": ref, "facing": None, "reason": str(exc)})
+        limit = resolve_limit(params, 25)
+        return {
+            "success": True,
+            "message": f"Orientation of {len(out)} footprint(s); directions are on screen "
+            "(up = -y). facing = now, facingAtRotation0 = at rotation 0",
+            **summarize_items(out, limit, "footprints"),
+        }
+
+    # ================================================================ check_mechanical
+
+    def check_mechanical(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        err = self._no_board()
+        if err:
+            return err
+        bfile = pb.board_file(self.board)
+        rules = params.get("rules")
+        saved = None
+        if rules is None:
+            rules = mechanical_rules(bfile)
+        elif not isinstance(rules, list):
+            return _fail("rules must be a list of rule objects")
+        problems = self._validate_rules(rules)
+        if problems:
+            return _fail("Invalid mechanical rule(s)", problems)
+        if params.get("rules") is not None and params.get("save", True):
+            if not bfile:
+                return _fail("The board has no file name, so the rules cannot be stored")
+            data = mcp_project_settings.load(bfile).get("mechanical") or {}
+            data = data if isinstance(data, dict) else {}
+            data["rules"] = rules
+            saved = mcp_project_settings.update(bfile, "mechanical", data)
+        parts = {p["ref"]: p for p in pb.read_parts(self.board)}
+        outlines = [o for o, _ in pb.outline(self.board)]
+        box = pb.outline_bbox(self.board)
+        if box is None:
+            return _fail("The board has no Edge.Cuts outline")
+        violations, passed = [], []
+        allowed = set()
+        for i, rule in enumerate(rules):
+            refs, missing = match_refs(rule.get("refs"), list(parts))
+            for m in missing:
+                violations.append({"rule": i, "ref": m, "problem": "no such footprint"})
+            if rule.get("allowOverhang"):
+                allowed |= set(refs)
+                continue
+            if rule.get("mustBeWithinMmOfEdge"):
+                spec = rule["mustBeWithinMmOfEdge"]
+                edge, limit = str(spec.get("edge", "nearest")).lower(), float(spec["mm"])
+                for ref in refs:
+                    d, which = self._edge_distance(parts[ref]["shape"], box, outlines, edge)
+                    rec = {"rule": i, "ref": ref, "edge": which, "distanceMm": _r(d), "mm": limit}
+                    (violations if d > limit + 1e-6 else passed).append(
+                        dict(rec, problem="too far from edge") if d > limit + 1e-6 else rec
+                    )
+            if rule.get("mustFace"):
+                want = str(rule["mustFace"]).lower()
+                for ref in refs:
+                    o = self._orientation(parts[ref]["fp"], outlines)
+                    ok = o.get("facesNearestEdge") if want == "edge" else o.get("facing") == want
+                    rec = {"rule": i, "ref": ref, "facing": o.get("facing"), "want": want}
+                    (passed if ok else violations).append(
+                        rec if ok else dict(rec, problem="faces the wrong way")
+                    )
+        overhangs = []
+        for ref, p in parts.items():
+            if outlines and not p["shape"].inside(outlines):
+                rays = [
+                    pg.edge_distance_toward(p["shape"].bbox, d, outlines) for d in pg.DIR_VECTORS
+                ]
+                over = max([0.0] + [-v for v in rays if v is not None])
+                overhangs.append({"ref": ref, "overhangMm": _r(over), "allowed": ref in allowed})
+        unexpected = [o for o in overhangs if not o["allowed"]]
+        for o in unexpected:
+            violations.append(
+                {"ref": o["ref"], "problem": "courtyard crosses the board edge",
+                 "overhangMm": o["overhangMm"]}
+            )  # fmt: skip
+        limit = resolve_limit(params)
+        out = {
+            "success": True,
+            "message": f"{len(rules)} rule(s): {len(violations)} violation(s), "
+            f"{len(passed)} check(s) passed, {len(overhangs) - len(unexpected)} accepted "
+            f"overhang(s)",
+            "rulesStored": saved,
+            "acceptedOverhangs": [o for o in overhangs if o["allowed"]][:limit],
+            **summarize_items(violations, limit, "violations"),
+            "passedCount": len(passed),
+        }
+        if params.get("detail") == "full":
+            out["passed"] = passed
+        return out
+
+    @staticmethod
+    def _validate_rules(rules: List[Any]) -> List[str]:
+        problems = []
+        for i, rule in enumerate(rules):
+            if not isinstance(rule, dict) or not rule.get("refs"):
+                problems.append(f"rule {i}: needs refs")
+                continue
+            kinds = [k for k in ("mustBeWithinMmOfEdge", "allowOverhang", "mustFace") if k in rule]
+            if not kinds:
+                problems.append(f"rule {i}: needs mustBeWithinMmOfEdge, allowOverhang or mustFace")
+            spec = rule.get("mustBeWithinMmOfEdge")
+            if spec is not None:
+                if not isinstance(spec, dict) or "mm" not in spec:
+                    problems.append(f"rule {i}: mustBeWithinMmOfEdge needs {{edge, mm}}")
+                elif str(spec.get("edge", "nearest")).lower() not in EDGES:
+                    problems.append(f"rule {i}: edge must be one of {', '.join(EDGES)}")
+            face = rule.get("mustFace")
+            if face is not None and str(face).lower() not in (
+                "edge",
+                "left",
+                "right",
+                "up",
+                "down",
+            ):
+                problems.append(f"rule {i}: mustFace must be edge, left, right, up or down")
+        return problems
+
+    @staticmethod
+    def _edge_distance(shape: pg.Shape, box, outlines, edge: str) -> Tuple[float, str]:
+        sb = shape.bbox
+        d = {
+            "left": sb[0] - box[0],
+            "right": box[2] - sb[2],
+            "top": sb[1] - box[1],
+            "bottom": box[3] - sb[3],
+        }
+        if edge != "nearest":
+            ray = {"left": "left", "right": "right", "top": "up", "bottom": "down"}[edge]
+            v = pg.edge_distance_toward(sb, ray, outlines) if outlines else None
+            return (d[edge] if v is None else v), edge
+        if outlines:
+            best = None
+            for o in outlines:
+                n = len(o)
+                for poly in shape.polys:
+                    for i in range(n):
+                        a, b = o[i], o[(i + 1) % n]
+                        for j in range(len(poly)):
+                            dd = g.segment_distance(a, b, poly[j], poly[(j + 1) % len(poly)])
+                            if best is None or dd < best:
+                                best = dd
+            if best is not None:
+                inside = shape.inside(outlines)
+                return (best if inside else -best), min(d, key=lambda k: d[k])
+        k = min(d, key=lambda k: d[k])
+        return d[k], k
+
+    # ================================================================ resolve_overlaps
+
+    def resolve_overlaps(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        err = self._no_board()
+        if err:
+            return err
+        try:
+            max_move = float(params.get("maxMoveMm", 5.0))
+            clearance = float(params.get("clearanceMm", 0.0))
+            step = float(params.get("gridMm", 0.25))
+            region = parse_region(params.get("region"))
+        except (TypeError, ValueError) as exc:
+            return _fail(f"Bad parameter: {exc}")
+        parts = pb.read_parts(self.board)
+        by_ref = {p["ref"]: p for p in parts}
+        all_refs = list(by_ref)
+        if params.get("refs"):
+            scope, missing = match_refs(params["refs"], all_refs)
+            if missing:
+                return _fail(f"Footprint(s) not found: {', '.join(missing)}")
+        elif region:
+            scope = [
+                r for r in all_refs if g.point_in_polygon((by_ref[r]["x"], by_ref[r]["y"]), region)
+            ]
+        else:
+            scope = all_refs
+        fixed, _ = match_refs(params.get("fixed") or [], all_refs)
+        fixed_set = set(fixed)
+        scope_set = set(scope)
+
+        def movable(ref: str) -> bool:
+            p = by_ref[ref]
+            return (
+                ref in scope_set
+                and ref not in fixed_set
+                and not p["locked"]
+                and pg.ref_prefix(ref) not in ("H", "MH", "FID", "MB")
+                and p["padCount"] > 0
+            )
+
+        bfile = pb.board_file(self.board)
+        overhang_ok = overhang_allowed(bfile, all_refs)
+        outlines = [o for o, _ in pb.outline(self.board)]
+        area = [region] if region and params.get("stayInRegion", True) else None
+        idx = {s: self._index(parts, s) for s in ("F", "B")}
+        links = {link["ref"]: link for link in pg.support_links(parts, **self._audit_opts(params))}
+        max_decap = _num(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
+        max_local = _num(params, "maxSupportDistanceMm", 2 * max_decap)
+        offsets = pg.spiral_offsets(step, max_move)
+        copper = (
+            CopperIndex(self.board, parts, float(params.get("copperClearanceMm", 0.15)))
+            if params.get("avoidCopper", True)
+            else None
+        )
+
+        moved: Dict[str, Dict[str, Any]] = {}
+        unresolved: Dict[Tuple[str, str], str] = {}
+        for _pass in range(int(params.get("maxPasses", 5))):
+            changed = False
+            for ref in sorted(scope, key=lambda r: (by_ref[r]["shape"].area, r)):
+                p = by_ref[ref]
+                hits = sorted(
+                    {(o, s) for s, sh in pb.side_shapes(p).items()
+                     for o in idx[s].hits(sh, clearance, ignore=[ref])}
+                )  # fmt: skip
+                for other, s in hits:
+                    pair = tuple(sorted((ref, other)))
+                    mine = pb.side_shapes(by_ref[ref]).get(s)
+                    theirs = pb.side_shapes(by_ref[other]).get(s)
+                    if mine is None or theirs is None or not mine.overlaps(theirs, clearance):
+                        continue
+                    cands = [r for r in pair if movable(r)]
+                    if not cands:
+                        unresolved[pair] = "both parts are fixed, locked or outside the scope"
+                        continue
+                    mover = min(cands, key=lambda r: (by_ref[r]["shape"].area, r))
+                    spot = self._free_spot(
+                        by_ref[mover], idx, offsets, clearance, outlines, area,
+                        mover in overhang_ok, links.get(mover), by_ref, max_decap, max_local,
+                        copper,
+                    )  # fmt: skip
+                    if spot is None:
+                        unresolved[pair] = (
+                            f"no spot for {mover} within {max_move} mm clear of courtyards"
+                            + (" and other-net copper (avoidCopper)" if copper else "")
+                        )
+                        continue
+                    self._move_part(by_ref[mover], spot, idx)
+                    rec = moved.setdefault(
+                        mover, {"ref": mover, "from": [_r(spot[2]), _r(spot[3])]}
+                    )
+                    rec["to"] = [_r(spot[0]), _r(spot[1])]
+                    unresolved.pop(pair, None)
+                    changed = True
+            if not changed:
+                break
+        # what is still overlapping
+        remaining = set()
+        for ref in scope:
+            p = by_ref[ref]
+            for s, sh in pb.side_shapes(p).items():
+                for other in idx[s].hits(sh, clearance, ignore=[ref]):
+                    remaining.add(tuple(sorted((ref, other))))
+        unresolved = {k: v for k, v in unresolved.items() if k in remaining}
+        for pair in remaining:
+            unresolved.setdefault(pair, "still overlapping")
+        moves = []
+        for rec in moved.values():
+            rec["distanceMm"] = _r(
+                math.hypot(rec["to"][0] - rec["from"][0], rec["to"][1] - rec["from"][1])
+            )
+            moves.append(rec)
+        moves.sort(key=lambda m: m["ref"])
+        dry = bool(params.get("dryRun"))
+        dangling = 0
+        if moves and not dry:
+            old_pads = []
+            for m in moves:
+                fp = by_ref[m["ref"]]["fp"]
+                old_pads += [(pd.GetNetname(), *pb.xy(pd.GetPosition())) for pd in fp.Pads()]
+                fp.SetPosition(pb.vec(*m["to"]))
+            dangling = self._dangling_ends(self.board, old_pads)
+        limit = resolve_limit(params)
+        audit_refs = [m["ref"] for m in moves]
+        audit = (
+            self._audit(params, list(by_ref.values()), audit_refs, limit)
+            if audit_refs
+            else {"checked": 0, "tooFarCount": 0, "tooFar": []}
+        )
+        un = [{"refs": list(k), "reason": v} for k, v in sorted(unresolved.items())]
+        result = {
+            "success": True,
+            "dryRun": dry,
+            "message": f"{'Would move' if dry else 'Moved'} {len(moves)} part(s); "
+            f"{len(un)} overlap(s) left; support audit: {audit['tooFarCount']} part(s) too far",
+            **summarize_items(moves, limit, "moved"),
+            **summarize_items(un, limit, "unresolved"),
+            "supportAudit": audit,
+        }
+        if dangling:
+            result["danglingTrackEnds"] = dangling
+            result["hint"] = "Moved parts left track ends behind: run cleanup_dangling and re-route"
+        if dry or not moves:
+            result["_skipAutoSave"] = True
+        return result
+
+    def _free_spot(
+        self, part, idx, offsets, clearance, outlines, area, may_overhang, link, by_ref,
+        max_decap, max_local, copper=None,
+    ):  # fmt: skip
+        x0, y0 = part["x"], part["y"]
+        shape = part["shape"]
+        fallback = None
+        limit = (max_local if link and link["kind"] == "local" else max_decap) if link else None
+        inside = bool(outlines) and shape.inside(outlines)
+        keep_inside = inside and not may_overhang
+        # A part that already crosses the edge may move, but not farther out.
+        over_now = overhang(shape, outlines) if outlines and not inside else 0.0
+        cu_now = copper.conflicts(part, 0.0, 0.0) if copper is not None else set()
+        for dx, dy in offsets[1:]:
+            cand = shape.translated(dx, dy)
+            if area and not cand.inside(area):
+                continue
+            if keep_inside and not cand.inside(outlines):
+                continue
+            if outlines and not inside and overhang(cand, outlines) > over_now + 1e-6:
+                continue
+            if any(
+                idx[s].any_hit(sh.translated(dx, dy), clearance, ignore=[part["ref"]])
+                for s, sh in pb.side_shapes(part).items()
+            ):
+                continue
+            if copper is not None and not copper.conflicts(part, dx, dy) <= cu_now:
+                continue
+            spot = (x0 + dx, y0 + dy, x0, y0)
+            if link is None:
+                return spot
+            moved_link = dict(
+                link, pads={n: (q[0] + dx, q[1] + dy) for n, q in link["pads"].items()}
+            )
+            m = pg.measure_link(moved_link, by_ref)
+            if m is None or m["distanceMm"] <= limit:
+                return spot
+            if fallback is None:
+                fallback = spot
+        return fallback
+
+    @staticmethod
+    def _move_part(part, spot, idx) -> None:
+        dx, dy = spot[0] - part["x"], spot[1] - part["y"]
+        part["x"], part["y"] = spot[0], spot[1]
+        part["shape"] = part["shape"].translated(dx, dy)
+        part["shapes"] = {s: sh.translated(dx, dy) for s, sh in pb.side_shapes(part).items()}
+        part["shapes"][part["side"]] = part["shape"]
+        for pad in part["pads"]:
+            pad["x"] += dx
+            pad["y"] += dy
+            b = pad["bbox"]
+            pad["bbox"] = (b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy)
+        for s, sh in part["shapes"].items():
+            idx[s].add(part["ref"], sh)
+
+    # ================================================================ place_supporting_parts
+
+    def place_supporting_parts(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        err = self._no_board()
+        if err:
+            return err
+        ic_ref = params.get("ic")
+        if not ic_ref:
+            return _fail("ic is required (the reference of the IC the parts support)")
+        try:
+            max_dist = float(params.get("maxDistanceMm", 10.0))
+            clearance = float(params.get("clearanceMm", 0.1))
+            step = float(params.get("gridMm", 0.25))
+            rotations = [float(r) for r in params.get("rotations", (0, 90, 180, 270))]
+        except (TypeError, ValueError) as exc:
+            return _fail(f"Bad parameter: {exc}")
+        area, aerr = self._area(params)
+        if aerr:
+            return _fail(aerr)
+        parts = pb.read_parts(self.board)
+        by_ref = {p["ref"]: p for p in parts}
+        if ic_ref not in by_ref:
+            return _fail(f"IC {ic_ref} not found")
+        ic = by_ref[ic_ref]
+        opts = self._audit_opts(params)
+        links = {link["ref"]: link for link in pg.support_links(parts, **opts)}
+        refs_param = params.get("refs", "auto")
+        max_decap = _num(params, "maxDecapDistanceMm", DEFAULT_DECAP_MM)
+        if refs_param == "auto" or refs_param is None:
+            chosen = []
+            net_ics: Dict[str, int] = {}
+            for link in links.values():
+                net_ics[link["net"]] = len(link["candidates"])
+            for ref, link in sorted(links.items()):
+                if ic_ref not in link["candidates"]:
+                    continue
+                if params.get("kinds") and link["kind"] not in params["kinds"]:
+                    continue
+                owner = max(
+                    link["candidates"],
+                    key=lambda c: pg.owner_key(
+                        link, by_ref[c], by_ref[ref]["sheet"], net_ics.get(link["net"], 1)
+                    ),
+                )
+                if owner != ic_ref:
+                    continue
+                if params.get("onlyFar", True):
+                    m = pg.measure_link(link, by_ref, ic_ref)
+                    limit = max_decap if link["kind"] != "local" else 2 * max_decap
+                    if m and m["distanceMm"] <= limit:
+                        continue
+                chosen.append(ref)
+        else:
+            chosen, missing = match_refs(refs_param, list(by_ref))
+            if missing:
+                return _fail(f"Footprint(s) not found: {', '.join(missing)}")
+        not_linked = [r for r in chosen if r not in links or ic_ref not in links[r]["candidates"]]
+        if not_linked:
+            return _fail(
+                f"{', '.join(not_linked)} share(s) no net with {ic_ref} that the tool can anchor "
+                "to (2-pad parts only: decoupling, flying or local-net parts)"
+            )
+        side_param = str(params.get("side", "same")).lower()
+        if side_param not in ("same", "top", "bottom"):
+            return _fail("side must be same, top or bottom")
+        target_side = ic["side"] if side_param == "same" else ("F" if side_param == "top" else "B")
+        kind_order = {"decoupling": 0, "flying": 1, "local": 2}
+        chosen.sort(key=lambda r: (kind_order[links[r]["kind"]], _natural(r)))
+
+        # Pin usage: one decap per power pin, round-robin, counting caps already in place.
+        usage: Dict[str, int] = {}
+        for ref, link in links.items():
+            if ref in chosen or ic_ref not in link["candidates"]:
+                continue
+            m = pg.measure_link(link, by_ref, ic_ref)
+            if m and m["distanceMm"] <= max_decap:
+                usage[m["pin"]] = usage.get(m["pin"], 0) + 1
+
+        idx = {s: self._index([p for p in parts if p["ref"] not in chosen], s) for s in "FB"}
+        copper = (
+            CopperIndex(self.board, parts, float(params.get("copperClearanceMm", 0.15)))
+            if params.get("avoidCopper", True)
+            else None
+        )
+        dry = bool(params.get("dryRun"))
+        originals = {}
+        placed, unplaced = [], []
+        offsets = pg.spiral_offsets(step, max_dist)
+        for ref in chosen:
+            part, link = by_ref[ref], links[ref]
+            fp = part["fp"]
+            originals[ref] = (
+                pb.copy_vec(fp.GetPosition()),
+                fp.GetOrientationDegrees(),
+                part["side"],
+            )
+            if part["side"] != target_side:
+                pb.flip(fp)
+            local = self._local_template(fp)
+            pins = sorted(
+                (p for p in ic["pads"] if p["net"] == link["net"]), key=lambda p: _natural(p["num"])
+            )
+            pin = min(pins, key=lambda p: usage.get(p["num"], 0))
+            usage[pin["num"]] = usage.get(pin["num"], 0) + 1
+            best = self._best_spot(
+                local, rotations, (pin["x"], pin["y"]), link, ic, offsets, step, idx[target_side],
+                clearance, area, copper,
+            )  # fmt: skip
+            if best is None:
+                unplaced.append(
+                    {
+                        "ref": ref,
+                        "reason": f"no spot within {max_dist} mm clear of courtyards"
+                        + (" and other-net copper (avoidCopper)" if copper else ""),
+                    }
+                )
+                self._restore(fp, originals[ref], target_side)
+                del originals[ref]
+                for s, sh in pb.side_shapes(part).items():
+                    idx[s].add(ref, sh)
+                continue
+            score, x, y, rot, shape = best
+            idx[target_side].add(ref, shape)
+            placed.append(
+                {
+                    "ref": ref,
+                    "kind": link["kind"],
+                    "net": link["net"],
+                    "pin": pin["num"],
+                    "x": _r(x),
+                    "y": _r(y),
+                    "rotation": rot,
+                    "side": "bottom" if target_side == "B" else "top",
+                    "padToPinMm": _r(score),
+                }
+            )
+            fp.SetOrientationDegrees(rot)
+            fp.SetPosition(pb.vec(x, y))
+        # by_ref still holds the pads where they were before the move.
+        placed_refs = {p["ref"] for p in placed}
+        old_pads = [(p["net"], p["x"], p["y"]) for ref in placed_refs for p in by_ref[ref]["pads"]]
+        fresh = pb.read_parts(self.board, with_shape=False)
+        limit = resolve_limit(params)
+        audit = self._audit(params, fresh, [ic_ref], limit)
+        if dry:
+            for ref, orig in originals.items():
+                self._restore(by_ref[ref]["fp"], orig, by_ref[ref]["side"])
+        dangling = 0 if dry else self._dangling_ends(self.board, old_pads)
+        result = {
+            "success": True,
+            "dryRun": dry,
+            "message": f"{'Would place' if dry else 'Placed'} {len(placed)} of {len(chosen)} "
+            f"part(s) around {ic_ref}; support audit: {audit['tooFarCount']} part(s) too far",
+            **summarize_items(placed, limit, "placed"),
+            **summarize_items(unplaced, limit, "unplaced"),
+            "supportAudit": audit,
+        }
+        if dangling:
+            result["danglingTrackEnds"] = dangling
+            result["hint"] = "Moved parts left track ends behind: run cleanup_dangling and re-route"
+        if dry or not placed:
+            result["_skipAutoSave"] = True
+        return result
+
+    @staticmethod
+    def _restore(fp, orig, current_side) -> None:
+        pos, rot, side = orig
+        if (pb.is_back(fp) and side == "F") or (not pb.is_back(fp) and side == "B"):
+            pb.flip(fp)
+        fp.SetOrientationDegrees(rot)
+        fp.SetPosition(pos)
+
+    @staticmethod
+    def _local_template(fp) -> Dict[str, Any]:
+        """Courtyard and pads relative to the footprint position at rotation 0."""
+        info = pb.part_info(fp)
+        pos, rot = (info["x"], info["y"]), info["rot"]
+
+        def loc(p):
+            return g.rotate((p[0] - pos[0], p[1] - pos[1]), -rot)
+
+        quarter = int(round(rot / 90.0)) % 2 == 1
+
+        def half(p):  # half size at rotation 0 (bbox read at the current rotation)
+            w, h = (p["h"], p["w"]) if quarter else (p["w"], p["h"])
+            return w / 2, h / 2
+
+        return {
+            "ref": info["ref"],
+            "shape": pg.Shape([[loc(p) for p in poly] for poly in info["shape"].polys]),
+            "pads": [(p["net"], loc((p["x"], p["y"]))) for p in info["pads"]],
+            "half": [half(p) for p in info["pads"]],
+        }
+
+    def _best_spot(
+        self, local, rotations, anchor, link, ic, offsets, step, idx, clearance, area,
+        copper=None, per_rotation: int = 12,
+    ):  # fmt: skip
+        """Free spots nearest the anchor pin for each rotation; the best scores by the
+        distance from the part's pad(s) to the IC pin(s) on the same net."""
+        best = None
+        ax, ay = pg.snap(anchor[0], step), pg.snap(anchor[1], step)
+        legs = []
+        for net in link["nets"]:
+            pins = [(p["x"], p["y"]) for p in ic["pads"] if p["net"] == net]
+            legs.append((net, pins))
+        for rot in rotations:
+            shape0 = local["shape"].rotated(rot)
+            pads0 = [(n, g.rotate(p, rot)) for n, p in local["pads"]]
+            quarter = int(round(rot / 90.0)) % 2 == 1
+            probe = {
+                "ref": local["ref"],
+                "pads": [
+                    {"net": n, "bbox": (p[0] - hw, p[1] - hh, p[0] + hw, p[1] + hh)}
+                    for (n, p), (hw, hh) in zip(
+                        pads0, [(b, a) if quarter else (a, b) for a, b in local["half"]]
+                    )
+                ],
+            }
+            found = 0
+            for dx, dy in offsets:
+                x, y = round(ax + dx, 6), round(ay + dy, 6)
+                cand = shape0.translated(x, y)
+                if area and not cand.inside(area):
+                    continue
+                if idx.any_hit(cand, clearance):
+                    continue
+                if copper is not None and copper.conflicts(probe, x, y):
+                    continue
+                score = 0.0
+                for net, pins in legs:
+                    mine = [(x + p[0], y + p[1]) for n, p in pads0 if n == net]
+                    if mine and pins:
+                        if net == link["net"] and link["kind"] == "decoupling":
+                            pins_used = [anchor]
+                        else:
+                            pins_used = pins
+                        score += min(pg._dist(a, b) for a in mine for b in pins_used)
+                key = (round(score, 6), math.hypot(dx, dy), rot)
+                if best is None or key < best[0]:
+                    best = (key, x, y, rot, cand)
+                found += 1
+                if found >= per_rotation:
+                    break
+        if best is None:
+            return None
+        return best[0][0], best[1], best[2], best[3], best[4]
+
+    # ================================================================ transform_group
+
+    def transform_group(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        err = self._no_board()
+        if err:
+            return err
+        board = self.board
+        try:
+            angle = float(params.get("rotate", 0.0) or 0.0)
+            tr = params.get("translate") or {}
+            d = (float(tr.get("dx", 0.0)), float(tr.get("dy", 0.0)))
+            region = parse_region(params.get("region"))
+        except (TypeError, ValueError, AttributeError) as exc:
+            return _fail(f"Bad parameter: {exc}")
+        parts = pb.read_parts(board)
+        by_ref = {p["ref"]: p for p in parts}
+        if params.get("refs"):
+            group, missing = match_refs(params["refs"], list(by_ref))
+            if missing:
+                return _fail(f"Footprint(s) not found: {', '.join(missing)}")
+        elif region:
+            group = [r for r, p in by_ref.items() if g.point_in_polygon((p["x"], p["y"]), region)]
+        else:
+            return _fail("Give refs or region")
+        if not group:
+            return _fail("No footprint in the group")
+        if not angle and d == (0.0, 0.0):
+            return _fail("Nothing to do: give rotate and/or translate")
+        gset = set(group)
+        about = params.get("about", "centroid")
+        if isinstance(about, str) and about.lower().startswith("ref:"):
+            r = about[4:].strip()
+            if r not in by_ref:
+                return _fail(f"about: footprint {r} not found")
+            center = (by_ref[r]["x"], by_ref[r]["y"])
+        elif isinstance(about, str) and about.lower() == "centroid":
+            box = g.bbox([pt for r in group for poly in by_ref[r]["shape"].polys for pt in poly])
+            center = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+        else:
+            try:
+                center = g.parse_point(about)
+            except ValueError as exc:
+                return _fail(f"about: {exc}")
+        limit = resolve_limit(params)
+        overhang_ok = overhang_allowed(pb.board_file(board), list(by_ref))
+        outlines = [o for o, _ in pb.outline(board)]
+        before = self._group_overlaps(parts, gset)
+        before_out = {r for r in group if outlines and not by_ref[r]["shape"].inside(outlines)}
+
+        carried_items, dragged = [], []
+        if params.get("includeTracks", True):
+            items = pb.copper_items(board)
+            gpads = [dict(p, ref=r) for r in group for p in by_ref[r]["pads"]]
+            opads = [dict(p, ref=r) for r, q in by_ref.items() if r not in gset for p in q["pads"]]
+            split = pg.copper_groups(items, gpads, opads)
+            by_id = {it["id"]: it for it in items}
+            carried_items = [by_id[i] for i in split["carried"]]
+            dragged = [(by_id[i], end) for i, end in split["dragged"]]
+
+        moved_ids = {it["id"] for it in carried_items} | {it["id"] for it, _ in dragged}
+        check = params.get("checkClearance", True)
+        hits_before = self._clearance_hits(board, parts, gset, moved_ids, params) if check else []
+        known = {tuple(sorted((h["a"], h["b"]))) for h in hits_before}
+
+        # ---- apply, remembering everything for a dry run / reject
+        undo: List[Tuple[Any, ...]] = []
+        ea = pcbnew.EDA_ANGLE(angle, pcbnew.DEGREES_T) if angle else None
+        cvec = pb.vec(*center)
+        dvec = pb.vec(*d)
+        for r in group:
+            fp = by_ref[r]["fp"]
+            undo.append(("fp", fp, pb.copy_vec(fp.GetPosition()), fp.GetOrientationDegrees()))
+            if ea is not None:
+                fp.Rotate(cvec, ea)
+            fp.Move(dvec)
+        arc_ends = 0
+        for it in carried_items:
+            t = it["obj"]
+            if it["kind"] == "arc":
+                undo.append(
+                    (
+                        "arc",
+                        t,
+                        pb.copy_vec(t.GetStart()),
+                        pb.copy_vec(t.GetMid()),
+                        pb.copy_vec(t.GetEnd()),
+                    )
+                )
+            elif it["kind"] == "via":
+                undo.append(("via", t, pb.copy_vec(t.GetPosition())))
+            else:
+                undo.append(("track", t, pb.copy_vec(t.GetStart()), pb.copy_vec(t.GetEnd())))
+            if ea is not None:
+                t.Rotate(cvec, ea)
+            t.Move(dvec)
+        for it, end in dragged:
+            t = it["obj"]
+            if it["kind"] == "arc":
+                arc_ends += 1
+                continue
+            undo.append(("track", t, pb.copy_vec(t.GetStart()), pb.copy_vec(t.GetEnd())))
+            p = it[end]
+            q = pg.transform_point(p, angle, center, d)
+            (t.SetStart if end == "a" else t.SetEnd)(pb.vec(*q))
+
+        # ---- check
+        after_parts = pb.read_parts(board)
+        after_by = {p["ref"]: p for p in after_parts}
+        after = self._group_overlaps(after_parts, gset)
+        new_ov = sorted(set(after) - set(before))
+        outside = [
+            r
+            for r in group
+            if outlines
+            and r not in overhang_ok
+            and r not in before_out
+            and not after_by[r]["shape"].inside(outlines)
+        ]
+        hits = []
+        if check:
+            hits = [
+                h
+                for h in self._clearance_hits(board, after_parts, gset, moved_ids, params)
+                if tuple(sorted((h["a"], h["b"]))) not in known
+            ]
+        new_problems = bool(new_ov or outside or hits)
+        dry = bool(params.get("dryRun"))
+        reject = bool(params.get("rejectOnCollision")) and new_problems
+        if dry or reject:
+            for rec in reversed(undo):
+                kind, obj = rec[0], rec[1]
+                if kind == "fp":
+                    obj.SetOrientationDegrees(rec[3])
+                    obj.SetPosition(rec[2])
+                elif kind == "arc":
+                    obj.SetStart(rec[2])
+                    obj.SetMid(rec[3])
+                    obj.SetEnd(rec[4])
+                elif kind == "via":
+                    obj.SetPosition(rec[2])
+                else:
+                    obj.SetStart(rec[2])
+                    obj.SetEnd(rec[3])
+        zones = self._zones_touching(board, [after_by[r]["shape"].bbox for r in group])
+        audit = self._audit(params, after_parts if not (dry or reject) else parts, group, limit)
+        ov = [{"refs": list(p)} for p in new_ov]
+        result = {
+            "success": not reject,
+            "dryRun": dry,
+            "message": (
+                f"{'Would transform' if dry else ('Rejected' if reject else 'Transformed')} "
+                f"{len(group)} footprint(s), {len(carried_items)} copper item(s) carried, "
+                f"{len(dragged) - arc_ends} track end(s) dragged; {len(new_ov)} new courtyard "
+                f"overlap(s), {len(hits)} clearance hit(s)"
+            ),
+            "about": [_r(center[0]), _r(center[1])],
+            "footprints": len(group),
+            "carriedCopper": len(carried_items),
+            "draggedTrackEnds": len(dragged) - arc_ends,
+            **summarize_items(ov, limit, "newOverlaps"),
+            "outsideBoard": outside,
+            **summarize_items(hits, limit, "clearanceHits"),
+            "clearanceHitsByNet": group_counts(hits, lambda h: h["net"], 10),
+            "clearanceHitsBefore": len(hits_before),
+            "supportAudit": audit,
+        }
+        if arc_ends:
+            result["arcEndsNotDragged"] = arc_ends
+        if zones:
+            result["zonesToRefill"] = zones
+        if reject:
+            result["errorDetails"] = "rejectOnCollision: the transform was undone"
+        if dry or reject:
+            result["_skipAutoSave"] = True
+        return result
+
+    @staticmethod
+    def _group_overlaps(parts, gset) -> List[Tuple[str, str]]:
+        idx = {s: PlacementCommands._index(parts, s) for s in "FB"}
+        out = set()
+        for p in parts:
+            if p["ref"] not in gset:
+                continue
+            for s, sh in pb.side_shapes(p).items():
+                for o in idx[s].hits(sh, 0.0, ignore=[p["ref"]]):
+                    if o not in gset:
+                        out.add(tuple(sorted((p["ref"], o))))
+        return sorted(out)
+
+    @staticmethod
+    def _zones_touching(board, boxes) -> List[str]:
+        out = []
+        for z in board.Zones():
+            try:
+                if z.GetIsRuleArea():
+                    continue
+                zb = pb._bbox_mm(z.GetBoundingBox())
+            except Exception:
+                continue
+            if any(g.bbox_overlap(zb, b) for b in boxes):
+                name = z.GetZoneName() or z.GetNetname()
+                out.append(f"{name} ({z.GetNetname()})" if name != z.GetNetname() else name)
+        return sorted(set(out))
+
+    def _net_clearance(self, net_name: str, cache: Dict[str, float], default: float) -> float:
+        if net_name in cache:
+            return cache[net_name]
+        val = default
+        try:
+            net = self.board.FindNet(net_name)
+            nc = net.GetNetClass() if net else None
+            if nc is not None:
+                val = nc.GetClearance() / pb.NM
+        except Exception:
+            pass
+        cache[net_name] = val
+        return val
+
+    def _clearance_hits(self, board, parts, gset, moved_ids, params) -> List[Dict[str, Any]]:
+        """Moved copper (group pads, carried/dragged tracks) closer than the net-class
+        clearance to other-net copper on a shared layer."""
+        default = float(params.get("clearanceMm", 0.2))
+        override = params.get("clearanceMm") is not None
+        cache: Dict[str, float] = {}
+
+        def clr(a: str, b: str) -> float:
+            if override:
+                return default
+            return max(
+                self._net_clearance(a, cache, default), self._net_clearance(b, cache, default)
+            )
+
+        shapes = []  # (label, net, layers, kind, geom, bbox, moved)
+        for p in parts:
+            moved = p["ref"] in gset
+            for pad in p["pads"]:
+                if not pad["net"]:
+                    continue
+                layers = self._pad_layers(p["fp"], pad["num"])
+                poly = g.rect_polygon(*pad["bbox"])
+                shapes.append((f"{p['ref']}.{pad['num']}", pad["net"], layers, "poly", poly,
+                               pad["bbox"], moved))  # fmt: skip
+        for it in pb.copper_items(board):
+            layers = None if it["kind"] == "via" else {it.get("layer")}
+            label = f"{it['kind']} {it['id'][:8]}"
+            shapes.append((label, it["net"], layers, "seg", (it["a"], it["b"], it["width"] / 2),
+                           pb.item_bbox(it), it["id"] in moved_ids))  # fmt: skip
+        idx = pg.SpatialIndex(cell=2.0)
+        for i, s in enumerate(shapes):
+            idx.add(i, pg.Shape.rect(*s[5]))
+        hits, seen = [], set()
+        for i, s in enumerate(shapes):
+            if not s[6]:
+                continue
+            for j in idx.query(s[5], 1.0):
+                if j == i:
+                    continue
+                o = shapes[j]
+                if o[1] == s[1] or (o[6] and j < i):
+                    continue
+                if s[2] is not None and o[2] is not None and not (s[2] & o[2]):
+                    continue
+                need = clr(s[1], o[1])
+                gap = _gap(s, o)
+                if gap < need - 1e-4:
+                    key = tuple(sorted((s[0], o[0])))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    hits.append(
+                        {"a": s[0], "b": o[0], "net": s[1], "otherNet": o[1],
+                         "gapMm": _r(max(gap, 0.0)), "requiredMm": _r(need)}
+                    )  # fmt: skip
+        hits.sort(key=lambda h: h["gapMm"])
+        return hits
+
+    @staticmethod
+    def _pad_layers(fp, num) -> Optional[set]:
+        for pad in fp.Pads():
+            if str(pad.GetNumber()) == num:
+                try:
+                    return set(pad.GetLayerSet().CuStack())
+                except Exception:
+                    return None
+        return None
+
+
+def _gap(s, o) -> float:
+    """Copper-to-copper distance between two (kind, geom) shapes."""
+    if s[3] == "seg" and o[3] == "seg":
+        a1, b1, h1 = s[4]
+        a2, b2, h2 = o[4]
+        return g.segment_distance(a1, b1, a2, b2) - h1 - h2
+    if s[3] == "poly" and o[3] == "poly":
+        p, q = s[4], o[4]
+        if g.polygons_overlap_strictly(p, q):
+            return 0.0
+        return min(
+            g.segment_distance(p[i], p[(i + 1) % len(p)], q[j], q[(j + 1) % len(q)])
+            for i in range(len(p))
+            for j in range(len(q))
+        )
+    seg, poly = (s, o) if s[3] == "seg" else (o, s)
+    a, b, h = seg[4]
+    p = poly[4]
+    if g.point_in_polygon(a, p) or g.point_in_polygon(b, p):
+        return 0.0
+    return min(g.segment_distance(a, b, p[i], p[(i + 1) % len(p)]) for i in range(len(p))) - h
+
+
+def _natural(s: str):
+    import re
+
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", str(s))]

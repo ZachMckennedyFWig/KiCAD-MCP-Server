@@ -141,6 +141,8 @@ export const toolCategories: ToolCategory[] = [
       "set_board_rules",
       "set_neck_down",
       "copy_stackup_from",
+      "add_drc_exclusion",
+      "list_drc_exclusions",
     ],
   },
   {
@@ -356,6 +358,26 @@ export const toolCategories: ToolCategory[] = [
     description:
       "Routing workflows: plane fan-out (stub + via per plane pad), grid A* single-connection and bus router, length report, serpentine length tuning",
     tools: ["fanout_to_planes", "route_connection", "route_bus", "length_match", "tune_length"],
+  },
+  {
+    name: "placement",
+    description:
+      "Placement workflows: group transforms that carry their copper, supporting-part placement around ICs, overlap resolution, support-part proximity audit, free-space query, connector orientation, mechanical edge/overhang checks",
+    tools: [
+      "transform_group",
+      "place_supporting_parts",
+      "resolve_overlaps",
+      "check_support_proximity",
+      "find_free_space",
+      "footprint_orientation",
+      "check_mechanical",
+    ],
+  },
+  {
+    name: "panelization",
+    description:
+      "Fabrication panels: merge several boards (mixed designs) with mouse-bite tabs, rails, fiducials and tooling holes; find clear tab spans along a seam",
+    tools: ["panelize", "find_panel_tabs"],
   },
   {
     name: "jobs",

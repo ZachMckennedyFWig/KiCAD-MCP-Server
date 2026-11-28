@@ -149,6 +149,8 @@ export const CHECK_COMMANDS = [
   "check_standards",
   // Optional kicad-cli DRC before/after when verifyRule is set.
   "set_neck_down",
+  // Two kicad-cli DRC runs (find the violation, verify the exclusion key).
+  "add_drc_exclusion",
 ] as const;
 
 /** Loading, saving and launching: usually quick, but a big project can exceed 30 s. */
@@ -203,6 +205,14 @@ export const MEDIUM_COMMANDS = [
   "tune_length",
   "job_apply",
   "job_cancel",
+  // Placement: spiral searches over every courtyard, panel merges, one DRC run.
+  "place_supporting_parts",
+  "resolve_overlaps",
+  "transform_group",
+  "find_free_space",
+  "panelize",
+  "find_panel_tabs",
+  "list_drc_exclusions",
 ] as const;
 
 /**

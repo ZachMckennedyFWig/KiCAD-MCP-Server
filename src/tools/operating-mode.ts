@@ -111,6 +111,12 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   "audit_via_nets",
   "check_courtyard_overlaps",
   "check_freerouting",
+  // Placement reports (commands/placement.py, drc_exclusions.py, panelize.py)
+  "check_support_proximity",
+  "find_free_space",
+  "footprint_orientation",
+  "list_drc_exclusions",
+  "find_panel_tabs",
   // Background jobs and routing reports (never change the design)
   "job_status",
   "job_list",
