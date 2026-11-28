@@ -90,20 +90,88 @@ def test_delete_never_removes_a_footprint_whose_symbol_uuid_is_in_the_netlist():
         _Footprint("R203", "/sheet-a/sym-r203"),
         _Footprint("R1", "/sheet-a/sym-r1"),
         _Footprint("R9", "/sheet-a/sym-gone"),  # symbol deleted from the schematic
-        _Footprint("R10"),  # hand-placed, no symbol: unused
+        _Footprint("R10", "/sheet-a/sym-gone-too"),  # also deleted from the schematic
         _Footprint("MH1", attrs=BOARD_ONLY),
-        _Footprint("R11", locked=True),
+        _Footprint("R11", "/sheet-a/sym-locked", locked=True),
     ]
     board = _Board(fps)
+    board_only = []
     with patch("commands.schematic_handlers.pcbnew", SimpleNamespace(FP_BOARD_ONLY=BOARD_ONLY)):
-        deleted, kept = _handlers()._delete_footprints_without_symbols(board, COMPONENTS)
+        deleted, kept = _handlers()._delete_footprints_without_symbols(
+            board, COMPONENTS, board_only_out=board_only
+        )
     assert deleted == ["R10", "R9"]
     assert board.deleted == ["R9", "R10"]
     assert {k["reference"]: k["reason"] for k in kept} == {
         "R203": "its symbol path is schematic symbol R299's; not deleted",
         "R11": "locked; not deleted",
     }
+    assert [k["reference"] for k in board_only] == ["MH1"]
     assert [fp.ref for fp in board.fps] == ["R203", "R1", "MH1", "R11"]
+
+
+class _Pad:
+    def __init__(self, net=0):
+        self.net = net
+
+    def GetNetCode(self):
+        return self.net
+
+
+class _FootprintWithPads(_Footprint):
+    def __init__(self, ref, path="", attrs=0, nets=(1,), bom_excluded=False):
+        super().__init__(ref, path, attrs)
+        self.pads = [_Pad(n) for n in nets]
+        self.bom_excluded = bom_excluded
+
+    def Pads(self):
+        return self.pads
+
+    def IsExcludedFromBOM(self):
+        return self.bom_excluded
+
+
+@pytest.mark.unit
+def test_delete_keeps_mounting_holes_and_hand_placed_parts():
+    """MCP_ISSUES Part 4 #10: 23 mounting holes (no symbol, exclude-from-BOM, no
+    FP_BOARD_ONLY) were deleted. Board-only items stay unless listed explicitly."""
+    fps = [
+        _FootprintWithPads("H1", nets=(0,), bom_excluded=True),  # stock MountingHole
+        _FootprintWithPads("H2", nets=(5,)),  # hole tied to GND, placed on the board
+        _FootprintWithPads("FID1", "/sheet-a/fid", nets=(0,)),  # no pad with a net
+        _FootprintWithPads("R9", "/sheet-a/sym-gone", nets=(3, 4)),  # really unused
+    ]
+    board = _Board(fps)
+    board_only = []
+    with patch("commands.schematic_handlers.pcbnew", SimpleNamespace(FP_BOARD_ONLY=BOARD_ONLY)):
+        deleted, kept = _handlers()._delete_footprints_without_symbols(
+            board, COMPONENTS, board_only_out=board_only
+        )
+    assert deleted == ["R9"]
+    reasons = {k["reference"]: k["reason"] for k in board_only}
+    assert set(reasons) == {"H1", "H2", "FID1"}
+    assert "BOM" in reasons["H1"] and "no symbol link" in reasons["H2"]
+    assert reasons["FID1"] == "no pad with a net"
+
+
+@pytest.mark.unit
+def test_delete_explicit_list_removes_only_those():
+    fps = [
+        _FootprintWithPads("H1", nets=(0,), bom_excluded=True),
+        _FootprintWithPads("H2", nets=(0,), bom_excluded=True),
+        _FootprintWithPads("R9", "/sheet-a/sym-gone"),
+    ]
+    board = _Board(fps)
+    with patch("commands.schematic_handlers.pcbnew", SimpleNamespace(FP_BOARD_ONLY=BOARD_ONLY)):
+        deleted, kept = _handlers()._delete_footprints_without_symbols(
+            board, COMPONENTS, explicit=["H2", "R1", "NOPE"]
+        )
+    assert deleted == ["H2"]
+    assert [fp.ref for fp in board.fps] == ["H1", "R9"]
+    assert {k["reference"]: k["reason"] for k in kept} == {
+        "R1": "has a schematic symbol; not deleted",
+        "NOPE": "not on the board",
+    }
 
 
 @pytest.mark.unit

@@ -541,9 +541,12 @@ def test_replace_and_delete_footprints(tmp_path, monkeypatch):
 
     preview = _sync(board_path, dryRun=True, replaceFootprints=True, deleteUnusedFootprints=True)
     assert [c["reference"] for c in preview["footprints_replaced"]] == ["R2"]
-    assert preview["footprints_deleted"] == ["R9"]
+    # R9 was placed on the board by hand (no symbol link): board-only, kept unless listed.
+    assert preview["footprints_deleted"] == []
+    kept = {k["reference"] for k in preview["footprints_kept_board_only"]}
+    assert kept == {"R9", "MH1"}
 
-    r = _sync(board_path, replaceFootprints=True, deleteUnusedFootprints=True)
+    r = _sync(board_path, replaceFootprints=True, deleteUnusedFootprints=["R9"])
     assert r["success"], r
     assert r["footprint_changes_pending"] == []
     board = pcbnew.LoadBoard(str(board_path))

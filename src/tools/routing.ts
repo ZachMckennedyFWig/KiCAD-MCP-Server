@@ -566,12 +566,16 @@ export function registerRoutingTools(server: McpServer, callKicadScript: Functio
   // Create netclass tool
   server.tool(
     "create_netclass",
-    "Create or update a net class (sizes in mm) and assign nets to it. Each entry of nets/patterns " +
+    "Create or update a net class (sizes in mm) and assign nets to it. name='Default' edits " +
+      "KiCad's Default class (its values apply to every unassigned net). Each entry of nets/patterns " +
       "is written to the project's net_settings.netclass_patterns and checked against the board: " +
-      "nets on a sub-sheet carry the sheet path (e.g. '/Power/+5V', not '+5V'). Returns " +
-      "{success, netClass: {name, nets, trackWidth, clearance, ..., unit: 'mm'}, assignments: " +
-      "[{pattern, matchedNets, matchCount, suggestions?}], persisted, patternsPersisted, " +
-      "appliedInMemory, warnings?}; a pattern that matches no net is reported in warnings.",
+      "nets on a sub-sheet carry the sheet path (e.g. '/Power/+5V', not '+5V'). neckDown " +
+      "{width, clearance, withinMm} lets the class narrow near fine-pitch pads (see set_neck_down: " +
+      "stored for the routers and written as a .kicad_dru rule). The reply is counts only: " +
+      "{success, message, netClass: {name, trackWidth, clearance, ..., unit: 'mm'}, " +
+      "netsAssignedCount, netsAssigned (first `limit`), netsNotAssigned, patternsCount, " +
+      "matchedNetCount, assignments (only entries that match no net, with suggestions), " +
+      "persisted, appliedInMemory, neckDown?, warnings?}; detail='full' lists every match.",
     {
       name: z.string().describe("Net class name"),
       traceWidth: z.number().optional().describe("Default trace width in mm"),
@@ -590,6 +594,23 @@ export function registerRoutingTools(server: McpServer, callKicadScript: Functio
         .array(z.string())
         .optional()
         .describe("KiCad netclass patterns with * and ? wildcards, e.g. ['/Power/*', 'VBUS*']"),
+      neckDown: z
+        .object({
+          width: z.number().describe("Neck track width in mm"),
+          clearance: z.number().optional().describe("Neck clearance in mm"),
+          withinMm: z.number().optional().describe("Distance from a pad (default 1.0 mm)"),
+          footprints: z
+            .array(z.string())
+            .optional()
+            .describe("Limit the DRC rule to these footprint references"),
+        })
+        .optional()
+        .describe("Narrower width/clearance near pads for this class (see set_neck_down)"),
+      limit: z.number().optional().describe("Nets listed in the reply (default 10)"),
+      detail: z
+        .enum(["summary", "full"])
+        .optional()
+        .describe("'full' lists every assigned net and each pattern's matches"),
     },
     async (args: any) => {
       const result = await callKicadScript("create_netclass", args);
@@ -597,7 +618,7 @@ export function registerRoutingTools(server: McpServer, callKicadScript: Functio
         content: [
           {
             type: "text",
-            text: JSON.stringify(result, null, 2),
+            text: JSON.stringify(result),
           },
         ],
       };

@@ -465,6 +465,8 @@ try:
     from commands.schematic import SchematicLoadError, SchematicManager
     from commands.schematic_batch import SchematicBatchCommands
     from commands.schematic_connectivity import assert_connectivity, relabel_net
+    from commands.design_file import DesignFileCommands
+    from commands.board_rules import board_setup_routes
     from commands.schematic_declutter import SchematicDeclutterCommands
     from commands.schematic_field_layout import SchematicFieldLayoutCommands
     from commands.schematic_hierarchy import SchematicHierarchyCommands
@@ -816,6 +818,11 @@ class KiCADInterface(SchematicHandlersMixin):
             # Connectivity verification and net renaming (hierarchy-wide)
             "assert_connectivity": assert_connectivity,
             "relabel_net": relabel_net,
+            # Bulk schematic authoring from a design file (wishlist #2)
+            "apply_design_file": DesignFileCommands().apply_design_file,
+            # Board setup: set_board_rules, copy_stackup_from, set_neck_down,
+            # project_file_history (wishlist board setup section)
+            **board_setup_routes(self),
             "update_symbol_from_library": update_symbol_from_library,
             "add_library_symbol_property": add_library_symbol_property,
             # Assembly variants operate on the supplied files, not the loaded board.
@@ -1281,6 +1288,12 @@ class KiCADInterface(SchematicHandlersMixin):
         return result.get("_backend", "swig")
 
     def handle_command(self, command: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Run a command inside the .kicad_pro guard (snapshot, diff, restore lost settings)."""
+        from utils.project_file_guard import guarded
+
+        return guarded(self, command, params, lambda: self._handle_command(command, params))
+
+    def _handle_command(self, command: str, params: Dict[str, Any]) -> Dict[str, Any]:
         """Route command to appropriate handler, preferring IPC when available"""
         logger.info(f"Handling command: {command}")
         logger.debug(f"Command parameters: {params}")
@@ -1669,6 +1682,7 @@ class KiCADInterface(SchematicHandlersMixin):
     # project's schematic is open in KiCad (_refuse_if_schematic_open). Those in
     # _SCHEMATIC_WRITE_CONDITIONS write only when their parameters ask for it.
     _SCHEMATIC_MUTATING_COMMANDS = {
+        "apply_design_file",
         "add_hierarchical_sheet",
         "add_library_symbol_property",
         "add_no_connect",
@@ -1725,6 +1739,7 @@ class KiCADInterface(SchematicHandlersMixin):
     # Whether a call writes, read the same way and with the same defaults as
     # each handler reads its parameters.
     _SCHEMATIC_WRITE_CONDITIONS = {
+        "apply_design_file": lambda p: not bool(p.get("dryRun", False)),
         "apply_property_map": lambda p: not bool(p.get("dryRun", False)),
         "assign_lcsc": lambda p: not bool(p.get("dryRun", True))
         and str(p.get("write") or "schematic") == "schematic",

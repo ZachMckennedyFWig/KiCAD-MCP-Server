@@ -302,7 +302,7 @@ def test_create_netclass_persists_nets_and_reports_matches(tmp_path):
     pro = _project(tmp_path)
     board = _board_with_nets(tmp_path, BOARD_NETS)
     result = RoutingCommands(board).create_netclass(
-        {"name": "Power", "traceWidth": 1.0, "nets": ["/Power/+5V", "+12V"]}
+        {"name": "Power", "traceWidth": 1.0, "nets": ["/Power/+5V", "+12V"], "detail": "full"}
     )
     assert result["success"] is True, result
     data = json.loads(pro.read_text())

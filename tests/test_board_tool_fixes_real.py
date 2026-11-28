@@ -247,7 +247,13 @@ def test_create_netclass_persists_patterns_and_assigns_in_memory(pcbnew, tmp_pat
     assert "'/Power/+5V'" in wrong["warning"]
 
     result = cmds.create_netclass(
-        {"name": "Power", "traceWidth": 1.0, "clearance": 0.3, "nets": ["/Power/+5V"]}
+        {
+            "name": "Power",
+            "traceWidth": 1.0,
+            "clearance": 0.3,
+            "nets": ["/Power/+5V"],
+            "detail": "full",
+        }
     )
     assert result["success"] is True, result
     assert result["appliedInMemory"] is True, result.get("warning")

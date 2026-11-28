@@ -433,6 +433,11 @@ _NOT_SCHEMATIC_WRITERS = {
             "set_layer_constraints",
             "set_net_color",
             "set_voltage_clearance_rules",
+            # board-setup.ts
+            "set_board_rules",
+            "set_neck_down",
+            "project_file_history",
+            "copy_stackup_from",
         ],
         "writes the board or its .kicad_pro",
     ),

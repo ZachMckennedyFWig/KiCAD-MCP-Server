@@ -1696,11 +1696,18 @@ edit_schematic_component and set its value to an empty string.`,
       "path), carries values, fields, DNP and exclude-from-BOM to the board (new fields hidden on Fab), " +
       "and re-nets every pad; a pad its symbol has no pin for is cleared, as in F8. Footprints whose " +
       "library ID differs are listed in footprint_changes_pending and swapped only with " +
-      "replaceFootprints; parts with no symbol are deleted only with deleteUnusedFootprints. " +
-      "dryRun=true previews against the board file on disk and writes nothing. Returns {success, " +
-      "dryRun, message, netSource, pads_changed, pads_changed_count, footprints_added, " +
-      "footprints_renamed, footprints_updated, footprint_changes_pending, footprints_replaced, " +
-      "footprints_deleted, pads_cleared, nets_added, unmatched_pads, warnings}.",
+      "replaceFootprints; parts with no symbol are deleted only with deleteUnusedFootprints, which " +
+      "never deletes board-only items (mounting holes, fiducials, logos, hand-placed parts) unless " +
+      "their references are listed. refreshFromLibrary re-loads footprints whose library file " +
+      "changed under the same library ID. " +
+      "dryRun=true previews against the board file on disk and writes nothing. The reply is " +
+      "summary-first: counts (<list>_count) plus the first `limit` (default 10) items of each list " +
+      "(detail='full' for all): {success, dryRun, message, boardSource, netSource, " +
+      "unmatched_pads (named pads with no pin: the real problems, listed first), " +
+      "unnamed_pads_without_pin (paste/thermal/NPTH, counted only), pads_changed, " +
+      "pads_changed_by_net, footprints_added, footprints_renamed, footprints_updated, " +
+      "footprint_changes_pending, footprints_replaced, footprints_refreshed, footprints_deleted, " +
+      "footprints_kept_board_only, pads_cleared, nets_added, warnings}.",
     {
       schematicPath: z.string().describe("Absolute path to the .kicad_sch schematic file"),
       boardPath: z.string().describe("Absolute path to the .kicad_pcb board file"),
@@ -1720,14 +1727,34 @@ edit_schematic_component and set its value to an empty string.`,
             "rotation, side and symbol link (KiCad F8: 'Replace footprints with those specified by symbols').",
         ),
       deleteUnusedFootprints: z
-        .boolean()
+        .union([z.boolean(), z.array(z.string())])
         .optional()
         .describe(
-          "Delete footprints with no symbol in the schematic; board-only and locked footprints are kept, " +
-            "and a footprint whose symbol UUID matches a schematic symbol is renamed to it (re-annotation), " +
-            "never deleted (KiCad F8: 'Delete footprints with no symbols'). Refused, like replaceFootprints, " +
-            "while the board is open in KiCad (session pinned to IPC) unless dryRun.",
+          "true: delete footprints whose symbol was removed from the schematic. Board-only items are " +
+            "kept (board-only or exclude-from-BOM attribute, no symbol link, or no pad with a net: " +
+            "mounting holes, fiducials, logos) and listed in footprints_kept_board_only; locked " +
+            "footprints are kept; a footprint whose symbol UUID matches a schematic symbol is renamed " +
+            "(re-annotation), never deleted. A list of references deletes exactly those footprints " +
+            "(if they have no symbol), board-only or not. Refused, like replaceFootprints, while the " +
+            "board is open in KiCad (session pinned to IPC) unless dryRun.",
         ),
+      refreshFromLibrary: z
+        .union([z.boolean(), z.array(z.string())])
+        .optional()
+        .describe(
+          "Re-load these footprints (true = all) from their library under the same library ID, for " +
+            "a footprint file that changed (pads renamed, geometry fixed) while its lib ID did not. " +
+            "Position, side, rotation, fields and symbol link are kept (KiCad: 'Update footprints " +
+            "from library').",
+        ),
+      limit: z
+        .number()
+        .optional()
+        .describe("Items listed per list (default 10); counts are always complete"),
+      detail: z
+        .enum(["summary", "full"])
+        .optional()
+        .describe("'full' lists every item of every list (large on big boards)"),
       updateFootprints: z
         .boolean()
         .optional()
@@ -1744,13 +1771,16 @@ edit_schematic_component and set its value to an empty string.`,
       boardPath: string;
       dryRun?: boolean;
       replaceFootprints?: boolean;
-      deleteUnusedFootprints?: boolean;
+      deleteUnusedFootprints?: boolean | string[];
+      refreshFromLibrary?: boolean | string[];
+      limit?: number;
+      detail?: "summary" | "full";
       updateFootprints?: boolean;
       removeExtra?: boolean;
     }) => {
       const result = await callKicadScript("sync_schematic_to_board", args);
       return {
-        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        content: [{ type: "text", text: JSON.stringify(result) }],
       };
     },
   );
@@ -2588,12 +2618,16 @@ pin numbers (pin names are accepted as a fallback). Net names match either exact
 or on their last hierarchical path component, so "+5V" matches "/Power/+5V". Use
 "NC" (or null / "") for a pin that must stay unconnected.
 
+expectationsFile loads a large map from disk (JSON {ref: {pin: net}} / [{ref, pin, net}],
+or CSV rows ref,pin,net or REF.PIN,net), so a 1400-pin map costs no tool-call text.
+
 saveAs stores the merged expectation set (by name, default "default") in
 <project>/.kicad-mcp/connectivity.json; useStored re-runs a stored set (optionally
 merged with new expectations), so the check can be repeated after every edit at
 almost no token cost. Nothing in the design is modified.
 
-Returns only problems: {success, passed, message, checkedPins,
+Returns only problems, summary-first (each list holds the first \`limit\` items, with
+<key>Count totals): {success, passed, message, checkedPins,
 mismatches:[{ref, pin, pinfunction, expected, actual}], missing:[{ref, pin?, reason}],
 singlePinNets:[{net, ref, pin}] (named nets on the listed refs with one pin only),
 unexpectedNoConnects:[{ref, pin, net, expected?, reason?}], rootSchematic, savedTo?}.`,
@@ -2622,6 +2656,21 @@ unexpectedNoConnects:[{ref, pin, net, expected?, reason?}], rootSchematic, saved
         .string()
         .optional()
         .describe("Load the stored expectation set with this name (merged with expectations)"),
+      expectationsFile: z
+        .string()
+        .optional()
+        .describe(
+          "Path to a JSON ({ref: {pin: net}} or [{ref, pin, net}]) or CSV (ref,pin,net or " +
+            "REF.PIN,net) expectation map, e.g. a full 1400-pin map; merged with expectations",
+        ),
+      limit: z
+        .number()
+        .optional()
+        .describe("Problems listed per kind (default 10; counts are always complete)"),
+      detail: z
+        .enum(["summary", "full"])
+        .optional()
+        .describe("'full' lists every problem instead of the first `limit`"),
       timeout: z.number().optional().describe("kicad-cli timeout in seconds (default 120)"),
     },
     async (args: any) => {

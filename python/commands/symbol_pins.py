@@ -8,7 +8,8 @@ connect_to_net). Complements ``get_schematic_pin_locations`` (which reports pin
 coordinates only *after* a symbol has been placed on a schematic).
 
 Tools:
-  - list_symbol_pins:        pins for one symbol, read straight from the library file
+  - list_symbol_pins:        pins for one or more symbols, read straight from the library
+                             file (compact text ``1:PA0 2:PA1 ...`` for several symbols)
   - batch_list_symbol_pins:  pins for many symbols in one call (+ body bounding box)
 """
 
@@ -100,6 +101,35 @@ def _body_bbox(pins: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:
     }
 
 
+def _natural_key(number: str) -> List[Any]:
+    """Sort key that orders A2 before A10 and 9 before 10."""
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", number)]
+
+
+def compact_pins(pins: List[Dict[str, Any]], with_types: bool = False) -> str:
+    """``"1:PA0 2:PA1 ..."`` in natural pin-number order (``1:PA0/bidirectional`` with types).
+
+    Unnamed pins (``~``) show the number alone, so a resistor reads ``1 2``.
+    """
+    out = []
+    for p in sorted(pins, key=lambda p: _natural_key(str(p.get("number", "")))):
+        name = p.get("name", "")
+        item = str(p.get("number", ""))
+        if name and name != "~":
+            item += f":{name}"
+        if with_types:
+            item += f"/{p.get('type', '')}"
+        out.append(item)
+    return " ".join(out)
+
+
+def _wants_compact(params: Dict[str, Any], default: bool) -> bool:
+    fmt = params.get("format")
+    if fmt is None:
+        return default
+    return str(fmt).lower() == "compact"
+
+
 class SymbolPinCommands:
     """Handlers for symbol pin discovery tools. Stateless; each call builds its own loader."""
 
@@ -109,6 +139,11 @@ class SymbolPinCommands:
         try:
             symbol_spec = params.get("symbol", "")
             schematic_path = params.get("schematicPath")
+            many = params.get("symbols")
+            if isinstance(symbol_spec, list):
+                many, symbol_spec = symbol_spec, ""
+            if many:
+                return self._list_many(list(many), params)
 
             if not symbol_spec or ":" not in symbol_spec:
                 return {"success": False, "message": "symbol must be 'Library:SymbolName'"}
@@ -126,16 +161,53 @@ class SymbolPinCommands:
                     "suggestions": getattr(e, "suggestions", []),
                 }
 
-            return {
+            with_types = bool(params.get("withTypes", False))
+            result = {
                 "success": True,
                 "symbol": symbol_spec,
                 "pin_count": len(pins),
-                "pins": pins,
+                "compact": compact_pins(pins, with_types),
             }
+            if not _wants_compact(params, default=False):
+                result["pins"] = pins
+            return result
 
         except Exception as e:
             logger.error(f"Error listing symbol pins: {e}")
             return {"success": False, "message": str(e)}
+
+    def _list_many(self, symbols: List[str], params: Dict[str, Any]) -> Dict[str, Any]:
+        """Several symbols, one compact pin string each (``1:PA0 2:PA1 ...``)."""
+        schematic_path = params.get("schematicPath")
+        project_path = Path(schematic_path).parent if schematic_path else None
+        loader = DynamicSymbolLoader(project_path=project_path)
+        with_types = bool(params.get("withTypes", False))
+        full = not _wants_compact(params, default=True)
+        results: Dict[str, Any] = {}
+        errors: Dict[str, Any] = {}
+        for spec in symbols:
+            if not isinstance(spec, str) or ":" not in spec:
+                errors[str(spec)] = "symbol must be 'Library:SymbolName'"
+                continue
+            library_name, symbol_name = spec.split(":", 1)
+            try:
+                pins = _parse_symbol_pins(loader, library_name, symbol_name)
+            except ValueError as e:
+                errors[spec] = {"message": str(e), "suggestions": getattr(e, "suggestions", [])}
+                continue
+            entry: Dict[str, Any] = {
+                "pin_count": len(pins),
+                "compact": compact_pins(pins, with_types),
+            }
+            if full:
+                entry["pins"] = pins
+            results[spec] = entry
+        return {
+            "success": len(errors) == 0,
+            "format": "full" if full else "compact",
+            "symbols": results,
+            "errors": errors if errors else None,
+        }
 
     def batch_list_symbol_pins(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """List pins (+ body bounding box) for multiple symbols in a single call."""
@@ -144,6 +216,10 @@ class SymbolPinCommands:
             symbols = params.get("symbols", [])
             schematic_path = params.get("schematicPath")
             compact = bool(params.get("compact", False))
+            # format="compact": every symbol as one "1:PA0 2:PA1 ..." string plus its body
+            # bbox, instead of a JSON object (with coordinates) per pin.
+            compact_text = _wants_compact(params, default=False)
+            with_types = bool(params.get("withTypes", False))
 
             if not symbols:
                 return {"success": False, "message": "symbols list is required"}
@@ -168,6 +244,13 @@ class SymbolPinCommands:
                     continue
 
                 body_bbox = _body_bbox(pins)
+                if compact_text:
+                    results[symbol_spec] = {
+                        "pin_count": len(pins),
+                        "body_bbox": body_bbox,
+                        "compact": compact_pins(pins, with_types),
+                    }
+                    continue
                 is_symmetric_2pin = len(pins) == 2 and (
                     symbol_spec in COMPACT_SYMBOLS
                     or all(p.get("type", "") == "passive" for p in pins)

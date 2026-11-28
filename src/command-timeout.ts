@@ -101,6 +101,7 @@ export const LONG_RUNNING_COMMANDS = [
   // Batch schematic edits and whole-sheet passes
   "batch_add_components",
   "batch_add_and_connect",
+  "apply_design_file",
   "batch_connect",
   "batch_add_no_connects",
   "batch_edit_schematic_components",
@@ -146,6 +147,8 @@ export const CHECK_COMMANDS = [
   // Two kicad-cli DRC runs (rules before/after) on temporary copies.
   "add_drc_rule",
   "check_standards",
+  // Optional kicad-cli DRC before/after when verifyRule is set.
+  "set_neck_down",
 ] as const;
 
 /** Loading, saving and launching: usually quick, but a big project can exceed 30 s. */
@@ -182,6 +185,8 @@ export const MEDIUM_COMMANDS = [
   "import_lcsc_footprint",
   "datasheet_find",
   "datasheet_page",
+  "assert_connectivity",
+  "copy_stackup_from",
   "diff_snapshots",
   "restore_snapshot",
   // Routing workflows: a refined-grid or whole-board search, a board-wide

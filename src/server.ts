@@ -44,6 +44,8 @@ import { registerValidationTools } from "./tools/validation.js";
 import { registerFabBomTools } from "./tools/fab-bom.js";
 import { registerPartsWorkflowTools } from "./tools/parts-workflows.js";
 import { registerRouterTools } from "./tools/router.js";
+import { registerSchematicDesignFileTools } from "./tools/schematic-design-file.js";
+import { registerBoardSetupTools } from "./tools/board-setup.js";
 import {
   registerToolboxTools,
   ToolboxManager,
@@ -559,6 +561,8 @@ export class KiCADMcpServer {
     registerFabBomTools(server, this.callKicadScript.bind(this));
     registerCodeModeTools(server, this.callKicadScript.bind(this));
     registerPartsWorkflowTools(server, this.callKicadScript.bind(this));
+    registerSchematicDesignFileTools(server, this.callKicadScript.bind(this));
+    registerBoardSetupTools(server, this.callKicadScript.bind(this));
     // Register all resources
     registerProjectResources(server, this.callKicadScript.bind(this));
     registerBoardResources(server, this.callKicadScript.bind(this));

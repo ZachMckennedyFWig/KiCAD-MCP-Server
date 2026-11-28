@@ -472,7 +472,13 @@ class DrcRuleCommands:
         accepted: Optional[bool] = None
         notes = []
         if canary:
-            accepted = after_special.get(CANARY_NAME, 0) > 0
+            # Any assertion of ours firing proves KiCad loaded the file. The canary alone
+            # is not enough: kicad-cli reports at most KICAD_REPORT_CAP assertion failures,
+            # and a probe matching hundreds of tracks crowded the canary out, so a valid
+            # rule (A.hasNetclass('PWR')) was reported as rejected.
+            accepted = after_special.get(CANARY_NAME, 0) > 0 or any(
+                name.startswith(PROBE_PREFIX) and count > 0 for name, count in after_special.items()
+            )
             if not before_special.get(CANARY_NAME):
                 notes.append(
                     "The rules file was already being rejected by KiCad before this change "

@@ -294,25 +294,84 @@ Returns symbol references that can be used directly in schematics.`,
     },
   );
 
-  // List pins for a symbol from the library (no schematic needed)
+  // List pins for one or more symbols from the library (no schematic needed)
   server.tool(
     "list_symbol_pins",
-    "Return pin names, numbers, and types for a symbol directly from the library — no schematic required. Use this before add_schematic_component to discover pins for connect_to_net calls. Each pin has 'number' (e.g. '1', 'A5') and 'name' (e.g. 'FB', 'GND') — connect_to_net accepts either. Pass schematicPath to resolve project-local symbols. Returns close-match suggestions if the symbol name is slightly wrong.",
+    "Return pin numbers, names and types for one or more symbols directly from the library — no schematic required. Use this before add_schematic_component to discover pins for connect_to_net calls. Each pin has 'number' (e.g. '1', 'A5') and 'name' (e.g. 'FB', 'GND') — connect_to_net accepts either. Pass `symbols` (a list) to get several symbols in one call as compact text, one line each: 'MCU_ST:STM32F103C8Tx (48): 1:VBAT 2:PC13 3:PC14 …' (natural pin order; unnamed pins show the number only). A single `symbol` is listed one pin per line with its type unless format='compact'. Pass schematicPath to resolve project-local symbols. Returns close-match suggestions if the symbol name is slightly wrong.",
     {
       symbol: z
         .string()
+        .optional()
         .describe("Symbol in 'Library:SymbolName' format (e.g., Device:R, Connector:Conn_01x04)"),
+      symbols: z
+        .array(z.string())
+        .optional()
+        .describe("Several symbols in one call; answered in compact text form by default"),
+      format: z
+        .enum(["compact", "full"])
+        .optional()
+        .describe(
+          "'compact' = one '1:PA0 2:PA1 …' line per symbol; 'full' = one line per pin with type " +
+            "(default: compact for `symbols`, full for a single `symbol`)",
+        ),
+      withTypes: z
+        .boolean()
+        .optional()
+        .describe("In compact form, append each pin's electrical type: '1:PA0/bidirectional'"),
       schematicPath: z
         .string()
         .optional()
         .describe("Path to .kicad_sch — enables project-local sym-lib-table lookup"),
     },
-    async (args: { symbol: string; schematicPath?: string }) => {
+    async (args: {
+      symbol?: string;
+      symbols?: string[];
+      format?: "compact" | "full";
+      withTypes?: boolean;
+      schematicPath?: string;
+    }) => {
+      if (!args.symbol && !(args.symbols && args.symbols.length)) {
+        return {
+          content: [{ type: "text", text: "Failed to list pins: pass symbol or symbols" }],
+          isError: true,
+        };
+      }
       const result = await callKicadScript("list_symbol_pins", args);
+      if (result.symbols && typeof result.symbols === "object") {
+        const lines: string[] = [];
+        for (const [sym, data] of Object.entries(result.symbols as Record<string, any>)) {
+          if (data.pins && result.format === "full") {
+            lines.push(`${sym} — ${data.pin_count} pin(s):`);
+            for (const p of data.pins) lines.push(`  ${p.number} ${p.name} ${p.type}`);
+          } else {
+            lines.push(`${sym} (${data.pin_count}): ${data.compact}`);
+          }
+        }
+        for (const [sym, err] of Object.entries((result.errors || {}) as Record<string, any>)) {
+          const hint = err.suggestions?.length
+            ? ` (did you mean: ${err.suggestions.join(", ")}?)`
+            : "";
+          lines.push(`✗ ${sym}: ${err.message || err}${hint}`);
+        }
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          ...(Object.keys(result.symbols).length === 0 ? { isError: true as const } : {}),
+        };
+      }
       if (result.success) {
-        if (result.pins.length === 0) {
+        if (result.pin_count === 0) {
           return {
             content: [{ type: "text", text: `Symbol ${result.symbol} has no pins.` }],
+          };
+        }
+        if (!result.pins) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `${result.symbol} (${result.pin_count}): ${result.compact}`,
+              },
+            ],
           };
         }
         const lines = result.pins.map(
@@ -360,8 +419,25 @@ Returns symbol references that can be used directly in schematics.`,
         .boolean()
         .optional()
         .describe("If true, omit per-pin detail for standard 2-pin symmetric passives."),
+      format: z
+        .enum(["compact", "full"])
+        .optional()
+        .describe(
+          "'compact' = one '1:PA0 2:PA1 …' line per symbol plus its body size, no coordinates " +
+            "(default 'full': every pin with symbol-local coordinates)",
+        ),
+      withTypes: z
+        .boolean()
+        .optional()
+        .describe("In compact form, append each pin's electrical type: '1:PA0/bidirectional'"),
     },
-    async (args: { symbols: string[]; schematicPath?: string; compact?: boolean }) => {
+    async (args: {
+      symbols: string[];
+      schematicPath?: string;
+      compact?: boolean;
+      format?: "compact" | "full";
+      withTypes?: boolean;
+    }) => {
       const result = await callKicadScript("batch_list_symbol_pins", args);
       if (result.success !== false || (result.symbols && Object.keys(result.symbols).length > 0)) {
         const lines: string[] = [];
@@ -369,7 +445,9 @@ Returns symbol references that can be used directly in schematics.`,
           const d = data as any;
           const bb = d.body_bbox;
           const bboxStr = bb ? ` | body ${bb.width.toFixed(2)}×${bb.height.toFixed(2)}mm` : "";
-          if (d.is_symmetric && d.compact) {
+          if (typeof d.compact === "string") {
+            lines.push(`${sym} (${d.pin_count})${bboxStr}: ${d.compact}`);
+          } else if (d.is_symmetric && d.compact) {
             lines.push(`${sym} — ${d.pin_count} pin(s), symmetric${bboxStr}`);
           } else {
             const pinLines = (d.pins || []).map((p: any) => {
