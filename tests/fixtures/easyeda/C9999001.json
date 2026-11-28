@@ -1,0 +1,48 @@
+{
+ "success": true,
+ "code": 0,
+ "result": {
+  "uuid": "synthetic",
+  "title": "TEST-PART-1",
+  "description": "Synthetic EasyEDA-format fixture (not library data)",
+  "lcsc": {
+   "number": "C9999001"
+  },
+  "packageDetail": {
+   "uuid": "synthetic-pkg",
+   "title": "TEST-PKG_SYNTH",
+   "dataStr": {
+    "head": {
+     "docType": "4",
+     "x": 4000,
+     "y": 3000,
+     "c_para": {
+      "package": "TEST-PKG_SYNTH"
+     }
+    },
+    "canvas": "",
+    "shape": [
+     "PAD~RECT~3990~3000~4~2~1~GND~1~0~3988 2999 3992 2999 3992 3001 3988 3001~0~gge1~0~~Y~0",
+     "PAD~RECT~4010~3000~4~2~1~GND~1&#96;~0~4009 2998 4011 2998 4011 3002 4009 3002~90~gge2~0~~Y~0",
+     "PAD~OVAL~4000~2990~4.7244~7.0866~11~~2~1.5748~4000 2988.8189 4000 2991.1811~0~gge3~4.7244~4000 2990.7874 4000 2989.2126~Y~0",
+     "PAD~ELLIPSE~4020~2990~6~6~11~~3~1.5~~0~gge4~0~~Y~0",
+     "PAD~POLYGON~4024~3006~8~8~1~~4~0~4020 3002 4028 3002 4028 3004 4022 3004 4022 3010 4020 3010~0~gge5~0~~Y~0",
+     "PAD~POLYGON~3980~3010~4~2~1~~5~0~3978 3009 3982 3009 3982 3011 3978 3011 3978 3009~0~gge6~0~~Y~0",
+     "PAD~RECT~3980~2990~2~2~2~~6~0~~0~gge7~0~~Y~0",
+     "PAD~ELLIPSE~3970~3000~5~5~11~~~1.9685~~0~gge8~0~~N~0",
+     "HOLE~4000~3020~2~gge9~0",
+     "TRACK~0.6~3~~3975 2985 4025 2985 4025 3015 3975 3015 3975 2985~gge10~0",
+     "TRACK~0.4~10~~3970 2980 4030 2980~gge11~0",
+     "CIRCLE~3972~2984~1~0.6~3~gge12~0",
+     "ARC~0.6~3~~M3995,3010 A5,5 0 0 1 4005,3010~~gge13~0",
+     "SOLIDREGION~99~~M 3976 2986 L 4024 2986 L 4024 3014 L 3976 3014 Z ~solid~gge14~~~~0",
+     "SOLIDREGION~100~~M 3988 2999 L 3992 2999 L 3992 3001 Z~solid~gge15~~~~0",
+     "SOLIDREGION~3~~M 4026 2986 L 4028 2986 L 4028 2988 Z~solid~gge16~~~~0",
+     "RECT~3978~2988~44~24~0.4~gge17~13~0",
+     "TEXT~N~4000~2980~0.8~0~0~3~~4.5~TEST~M 1 1~none~gge18~~0",
+     "SVGNODE~{\"gId\": \"g1_outline\", \"nodeName\": \"g\", \"nodeType\": 1, \"layerid\": \"19\", \"attrs\": {\"c_width\": \"50\", \"c_height\": \"30\", \"c_rotation\": \"0,0,90\", \"z\": \"-1\", \"c_origin\": \"4002,3001\", \"uuid\": \"0123456789abcdef0123456789abcdef\", \"c_etype\": \"outline3D\", \"id\": \"g1_outline\", \"title\": \"TEST-PKG\", \"layerid\": \"19\"}, \"childNodes\": []}"
+    ]
+   }
+  }
+ }
+}

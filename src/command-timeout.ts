@@ -176,6 +176,12 @@ export const MEDIUM_COMMANDS = [
   "apply_property_map",
   "jlc_bom_report",
   "jlc_find_alternative",
+  // Parts workflows: netlist export + catalog scans, EasyEDA/datasheet downloads
+  "assign_lcsc",
+  "suggest_divider",
+  "import_lcsc_footprint",
+  "datasheet_find",
+  "datasheet_page",
   "diff_snapshots",
   "restore_snapshot",
   // Routing workflows: a refined-grid or whole-board search, a board-wide

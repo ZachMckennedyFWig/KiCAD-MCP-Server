@@ -439,6 +439,7 @@ try:
     from commands.hierarchical_place import HierarchicalPlaceCommands
     from commands.impedance import ImpedanceCommands
     from commands.jlc_sourcing import jlc_bom_report, jlc_find_alternative
+    from commands.lcsc_assign import assign_lcsc
     from commands.jlcpcb import JLCPCBClient, test_jlcpcb_connection
     from commands.jlcpcb_parts import JLCPCBPartsManager
     from commands.library import (
@@ -454,6 +455,7 @@ try:
         set_library_table_uri,
     )
     from commands.net_copper import NetCopperCommands
+    from commands.parts_routes import parts_routes
     from commands.pcb_import import PcbImportCommands
     from commands.project import ProjectCommands
     from commands.routing import RoutingCommands
@@ -641,6 +643,11 @@ class KiCADInterface(SchematicHandlersMixin):
             "apply_property_map": apply_property_map,
             "jlc_bom_report": jlc_bom_report,
             "jlc_find_alternative": jlc_find_alternative,
+            # LCSC picking, dividers, EasyEDA footprints, datasheet pages (wishlist #9, #10).
+            # assign_lcsc is listed here (not only in parts_routes) because it writes
+            # schematics and the open-schematic guard checks routes by name.
+            "assign_lcsc": assign_lcsc,
+            **parts_routes(),
             "fab_package": fab_package,
             "list_snapshots": self.snapshot_commands.list_snapshots,
             "restore_snapshot": self.snapshot_commands.restore_snapshot,
@@ -1661,6 +1668,7 @@ class KiCADInterface(SchematicHandlersMixin):
         "add_sheet_pin",
         "annotate_schematic",
         "apply_property_map",
+        "assign_lcsc",
         "autoplace_schematic_fields",
         "backannotate_footprints",
         "batch_add_and_connect",
@@ -1706,6 +1714,8 @@ class KiCADInterface(SchematicHandlersMixin):
     # each handler reads its parameters.
     _SCHEMATIC_WRITE_CONDITIONS = {
         "apply_property_map": lambda p: not bool(p.get("dryRun", False)),
+        "assign_lcsc": lambda p: not bool(p.get("dryRun", True))
+        and str(p.get("write") or "schematic") == "schematic",
         "backannotate_footprints": lambda p: not bool(p.get("dryRun", False)),
         "enrich_datasheets": lambda p: not bool(p.get("dry_run", False)),
         "lint_offgrid": lambda p: bool(p.get("fix", False)),

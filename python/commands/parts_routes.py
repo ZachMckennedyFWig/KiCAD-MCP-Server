@@ -1,0 +1,25 @@
+"""Command routes for the parts workstream: dividers, EasyEDA import, datasheets.
+
+``assign_lcsc`` is routed by name in ``kicad_interface`` (it writes schematics, and the
+open-schematic guard checks those routes literally).
+
+Kept in one place so ``kicad_interface`` needs a single import and a single
+``**parts_routes()`` entry. None of these commands touch the in-memory board.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Dict
+
+
+def parts_routes() -> Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]]:
+    from commands.datasheet_pdf import datasheet_find, datasheet_page
+    from commands.easyeda_import import import_lcsc_footprint
+    from commands.lcsc_assign import suggest_divider
+
+    return {
+        "suggest_divider": suggest_divider,
+        "import_lcsc_footprint": import_lcsc_footprint,
+        "datasheet_find": datasheet_find,
+        "datasheet_page": datasheet_page,
+    }

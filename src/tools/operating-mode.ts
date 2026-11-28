@@ -98,6 +98,11 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   // restore_snapshot and run_pcbnew_script write the design: never here.
   "jlc_bom_report",
   "jlc_find_alternative",
+  // Catalog-only divider maths; datasheet search and page images (downloads go to
+  // the cache; datasheet_page writes a file only when given outputPath).
+  "suggest_divider",
+  "datasheet_find",
+  "datasheet_page",
   "list_snapshots",
   "diff_snapshots",
   // Board inspection. run_drc and get_drc_violations write a JSON report next

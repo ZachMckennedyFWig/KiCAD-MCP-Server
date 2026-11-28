@@ -375,6 +375,7 @@ export const toolCategories: ToolCategory[] = [
       "import_3d_model",
       "add_footprint_3d_model",
       "add_component_3d_model",
+      "import_lcsc_footprint",
     ],
   },
   {
@@ -397,6 +398,10 @@ export const toolCategories: ToolCategory[] = [
       "jlc_find_alternative",
       "get_datasheet_url",
       "enrich_datasheets",
+      "assign_lcsc",
+      "suggest_divider",
+      "datasheet_find",
+      "datasheet_page",
     ],
   },
   {
