@@ -169,13 +169,23 @@ class DynamicSymbolLoader:
         except Exception:  # pragma: no cover - defensive; helper is stdlib-only
             root_symbol_dirs = []
 
+        # Symbols under every installed macOS bundle (#543).
+        try:
+            from utils.kicad_roots import macos_kicad_apps
+
+            macos_symbol_dirs = [
+                app / "Contents" / "SharedSupport" / "symbols" for app in macos_kicad_apps()
+            ]
+        except Exception:  # pragma: no cover - defensive; helper is stdlib-only
+            macos_symbol_dirs = []
+
         possible_paths = root_symbol_dirs + [
             Path("C:/Program Files/KiCad/10.0/share/kicad/symbols"),
             Path("/usr/share/kicad/symbols"),
             Path("/usr/local/share/kicad/symbols"),
             Path("C:/Program Files/KiCad/9.0/share/kicad/symbols"),
             Path("C:/Program Files/KiCad/8.0/share/kicad/symbols"),
-            Path("/Applications/KiCad/KiCad.app/Contents/SharedSupport/symbols"),
+            *macos_symbol_dirs,
             Path.home() / ".local" / "share" / "kicad" / "10.0" / "symbols",
             Path.home() / ".local" / "share" / "kicad" / "9.0" / "symbols",
             Path.home() / "Documents" / "KiCad" / "10.0" / "3rdparty" / "symbols",
@@ -410,6 +420,14 @@ class DynamicSymbolLoader:
         result = os.path.expanduser(result)
         if base_dir is not None and not os.path.isabs(result) and "${" not in result:
             result = str(Path(base_dir) / result)
+        # A bare absolute row into a moved macOS bundle: re-root it (#543).
+        result_path = Path(result)
+        if result_path.is_absolute() and not result_path.exists():
+            from utils.kicad_roots import reroot_kicad_app_path
+
+            for rerooted in reroot_kicad_app_path(result_path):
+                if rerooted.exists():
+                    return str(rerooted)
         return result
 
     # ------------------------------------------------------------------ #

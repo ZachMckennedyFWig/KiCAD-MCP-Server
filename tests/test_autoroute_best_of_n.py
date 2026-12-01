@@ -3,8 +3,8 @@
 Mocks subprocess + pcbnew so the test verifies the orchestration without
 actually invoking Freerouting or KiCad. Specifically:
 
-  - attempts=1 preserves single-attempt behaviour (no `attempts`/
-    `passSchedule` in response, no per-attempt `_best.ses` snapshotting).
+  - attempts=1 runs once (no per-attempt `_best.ses` snapshotting); the reply still lists
+    its one attempt (`attempts` is never missing, MCP_ISSUES #71).
   - attempts>1 runs N times and imports the highest-scoring SES.
   - One failing attempt doesn't abort the whole best-of-N run.
   - The pass schedule wraps when attempts > len(schedule).
@@ -116,7 +116,7 @@ def _patch_exec_mode(cc):
 
 @pytest.mark.unit
 def test_single_attempt_default_keeps_legacy_response_shape(workdir, fake_jar):
-    """attempts=1 (or omitted): no `attempts` list in response."""
+    """attempts=1 (or omitted): one run, reported as a one-entry `attempts` list (#71)."""
     cc = _make_cmds(workdir / "test.kicad_pcb")
     _patch_exec_mode(cc)
     ses_path = workdir / "test.ses"
@@ -140,7 +140,8 @@ def test_single_attempt_default_keeps_legacy_response_shape(workdir, fake_jar):
         )
 
     assert out["success"], out
-    assert "attempts" not in out, "single-attempt response must not include attempts list"
+    assert [a["attempt"] for a in out["attempts"]] == [1], out["attempts"]
+    assert out["attempts"][0]["ok"] is True
     assert "best_attempt" not in out
     assert sp.run.call_count == 1
 

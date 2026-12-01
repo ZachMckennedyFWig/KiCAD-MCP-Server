@@ -59,6 +59,8 @@ Runs Python code inside the worker process, on the main command thread, with:
 | `kicad.search(query)`, `kicad.help(name)`             | `kicad_search` from inside a program                                                                            |
 | `kicad.wait(jobId, timeoutSec)`                       | waits for a worker background job and returns its `job_status` reply                                            |
 | `kicad.show(image)`                                   | returns an image with the reply (a result dict, a .png/.jpg path, bytes or a PIL image)                         |
+| `kicad.checkpoint(label)`, `kicad.revert(label)`      | snapshot the board as it is in memory / put memory and file back to it (see [Keep if better](#keep-if-better))  |
+| `kicad.measure()`, `kicad.keep_if_better(fn, kind)`   | the keep rule's metrics; checkpoint, run `fn`, measure, keep or revert                                          |
 | `board`, `pcbnew`                                     | the live `pcbnew.BOARD` (refreshed when an operation reloads it) and the module                                 |
 | `mm(v)`, `to_mm(v)`                                   | millimetres to internal units (nm) and back                                                                     |
 | `footprint("U1")`, `save()`                           | a footprint by reference; write the board now                                                                   |
@@ -205,6 +207,73 @@ In a realtime session (the board open in KiCad, IPC backend) operations run
 over IPC exactly as tool calls do, and KiCad's own save applies; `board` is
 then the server's file-based copy, not the board in the KiCad window.
 
+## Keep if better
+
+Finishing steps are transactional (MCP_UPGRADE_SPEC section 1): snapshot, try, measure, keep
+or revert. Four helpers make that one line:
+
+| Helper                                                                                 | What it does                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kicad.checkpoint(label=None)`                                                         | writes the board **as it is in memory** (unsaved edits included) plus the project's `.kicad_pro` / `.kicad_dru` into `<project>/snapshots/checkpoint_<time>_<label>/` (a `snapshot_project`-style snapshot with a manifest; `list_snapshots` / `restore_snapshot` see it). About 0.4 s on a 6,500-track board. Returns `{id, label, files, seconds}`. The newest 30 are kept (`KICAD_MCP_CHECKPOINT_KEEP`).                              |
+| `kicad.revert(label=None)`                                                             | puts the board back: writes the files that differ from the checkpoint and reloads the board in memory through the server's own reload path (no safety snapshot; the state being dropped is the one you asked to drop). Default: the last checkpoint of this program; a label or any snapshot id also works. `board` refers to the reloaded board afterwards. With `save=false` the board file is rewritten too (that is how it reloads). |
+| `kicad.measure(nets=None, drc=True, timeoutSec=600)`                                   | `utils.keep_rule.measure`: KiCad DRC with refilled zones on a saved copy of the in-memory board, giving `realOpens` (unconnected items minus those between two board outlines of a panel), `unconnected`, `crossesBoards`, `drcErrors` (errors by type, unconnected and parity excluded), `drcErrorCount`, plus `underWidthMm`, `viaInPad`, `vias`, `trackMm`.                                                                           |
+| `kicad.keep_if_better(fn, kind="completion", secondary=None, label=None, before=None)` | measure (unless `before` is given), checkpoint, `fn()`, measure, then keep or revert by the keep rule. Returns `{kept, reason, delta, before, after, checkpoint, value}`; an exception in `fn` reverts and returns `kept: false`.                                                                                                                                                                                                        |
+
+The keep rule (`utils.keep_rule.better`):
+
+```
+completion: after.realOpens <  before.realOpens and after.drcErrors <= before.drcErrors
+quality:    after.realOpens <= before.realOpens and after.drcErrors <= before.drcErrors
+```
+
+`secondary` (quality steps) names a lower-is-better metric (`underWidthMm`, `viaInPad`,
+`vias`, `trackMm`) or is a callable `(after, before) -> bool`; with it the metric must not get
+worse and something must improve, so a no-op step is reverted.
+
+```python
+m = kicad.measure()
+for net in ["UI_INT_N", "+3V3"]:
+    r = kicad.keep_if_better(lambda: kicad.call("route_connection", {"net": net}), before=m)
+    m = r["after"] if r["kept"] else r["before"]
+    print(net, r["kept"], r["reason"])
+r = kicad.keep_if_better(lambda: kicad.widen_tracks(nets=["+5V"], targetWidth=0.3), kind="quality",
+                         secondary="underWidthMm", before=m)
+```
+
+Each measure runs one kicad-cli DRC (about 50 s on BC_Player), so give the program a
+`timeoutSec` to match, or run it with `async: true`.
+
+Three finishing tools run the keep rule themselves, around one batch of changes, and revert
+only what a new DRC error names (spec 3.1, 3.2, 3.8). They need no `keep_if_better` wrapper:
+
+```python
+kicad.repair_slivers()                         # sub-0.01 mm clearance slivers -> moved
+kicad.widen_tracks(toClassWidth=True)          # power copper to class width, DRC-checked
+kicad.fix_via_in_pad(mode="nudge")             # vias out of SMD pads, with stubs
+r = kicad.fix_via_in_pad(mode="auto")          # nudge, then reroute the rest
+print(r["needsPofv"]["count"], r["needsPofv"].get("fabNote", {}).get("option"))
+```
+
+
+### Finishing the last opens
+
+The completion tools (category `routing_workflows`) apply the keep rule themselves, one window or job
+at a time, so a program only chains them (spec section 1, stage C):
+
+```python
+kicad.plan_escapes(onlyBare=True, fixedAll=True)            # C1: escapes for bare fine-pitch pins
+r = kicad.complete_opens(rounds=2, margin=3, budget=900, logFile="complete_opens.jsonl")
+print(r["before"], "->", r["after"], r["kept"], "of", r["windows"])
+r = kicad.resolve_boxed_pins(radius=2.0, neighbourMm=0.85)   # joint planner; or sourceBoard=...
+kicad.apply_escape_template(ref="U401", pad="50", sourceBoard=src, dryRun=True)  # pinout check
+kicad.resolve_hotspot(ref="U901", pad="28", orders=3)
+```
+
+Each window costs an autoroute `budget` plus two DRC measures, so call `complete_opens` and
+`resolve_boxed_pins` with `async=True` (a pool worker on a copy of the board; `job_status`
+shows the window being worked on; `job_apply` writes the result) unless the program's
+`timeoutSec` covers them. `dryRun=True` lists the windows / boxed-pin jobs first.
+
 ## Timeouts
 
 The program is stopped at `timeoutSec`: the clock is checked before every
@@ -216,6 +285,31 @@ when the program ends, so a client can wait on it instead of polling
 `job_status`). Inside a program, `kicad.autoroute(async_=True,
 notifyFile=...)` and `kicad.route_nets(...)` take `notifyFile` too; the worker
 writes the file when its job ends.
+
+Routes with their own budget (`route_nets`, `route_connection`, `route_diff_pair`:
+`maxSeconds`) are cut to what is left of `timeoutSec` minus 30 s, so their reply (the write,
+the check of the written copper with the `.kicad_dru` rules, the audit) comes back before the
+program's deadline; the reply then carries `budgetClamped: {param, asked, used}`. Give the
+program a `timeoutSec` larger than the budget you ask for, or call it with `async_=True`.
+
+### A* building blocks for completion windows
+
+`kicad.route_connection(net=..., from_=..., to=..., relaxed=True)` returns a path where other
+nets' unlocked tracks and vias were only a cost (`otherNetCost`, default 20 x the step), with
+`relaxed.crossedNets` (`{net: [uuid, ...]}`): the copper a corridor window has to rip for a
+long open (spec 3.4). Nothing is written. The same primitive is
+`commands.astar_router.relaxed_path(board, net, frm, to, ...)` for server code.
+
+```python
+r = kicad.route_connection(net="UI_DATA", from_={"ref": "U1101", "pad": "28"},
+                           to={"ref": "J801", "pad": "3"}, relaxed=True)
+rip = [u for uuids in r["relaxed"]["crossedNets"].values() for u in uuids]
+```
+
+`route_connection(ripupRadius=2.5, rerouteWith="freerouting", rerouteSeconds=300)` rips the
+copper around a boxed-in end, routes the stuck net, lets Freerouting re-route the ripped nets
+and keeps the step only when the keep rule says it is better (it measures and reverts by
+itself: no `keep_if_better` around it).
 
 ## Tool layouts
 
@@ -264,6 +358,18 @@ leaves ownership in KiCad (`RemoveNative` only), so `board.Remove` no longer
 corrupts the worker: an item that is re-added with `board.Add` works, one that is
 not is leaked rather than freed, and the reply warns and names
 `kicad.remove_items`. Operations the program calls keep KiCad's own `Remove`.
+
+The guard (`python/utils/swig_remove_guard.py`) sits on `BOARD_ITEM_CONTAINER`, the
+only class whose Python wrapper hands ownership over; `BOARD`, `FOOTPRINT`,
+`PCB_GROUP` and `PCB_TABLE` inherit it, so `footprint.Remove(pad)` and
+`board.Remove(zone)` are covered too. It is a rewrite rather than a refusal: a
+program that detaches an item and re-adds it (moving it to another container)
+keeps working. `board.Delete(item)` is left alone (KiCad deletes the item and
+clears the wrapper; it is what `remove_items` uses), and so is a hand-written
+`RemoveNative(item)` followed by `item.thisown = 1`. `run_pcbnew_script` installs
+the same guard in its child process (MCP_ISSUES #31: there a `Remove` broke the
+script's own later lookups), and its reply counts the redirected removals in
+`removeRedirected`.
 
 ### A broken or wedged worker
 

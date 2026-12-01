@@ -139,7 +139,9 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
       "and fabs charge for via-in-pad filling. Each via is classified against the SMD pads on " +
       "its layers: drillInside (the whole drill inside the pad copper) or touching (the via's " +
       "copper overlaps the pad); sameNet vs otherNet (an other-net via in a pad is a short DRC " +
-      "already reports). Exposed/thermal pads are skipped unless includeExposedPads. Returns " +
+      "already reports). Exposed/thermal pads are skipped unless includeExposedPads. Same-net " +
+      "leftovers get a fab-option note (fabOption: JLC POFV, epoxy filled & capped, with its " +
+      "cost impact for the board's layer count, and the first leftovers). Returns " +
       "{counts: {viasScanned, flagged, drillInside, touching, sameNet, otherNet, exposedSkipped}, " +
       "byFootprint, byNet, items[]: {via (uuid prefix), pad 'REF.PAD', net, class, at, drill, " +
       "footprint, padNet? (other net), alsoOverlaps?}}. run_drc's summary carries the same " +
@@ -167,14 +169,56 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
       "keepLocked and skipNets are skipped with a reason. Zones are not refilled: run " +
       "refill_zones and run_drc afterwards. Returns {counts: {flagged, fixed, restored, skipped, " +
       "planned?}, fixedBy (removed/planeVia/route), skippedBy, fixed[], restored[] (with " +
-      "reasons), skipped[], planned[] (dryRun), unconnected {before, after}, stubsTrimmed}.",
+      "reasons), skipped[], planned[] (dryRun), unconnected {before, after}, stubsTrimmed}. " +
+      "mode 'nudge' (MCP_ISSUES #66/#73) instead moves each via just out of its pad (shortest " +
+      "legal spot: clearance on every layer, hole-to-hole, off every SMD pad) with a stub on the " +
+      "pad layer and stubs back to the old spot on layers where tracks ended there (pads on " +
+      "either side); one DRC then puts back any move a new error names or within 1.5 mm of a " +
+      "new open, and a verify DRC keeps the rest only if opens/DRC did not rise. 'auto' = " +
+      "nudge, then reroute the rest. Nudge/auto skip high-speed nets (skipNetsRegex, " +
+      "skipClasses), pads over largePadMm and locked vias, and reply {counts: {nudged, " +
+      "reverted, noSpot, skipped, rerouted?}, viaInPad {before, after}, drc, keepRule, " +
+      "nudged[], reverted[], needsPofv {count, items, fabNote}}.",
     {
       ...viaInPadFilters,
+      mode: z
+        .enum(["reroute", "nudge", "auto"])
+        .optional()
+        .describe("reroute (default): remove + reconnect; nudge: move out with stubs; auto: both"),
+      skipNetsRegex: z
+        .string()
+        .optional()
+        .describe(
+          "nudge/auto: leave vias of nets matching this regex (default " +
+            "'^(SATA_|HSE_|TUSB_X|TUSB_D[PM]|USB_|MAIN_D[PM])'; '' = none)",
+        ),
+      skipClasses: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "nudge/auto: net classes treated as high-speed (default: impedance-named, e.g. USB90)",
+        ),
+      largePadMm: z
+        .number()
+        .min(0)
+        .optional()
+        .describe("nudge/auto: skip pads larger than this on both sides (default 1.6; 0 = off)"),
+      reachMm: z
+        .number()
+        .optional()
+        .describe("nudge/auto: search this far beyond the pad for a via spot (default 1.2)"),
+      verify: z
+        .boolean()
+        .optional()
+        .describe("nudge/auto: re-run DRC after put-backs, keep rule on it (default true)"),
       includeTouching: z
         .boolean()
         .optional()
         .describe("Also vias whose copper only touches a pad (default false: drill inside only)"),
-      keepLocked: z.boolean().optional().describe("Skip locked vias (default false: fix them too)"),
+      keepLocked: z
+        .boolean()
+        .optional()
+        .describe("Skip locked vias (default: false for reroute, true for nudge/auto)"),
       skipNets: z
         .array(z.string())
         .optional()
@@ -329,10 +373,51 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
       "reverts those that cut a pad off from its pour (e.g. a starved thermal spoke). Returns " +
       "{counts: {widened, limited, skipped}, skippedByReason, byNet, limited[], widened[], " +
       "skipped[], nearFinePitch?, keepIf?: {checked, before, after, kept, reverted, " +
-      "newlyUnconnected?}}.",
+      "newlyUnconnected?}}. toClassWidth (spec 3.1): power-class segments longer than minLen " +
+      "go to their net-class width (clearance model, fine-pitch guard, keepIf as above); a " +
+      "KiCad DRC then reverts each segment named in a new clearance/short/crossing/edge/hole/" +
+      "dangling error or within 1.5 mm of a new open, the reverted ones retry at the next " +
+      "retryFactors entry (old + f x (class - old)), and the step is kept only if opens and " +
+      "DRC errors did not rise. Replies {underWidth {before, after}, widenedByFactor, " +
+      "reverted[] (reasons), drc {before, after, runs}, keepRule}.",
     {
-      nets: z.array(z.string()).min(1).describe("Nets to widen (names/globs)"),
-      targetWidth: z.number().positive().describe("Wanted width in mm"),
+      nets: z
+        .array(z.string())
+        .optional()
+        .describe("Nets to widen (names/globs); required unless toClassWidth"),
+      targetWidth: z
+        .number()
+        .positive()
+        .optional()
+        .describe("Wanted width in mm; required unless toClassWidth"),
+      toClassWidth: z
+        .boolean()
+        .optional()
+        .describe("Widen power-class copper to its net-class width, DRC-checked (spec 3.1)"),
+      classes: z
+        .array(z.string())
+        .optional()
+        .describe("toClassWidth: these net classes (default: classes wider than Default)"),
+      revertOnDrc: z
+        .boolean()
+        .optional()
+        .describe("toClassWidth: DRC-driven revert and keep rule (default true)"),
+      retryFactors: z
+        .array(z.number())
+        .optional()
+        .describe("toClassWidth: fractions of the gap to class width, tried in turn ([1.0, 0.75])"),
+      minLen: z
+        .number()
+        .min(0)
+        .optional()
+        .describe("toClassWidth: shorter segments are pad neck-downs and stay (default 0.6 mm)"),
+      drcRounds: z
+        .number()
+        .int()
+        .min(1)
+        .max(6)
+        .optional()
+        .describe("toClassWidth: DRC runs per factor until nothing is reverted (default 2)"),
       minWidth: z
         .number()
         .positive()
@@ -347,6 +432,47 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
       ...mutation,
     },
     async (args) => formatKicadResult(await callKicadScript("widen_tracks", args)),
+  );
+
+  server.tool(
+    "repair_slivers",
+    "Fix hairline clearance errors a router leaves (MCP_ISSUES #74: e.g. 0.1481 of 0.15 mm " +
+      "against a solder-jumper pad). Runs KiCad DRC; for each clearance error with a shortfall " +
+      "under maxShortfall naming an unlocked straight track, moves the segment away along the " +
+      "separating normal by shortfall + margin (dragging the segments joined to its ends), " +
+      "else only its nearer endpoint, else the other, each checked against KiCad's real pad " +
+      "polygons and per-pair clearances; else (reroute) rips it and re-routes that connection " +
+      "with A*. A second DRC puts back fixes whose sliver remains or that a new error names; " +
+      "kept only if DRC errors dropped and real opens did not rise. Returns {counts: {slivers, " +
+      "fixed, failed, unfixable}, fixedBy, fixed[], failed[] (reasons), drc {before, after}, " +
+      "keepRule}.",
+    {
+      maxShortfall: z
+        .number()
+        .positive()
+        .optional()
+        .describe("Only clearance errors short by less than this (default 0.01 mm)"),
+      margin: z
+        .number()
+        .min(0)
+        .optional()
+        .describe("Extra distance beyond the shortfall (default 0.005 mm)"),
+      reroute: z
+        .boolean()
+        .optional()
+        .describe("Rip and A*-route the segment when no move fits (default true)"),
+      maxSeconds: z.number().optional().describe("A* time limit per sliver (default 20 s)"),
+      verify: z
+        .boolean()
+        .optional()
+        .describe("Re-run DRC after put-backs before the keep rule (default true)"),
+      dryRun: z
+        .boolean()
+        .optional()
+        .describe("Find the slivers and plan the moves (no A*, no second DRC); change nothing"),
+      ...listing,
+    },
+    async (args) => formatKicadResult(await callKicadScript("repair_slivers", args)),
   );
 
   server.tool(

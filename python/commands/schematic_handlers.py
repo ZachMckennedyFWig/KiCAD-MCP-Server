@@ -24,6 +24,7 @@ import pcbnew
 import sexpdata
 from commands.library_schematic import LibraryManager as SchematicLibraryManager
 from commands.schematic import SchematicLoadError, SchematicManager
+from commands.schematic_paper import normalize_paper, set_paper
 from commands.sync_summary import (
     board_only_reason,
     pad_change_groups,
@@ -41,6 +42,7 @@ from utils.sexpr_format import QUOTED_VALUE
 from utils.sexpr_format import dumps as kicad_dumps
 from utils.sexpr_format import escape_sexpr_string, unescape_sexpr_string
 from utils.skip_items import skip_items
+from utils.subprocess_flags import windows_no_console_flags
 from utils.symbol_instances import annotate_sheet, instance_report
 from utils.summarize import resolve_limit
 
@@ -177,6 +179,7 @@ def _svg_to_png(svg_path: str, width: int, height: int) -> Optional[bytes]:
             capture_output=True,
             timeout=60,
             stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
         if r.returncode == 0 and out_path.exists():
             with open(out_path, "rb") as f:
@@ -190,6 +193,7 @@ def _svg_to_png(svg_path: str, width: int, height: int) -> Optional[bytes]:
             capture_output=True,
             timeout=60,
             stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
         if r.returncode == 0 and out_path.exists():
             with open(out_path, "rb") as f:
@@ -243,7 +247,11 @@ class SchematicHandlersMixin:
 
             sch_path = path if path and path != "." else None
             schematic = SchematicManager.create_schematic(
-                project_name, path=sch_path, metadata=metadata
+                project_name,
+                path=sch_path,
+                metadata=metadata,
+                paper=params.get("paper"),
+                portrait=bool(params.get("portrait", False)),
             )
             # Resolve the saved file path the same way create_schematic does: when
             # `path` is already a full ".kicad_sch" file path, use it directly;
@@ -1460,7 +1468,12 @@ class SchematicHandlersMixin:
                 cmd.insert(-1, "--black-and-white")
 
             result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
             )
 
             if result.returncode == 0:
@@ -1717,7 +1730,12 @@ class SchematicHandlersMixin:
                     schematic_path,
                 ]
                 result = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
 
                 if result.returncode != 0:
@@ -2623,7 +2641,12 @@ class SchematicHandlersMixin:
                     cmd.append("--black-and-white")
 
                 result = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
 
                 if result.returncode != 0:
@@ -2769,6 +2792,28 @@ class SchematicHandlersMixin:
 
             logger.error(traceback.format_exc())
             return {"success": False, "message": str(e)}
+
+    def _handle_set_schematic_paper(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Set a schematic sheet's paper size (A4, A3, USLetter, ...) and orientation."""
+        schematic_path = params.get("schematicPath")
+        if not schematic_path:
+            return {"success": False, "message": "schematicPath is required"}
+        sch_file = Path(schematic_path)
+        if not sch_file.exists():
+            return {"success": False, "message": f"Schematic not found: {schematic_path}"}
+        portrait = bool(params.get("portrait", False))
+        try:
+            set_paper(sch_file, str(params.get("paper", "")), portrait)
+        except ValueError as e:
+            return {"success": False, "message": str(e)}
+        paper = normalize_paper(str(params["paper"]))
+        orientation = "portrait" if portrait else "landscape"
+        return {
+            "success": True,
+            "message": f"Paper set to {paper} {orientation}",
+            "paper": paper,
+            "portrait": portrait,
+        }
 
     def _handle_add_schematic_text(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Add a free-form text annotation (SCH_TEXT) to a schematic."""
@@ -3022,6 +3067,7 @@ class SchematicHandlersMixin:
                     text=True,
                     timeout=timeout_sec,
                     stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
 
                 # kicad-cli returns non-zero when ERC violations are found —
@@ -3774,7 +3820,12 @@ class SchematicHandlersMixin:
                 schematic_path,
             ]
             result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
             )
             if result.returncode != 0:
                 logger.warning(
@@ -4213,8 +4264,9 @@ class SchematicHandlersMixin:
         """Remove footprints whose reference has no symbol in the schematic.
 
         KiCad's "Delete footprints with no symbols". Board-only items are kept
-        (see ``sync_summary.board_only_reason``: the board-only or exclude-from-BOM
-        attribute, no symbol link, or no pad with a net), reported through
+        (see ``sync_summary.board_only_reason``: the board-only attribute or no
+        symbol link at all; a footprint whose symbol path points at a deleted symbol
+        is deleted, MCP_ISSUES #54), reported through
         ``board_only_out``; locked footprints are kept and reported in the
         second list. With ``explicit`` (a list of references) only those
         footprints are deleted, board-only or not.
@@ -4500,7 +4552,12 @@ class SchematicHandlersMixin:
                     schematic_path,
                 ]
                 result = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
 
                 if result.returncode != 0:

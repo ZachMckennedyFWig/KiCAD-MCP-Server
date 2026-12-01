@@ -29,6 +29,7 @@ from utils.summarize import group_counts, resolve_limit, summarize_items
 logger = logging.getLogger("kicad_interface")
 
 DEFAULT_DECAP_MM = 4.0
+CRYSTAL_CLASS = 3  # pg.support_order_class of a crystal / resonator
 EDGES = ("left", "right", "top", "bottom", "nearest")
 
 
@@ -96,10 +97,16 @@ def overhang_allowed(board_file: str, refs: Sequence[str]) -> set:
     return out
 
 
-def overhang(shape: pg.Shape, outlines: List[g.Polygon]) -> float:
-    """How far a courtyard sticks out of the board (0 when inside)."""
+def overhang(shape: pg.Shape, outlines: List[g.Polygon], region: Any = None) -> float:
+    """How far a courtyard sticks out of the board (0 when inside): the depth of the part
+    outside the board polygon (``region``, from ``pg.board_region``; MCP_ISSUES #55),
+    else the old ray-cast from the courtyard bbox."""
     if not outlines or shape.inside(outlines):
         return 0.0
+    if region is None:
+        region = pg.board_region(outlines)
+    if region is not None:
+        return max(1e-3, pg.outside_region(shape, region)[0])
     rays = [pg.edge_distance_toward(shape.bbox, d, outlines) for d in pg.DIR_VECTORS]
     return max([1e-3] + [-v for v in rays if v is not None])
 
@@ -703,8 +710,22 @@ class PlacementCommands:
                         rec if ok else dict(rec, problem="faces the wrong way")
                     )
         overhangs = []
+        # MCP_ISSUES #55: measure what lies outside the board polygon (notches, holes),
+        # not the distance a bounding box reaches across the board.
+        holes = [h for _, hs in pb.outline(self.board) for h in hs]
+        region = pg.board_region(outlines, holes)
         for ref, p in parts.items():
-            if outlines and not p["shape"].inside(outlines):
+            if not outlines:
+                break
+            if region is not None:
+                depth, area = pg.outside_region(p["shape"], region)
+                if depth <= 1e-4 and area <= 1e-4:
+                    continue
+                overhangs.append(
+                    {"ref": ref, "overhangMm": _r(depth), "outsideAreaMm2": _r(area, 2),
+                     "allowed": ref in allowed}
+                )  # fmt: skip
+            elif not p["shape"].inside(outlines):
                 rays = [
                     pg.edge_distance_toward(p["shape"].bbox, d, outlines) for d in pg.DIR_VECTORS
                 ]
@@ -714,7 +735,8 @@ class PlacementCommands:
         for o in unexpected:
             violations.append(
                 {"ref": o["ref"], "problem": "courtyard crosses the board edge",
-                 "overhangMm": o["overhangMm"]}
+                 "overhangMm": o["overhangMm"],
+                 **({"outsideAreaMm2": o["outsideAreaMm2"]} if "outsideAreaMm2" in o else {})}
             )  # fmt: skip
         limit = resolve_limit(params)
         out = {
@@ -947,7 +969,8 @@ class PlacementCommands:
         inside = bool(outlines) and shape.inside(outlines)
         keep_inside = inside and not may_overhang
         # A part that already crosses the edge may move, but not farther out.
-        over_now = overhang(shape, outlines) if outlines and not inside else 0.0
+        region = pg.board_region(outlines) if outlines and not inside else None
+        over_now = overhang(shape, outlines, region) if outlines and not inside else 0.0
         cu_now = copper.conflicts(part, 0.0, 0.0) if copper is not None else set()
         for dx, dy in offsets[1:]:
             cand = shape.translated(dx, dy)
@@ -955,7 +978,7 @@ class PlacementCommands:
                 continue
             if keep_inside and not cand.inside(outlines):
                 continue
-            if outlines and not inside and overhang(cand, outlines) > over_now + 1e-6:
+            if outlines and not inside and overhang(cand, outlines, region) > over_now + 1e-6:
                 continue
             if any(
                 idx[s].any_hit(sh.translated(dx, dy), clearance, ignore=[part["ref"]])
@@ -1011,6 +1034,14 @@ class PlacementCommands:
         area, aerr = self._area(params)
         if aerr:
             return _fail(aerr)
+        if params.get("zones"):
+            # Spec 4.3: an owner's block may be several rects; a part must fit in one.
+            try:
+                area = [g.parse_polygon(z) for z in params["zones"]]
+                if params.get("zone") is not None:
+                    area.append(g.parse_polygon(params["zone"]))
+            except (TypeError, ValueError) as exc:
+                return _fail(f"zones: {exc}")
         parts = self._read_parts(params)
         by_ref = {p["ref"]: p for p in parts}
         if ic_ref not in by_ref:
@@ -1092,26 +1123,62 @@ class PlacementCommands:
                         }
                     )
                 chosen = keep
-        not_linked = [r for r in chosen if r not in links or ic_ref not in links[r]["candidates"]]
-        if not_linked:
-            return _fail(
-                f"{', '.join(not_linked)} share(s) no net with {ic_ref} that the tool can anchor "
-                "to (2-pad parts only: decoupling, flying or local-net parts; pass pin to "
-                "anchor a part on a shared net to that pin)"
-            )
-        if anchor_pin is not None:
-            off = [r for r in chosen if anchor_pin["net"] not in links[r]["nets"]]
-            if off:
-                return _fail(
-                    f"{', '.join(off)} not on the net of {ic_ref} pin {anchor_pin['num']} "
-                    f"({anchor_pin['net']})"
+        # MCP_ISSUES #65: a listed part that no rule ties to the IC is anchored to an IC
+        # pin on a net it shares, or placed after a listed support part it shares a net
+        # with (an LED's resistor, a crystal's load cap); a part with neither is skipped,
+        # not the whole call.
+        chain_owner: Dict[str, str] = {}
+        order_keys: Dict[str, Tuple] = {}
+
+        def tied(r: str) -> bool:
+            lk = links.get(r)
+            if lk is None or ic_ref not in lk["candidates"]:
+                return False
+            return anchor_pin is None or anchor_pin["net"] in lk["nets"]
+
+        loose = [r for r in chosen if not tied(r)]
+        kind_order = {"decoupling": 0, "flying": 1, "local": 2, "chain": 3}
+        for r in chosen:
+            if r not in loose:
+                order_keys[r] = (
+                    pg.support_order_class(by_ref[r], links[r]["kind"]),
+                    kind_order.get(links[r]["kind"], 3),
+                    _natural(r),
                 )
+        if loose:
+            net_size: Dict[str, int] = {}
+            for p in parts:
+                for pad in p["pads"]:
+                    net_size[pad["net"]] = net_size.get(pad["net"], 0) + 1
+            for r in loose:
+                order_keys[r] = (pg.support_order_class(by_ref[r], "local"), 3, _natural(r))
+            pending = sorted(loose, key=lambda r: order_keys[r])
+            why: Dict[str, str] = {}
+            progress = True
+            while pending and progress:  # an owner must be resolved before its parts
+                progress = False
+                for r in list(pending):
+                    lk, owner, why[r] = self._loose_link(
+                        by_ref[r], ic, [q for q in chosen if tied(q)], by_ref, order_keys,
+                        net_size, opts, anchor_pin,
+                    )  # fmt: skip
+                    if lk is None:
+                        continue
+                    links[r] = lk
+                    if owner:
+                        chain_owner[r] = owner
+                    pending.remove(r)
+                    progress = True
+            for r in pending:
+                skipped.append({"ref": r, "reason": why[r]})
+            chosen = [r for r in chosen if tied(r)]
         side_param = str(params.get("side", "same")).lower()
         if side_param not in ("same", "top", "bottom"):
             return _fail("side must be same, top or bottom")
         target_side = ic["side"] if side_param == "same" else ("F" if side_param == "top" else "B")
-        kind_order = {"decoupling": 0, "flying": 1, "local": 2}
-        chosen.sort(key=lambda r: (kind_order[links[r]["kind"]], _natural(r)))
+        # Order (spec 4.3): small decaps, other decaps, flying caps, crystals, load caps,
+        # the rest; a part whose owner is another listed support part after that part.
+        chosen = pg.order_support_parts(chosen, order_keys, chain_owner)
 
         # Pin usage: one decap per supply pin, round-robin, counting caps already in place.
         usage: Dict[str, int] = {}
@@ -1123,6 +1190,19 @@ class PlacementCommands:
                 usage[m["pin"]] = usage.get(m["pin"], 0) + 1
 
         idx = {s: self._index([p for p in parts if p["ref"] not in chosen], s) for s in "FB"}
+        try:
+            n_keepouts = self._add_keepouts(idx, params)
+        except ValueError as exc:
+            return _fail(f"keepouts: {exc}")
+        lanes = None
+        if params.get("keepEscapeLanes", True):
+            lane_list = pg.escape_lanes(
+                [p for p in parts if p["side"] == target_side and pg.is_ic(p)],
+                lane_mm=_float(params, "escapeLaneMm", 1.2),
+                pitch_max=_float(params, "escapeLanePitchMm", 0.65),
+                skip=chosen,
+            )
+            lanes = pg.LaneIndex(lane_list) if lane_list else None
         copper = (
             CopperIndex(self.board, parts, float(params.get("copperClearanceMm", 0.15)))
             if params.get("avoidCopper", True)
@@ -1133,7 +1213,11 @@ class PlacementCommands:
         placed: List[Dict[str, Any]] = []
         failed: List[Dict[str, Any]] = []
         offsets = pg.spiral_offsets(step, max_dist)
-        zone_box = g.bbox([pt for poly in area for pt in poly]) if params.get("zone") else None
+        zone_box = (
+            g.bbox([pt for poly in area for pt in poly])
+            if params.get("zone") is not None or params.get("zones")
+            else None
+        )
         for ref in chosen:
             part, link = by_ref[ref], links[ref]
             fp = part["fp"]
@@ -1145,45 +1229,49 @@ class PlacementCommands:
             if part["side"] != target_side:
                 pb.flip(fp)
             local = self._local_template(fp)
-            if anchor_pin is not None:
-                pin = anchor_pin
-            else:
-                pins = sorted(pg.link_pins(link, ic, link["net"]), key=lambda p: _natural(p["num"]))
-                pin = min(pins, key=lambda p: usage.get(p["num"], 0))
-            usage[pin["num"]] = usage.get(pin["num"], 0) + 1
+            plan = self._anchor_plan(link, ic, anchor_pin, usage, by_ref)
+            nets = {n for n, _ in local["pads"] if n}
             best = self._best_spot(
-                local, rotations, (pin["x"], pin["y"]), link, ic, offsets, step, idx[target_side],
-                clearance, area, copper, zone_box=zone_box,
+                local, rotations, plan["anchor"], link, ic, offsets, step, idx[target_side],
+                clearance, area, copper, zone_box=zone_box, legs=plan["legs"], lanes=lanes,
+                part_nets=nets,
             )  # fmt: skip
             if best is None:
                 fail = self._diagnose_spot(
-                    local, rotations, (pin["x"], pin["y"]), offsets, step, idx[target_side],
-                    clearance, area, copper, zone_box, max_dist,
+                    local, rotations, plan["anchor"], offsets, step, idx[target_side],
+                    clearance, area, copper, zone_box, max_dist, lanes=lanes, part_nets=nets,
                 )  # fmt: skip
                 if fail.get("bestRejectedSpot"):
                     fail["bestRejectedSpot"]["side"] = "bottom" if target_side == "B" else "top"
-                failed.append({"ref": ref, "pin": pin["num"], **fail})
+                failed.append({"ref": ref, "pin": plan["pin"], **fail})
                 self._restore(fp, originals[ref], target_side)
                 del originals[ref]
                 for s, sh in pb.side_shapes(part).items():
                     idx[s].add(ref, sh)
                 continue
+            turned = False
+            if len(local["pads"]) == 2:
+                best, turned = self._turn_if_crossed(
+                    local, best, plan, idx[target_side], clearance, area, copper, lanes, nets
+                )
             score, x, y, rot, shape = best
             idx[target_side].add(ref, shape)
-            placed.append(
-                {
-                    "ref": ref,
-                    "kind": link["kind"],
-                    "net": link["net"],
-                    "pin": pin["num"],
-                    **({"pinName": pin["pinName"]} if pin.get("pinName") else {}),
-                    "x": _r(x),
-                    "y": _r(y),
-                    "rotation": rot,
-                    "side": "bottom" if target_side == "B" else "top",
-                    "padToPinMm": _r(score),
-                }
-            )
+            entry = {
+                "ref": ref,
+                "kind": link["kind"],
+                "net": link["net"],
+                "pin": plan["pin"],
+                **({"pinName": plan["pinName"]} if plan.get("pinName") else {}),
+                **({"owner": link["owner"]} if link.get("owner") else {}),
+                "x": _r(x),
+                "y": _r(y),
+                "rotation": rot,
+                "side": "bottom" if target_side == "B" else "top",
+                "padToPinMm": _r(score),
+            }
+            if turned:
+                entry["turned180"] = True
+            placed.append(entry)
             fp.SetOrientationDegrees(rot)
             fp.SetPosition(pb.vec(x, y))
         # by_ref still holds the pads where they were before the move.
@@ -1206,7 +1294,7 @@ class PlacementCommands:
             if len(failed) > 1:
                 message += f" (+{len(failed) - 1} more, see failed)"
         if skipped:
-            message += f"; {len(skipped)} skipped (another IC's part, see skipped)"
+            message += f"; {len(skipped)} skipped (see skipped)"
         message += f"; support audit: {audit['tooFarCount']} part(s) too far"
         result = {
             "success": True,
@@ -1219,6 +1307,10 @@ class PlacementCommands:
             "supportAudit": audit,
             "pinRoles": self._pin_source,
         }
+        if lanes is not None:
+            result["escapeLanes"] = len(lanes)
+        if n_keepouts:
+            result["keepouts"] = n_keepouts
         if skipped:
             result.update(summarize_items(skipped, reply_limit, "skipped"))
         if dangling:
@@ -1227,6 +1319,230 @@ class PlacementCommands:
         if dry or not placed:
             result["_skipAutoSave"] = True
         return result
+
+    def _loose_link(
+        self, part, ic, resolved, by_ref, order_keys, net_size, opts, anchor_pin
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], str]:
+        """(link, support-part owner, reason) for a listed part that support_links does not
+        tie to the IC. A listed crystal it shares a net with is its owner (a load cap goes
+        to the crystal); else an IC pin on a shared net (the least shared net first); else
+        another listed part it shares a net with, placed before it (an LED's resistor goes
+        to the LED, a divider's second resistor to the first)."""
+        ground = opts.get("ground_nets", ())
+        ic_ref = ic["ref"]
+        mine = {
+            p["net"]: (p["x"], p["y"])
+            for p in part["pads"]
+            if pg.is_connected_net(p["net"]) and not pg.is_ground(p["net"], ground)
+        }
+        if not mine:
+            return None, None, "no pad on a connected non-ground net"
+        if anchor_pin is not None:
+            net = anchor_pin["net"]
+            if net not in mine:
+                return (
+                    None,
+                    None,
+                    (f"not on the net of {ic_ref} pin {anchor_pin['num']} ({anchor_pin['net']})"),
+                )
+            return self._net_link(part, ic_ref, net, mine, opts), None, ""
+
+        def owner_on(pred) -> Optional[Tuple[str, str]]:
+            best = None
+            for q in resolved:
+                if q == part["ref"] or not pred(q):
+                    continue
+                shared = sorted(
+                    {p["net"] for p in by_ref[q]["pads"]} & set(mine),
+                    key=lambda n: (net_size.get(n, 0), n),
+                )
+                if shared:
+                    key = (order_keys[q], q)
+                    if best is None or key < best[0]:
+                        best = (key, q, shared[0])
+            return (best[1], best[2]) if best else None
+
+        mykey = order_keys[part["ref"]]
+        hit = owner_on(lambda q: order_keys[q][0] == CRYSTAL_CLASS < mykey[0])
+        if hit is None:
+            ic_nets = {p["net"] for p in ic["pads"]}
+            shared = sorted((n for n in mine if n in ic_nets), key=lambda n: (net_size[n], n))
+            if shared:
+                return self._net_link(part, ic_ref, shared[0], mine, opts), None, ""
+            hit = owner_on(lambda q: True)
+        if hit is None:
+            return (
+                None,
+                None,
+                (
+                    f"shares no net with {ic_ref} or with another listed part that the tool can "
+                    "anchor to"
+                ),
+            )
+        owner, net = hit
+        link = self._net_link(part, ic_ref, net, mine, opts)
+        link.update(kind="chain", owner=owner)
+        return link, owner, ""
+
+    @staticmethod
+    def _net_link(part, ic_ref, net, mine, opts) -> Dict[str, Any]:
+        others = [p["net"] for p in part["pads"] if p["net"] != net]
+        grounded = bool(others) and all(
+            pg.is_ground(n, opts.get("ground_nets", ())) for n in others
+        )
+        cap2 = pg.ref_prefix(part["ref"]) == "C" and len(part["pads"]) == 2
+        return {
+            "ref": part["ref"],
+            "kind": "decoupling" if cap2 and grounded else "local",
+            "net": net,
+            "nets": [net],
+            "candidates": [ic_ref],
+            "sameSheet": True,
+            "pads": {net: mine[net]},
+        }
+
+    def _anchor_plan(self, link, ic, anchor_pin, usage, by_ref) -> Dict[str, Any]:
+        """Where to search from and what to measure for one part: ``anchor`` (x, y),
+        ``pin`` (label), ``legs`` [(net, [points])] scored by pad distance, ``targets``
+        {net: [points]} for the crossed-link rule (the pin, plus the owner's pins within
+        1.3 mm of it on the part's other nets, exposed pads excluded)."""
+
+        def xy(p):
+            return (p["x"], p["y"])
+
+        if link["kind"] == "chain":
+            # Read the owner where it is now: it may have just been placed.
+            owner = pb.part_info(by_ref[link["owner"]]["fp"], with_shape=False)
+            on_net = [p for p in owner["pads"] if p["net"] == link["net"]]
+            pts = [xy(p) for p in on_net] or [xy(owner)]
+            anchor = pts[0]
+            return {
+                "anchor": anchor,
+                "pin": f"{link['owner']}.{on_net[0]['num'] if on_net else ''}",
+                "legs": [(link["net"], pts)],
+                "targets": dict(pg.neighbour_pins(owner, anchor, 3.0), **{link["net"]: pts}),
+            }
+        if link["kind"] == "flying" and anchor_pin is None and len(link["nets"]) == 2:
+            # MCP_ISSUES #65: a flying / bootstrap cap goes to the midpoint of its two pins
+            # (C116 BOOT-SW went 5.8 mm away on the far side of U103).
+            n1, n2 = link["nets"]
+            pairs = [
+                (pg._dist(xy(a), xy(b)), _natural(a["num"]), a, b)
+                for a in pg.link_pins(link, ic, n1)
+                for b in pg.link_pins(link, ic, n2)
+            ]
+            if pairs:
+                _, _, a, b = min(pairs, key=lambda t: (t[0], t[1]))
+                mid = ((a["x"] + b["x"]) / 2, (a["y"] + b["y"]) / 2)
+                return {
+                    "anchor": mid,
+                    "pin": f"{a['num']}/{b['num']}",
+                    "legs": [(n1, [xy(a)]), (n2, [xy(b)])],
+                    "targets": {n1: [xy(a)], n2: [xy(b)]},
+                }
+        if anchor_pin is not None:
+            pin = anchor_pin
+        else:
+            pins = sorted(pg.link_pins(link, ic, link["net"]), key=lambda p: _natural(p["num"]))
+            pin = min(pins, key=lambda p: usage.get(p["num"], 0))
+        usage[pin["num"]] = usage.get(pin["num"], 0) + 1
+        legs = []
+        for net in link["nets"]:
+            if net == link["net"] and (link["kind"] == "decoupling" or anchor_pin is not None):
+                legs.append((net, [xy(pin)]))
+            else:
+                legs.append((net, [xy(p) for p in ic["pads"] if p["net"] == net]))
+        targets = pg.neighbour_pins(ic, xy(pin))
+        targets[link["net"]] = [xy(pin)]
+        return {
+            "anchor": xy(pin),
+            "pin": pin["num"],
+            "pinName": pin.get("pinName"),
+            "legs": legs,
+            "targets": targets,
+        }
+
+    def _turn_if_crossed(self, local, best, plan, idx, clearance, area, copper, lanes, nets):
+        """Spec 4.3 crossed-link rule: turn a 2-pad part 180 degrees in place when its
+        links to the owner pin and that pin's neighbour cross (or, uncrossed, are
+        shorter turned round), so check_decap_orientation finds nothing by construction.
+        Returns (best, turned)."""
+        score, x, y, rot, shape = best
+        targets = plan["targets"]
+
+        def links(rt):
+            segs = []
+            for net, p in self._probe(local, rt)[1]:
+                pts = targets.get(net)
+                if net and pts:
+                    a = (x + p[0], y + p[1])
+                    segs.append((a, min(pts, key=lambda q: pg._dist(a, q))))
+            return segs
+
+        alt_rot = (rot + 180) % 360
+        cur, alt = links(rot), links(alt_rot)
+        crossed_now, crossed_alt = pg.links_cross(cur), pg.links_cross(alt)
+        better = (crossed_now and not crossed_alt) or (
+            len(cur) == 2
+            and len(alt) == 2
+            and not crossed_alt
+            and pg.links_length(alt) < pg.links_length(cur) - 0.05
+        )
+        if not better:
+            return best, False
+        shape0, pads0, probe = self._probe(local, alt_rot)
+        cand = shape0.translated(x, y)
+        if area and not cand.inside(area):
+            return best, False
+        if idx.any_hit(cand, clearance):
+            return best, False
+        if copper is not None and copper.conflicts(probe, x, y):
+            return best, False
+        if lanes is not None and lanes.blocking(cand, nets):
+            return best, False
+        return (self._leg_score(pads0, x, y, plan["legs"]), x, y, alt_rot, cand), True
+
+    @staticmethod
+    def _leg_score(pads0, x, y, legs) -> float:
+        """Sum over the legs of the distance from the part's pad on the leg's net to the
+        nearest of the leg's points."""
+        score = 0.0
+        for net, pins in legs:
+            mine = [(x + p[0], y + p[1]) for n, p in pads0 if n == net]
+            if mine and pins:
+                score += min(pg._dist(a, b) for a in mine for b in pins)
+        return score
+
+    def _add_keepouts(self, idx, params) -> int:
+        """Keep-out rects/polygons from ``keepouts`` (e.g. panel tab spans) and the
+        board's rule areas that forbid footprints, as obstacles on their sides."""
+        n = 0
+        for i, spec in enumerate(params.get("keepouts") or []):
+            shape = pg.Shape([g.parse_polygon(spec)])
+            for s in "FB":
+                idx[s].add(f"keepout {i + 1}", shape)
+            n += 1
+        try:
+            zones = list(self.board.Zones())
+        except Exception:
+            zones = []
+        for z in zones:
+            try:
+                if not (z.GetIsRuleArea() and z.GetDoNotAllowFootprints()):
+                    continue
+                polys = [o for o, _ in g.zone_polygons(z)]
+                name = z.GetZoneName() or "rule area"
+                sides = [
+                    s for s, lid in (("F", pcbnew.F_Cu), ("B", pcbnew.B_Cu)) if z.IsOnLayer(lid)
+                ]
+            except Exception:
+                continue
+            if not polys:
+                continue
+            for s in sides:
+                idx[s].add(f"keepout {name}", pg.Shape(polys))
+            n += 1
+        return n
 
     @staticmethod
     def _pin_link(part, ic_ref, net, opts) -> Optional[Dict[str, Any]]:
@@ -1345,15 +1661,21 @@ class PlacementCommands:
 
     def _best_spot(
         self, local, rotations, anchor, link, ic, offsets, step, idx, clearance, area,
-        copper=None, per_rotation: int = 12, zone_box=None,
+        copper=None, per_rotation: int = 12, zone_box=None, legs=None, lanes=None,
+        part_nets=(),
     ):  # fmt: skip
         """Free spots nearest the anchor pin for each rotation; the best scores by the
-        distance from the part's pad(s) to the IC pin(s) on the same net."""
+        distance from the part's pad(s) to the IC pin(s) on the same net (``legs``:
+        [(net, [points])], default every IC pin on each of the link's nets). ``lanes``
+        (``pg.LaneIndex``): escape lanes of pins on none of ``part_nets`` stay free."""
         best = None
-        legs = []
-        for net in link["nets"]:
-            pins = [(p["x"], p["y"]) for p in ic["pads"] if p["net"] == net]
-            legs.append((net, pins))
+        if legs is None:
+            legs = []
+            for net in link["nets"]:
+                pins = [(p["x"], p["y"]) for p in ic["pads"] if p["net"] == net]
+                if net == link["net"] and link["kind"] == "decoupling":
+                    pins = [anchor]
+                legs.append((net, pins))
         for rot, shape0, pads0, probe, window, fix in self._rotations(
             local, rotations, zone_box, step
         ):
@@ -1364,17 +1686,11 @@ class PlacementCommands:
                     continue
                 if idx.any_hit(cand, clearance):
                     continue
+                if lanes is not None and lanes.blocking(cand, part_nets):
+                    continue
                 if copper is not None and copper.conflicts(probe, x, y):
                     continue
-                score = 0.0
-                for net, pins in legs:
-                    mine = [(x + p[0], y + p[1]) for n, p in pads0 if n == net]
-                    if mine and pins:
-                        if net == link["net"] and link["kind"] == "decoupling":
-                            pins_used = [anchor]
-                        else:
-                            pins_used = pins
-                        score += min(pg._dist(a, b) for a in mine for b in pins_used)
+                score = self._leg_score(pads0, x, y, legs)
                 key = (round(score, 6), math.hypot(dx, dy), rot)
                 if best is None or key < best[0]:
                     best = (key, x, y, rot, cand)
@@ -1387,7 +1703,7 @@ class PlacementCommands:
 
     def _diagnose_spot(
         self, local, rotations, anchor, offsets, step, idx, clearance, area, copper,
-        zone_box, max_dist,
+        zone_box, max_dist, lanes=None, part_nets=(),
     ) -> Dict[str, Any]:  # fmt: skip
         """Why ``_best_spot`` found nothing: a reason (``reasonCode`` zoneTooSmall,
         zoneOutOfReach, outsideZone/outsideBoard, courtyard, copper) and the least-bad
@@ -1424,7 +1740,8 @@ class PlacementCommands:
                     f"({max_dist}): raise maxDistanceMm",
                     "zoneDistanceMm": _r(gap),
                 }
-        counts = {"outside": 0, "courtyard": 0, "copper": 0}
+        counts = {"outside": 0, "courtyard": 0, "escapeLane": 0, "copper": 0}
+        best_lane: Optional[Tuple[Any, Dict[str, Any]]] = None
         best_cu: Optional[Tuple[Any, Dict[str, Any]]] = None
         best_ov: Optional[Tuple[Any, Dict[str, Any]]] = None
         best_out: Optional[Tuple[Any, Dict[str, Any]]] = None
@@ -1462,6 +1779,14 @@ class PlacementCommands:
                     best_ov = (key, dict(spot, blockedBy=[str(h) for h in hits],
                                          overlapMm2=_r(ov)))  # fmt: skip
                 continue
+            blk = lanes.blocking(cand, part_nets) if lanes is not None else []
+            if blk:
+                counts["escapeLane"] += 1
+                lkey = (len(blk), dist)
+                if best_lane is None or lkey < best_lane[0]:
+                    labels = [f"{b['ref']}.{b['pin']} ({b['net']})" for b in blk[:6]]
+                    best_lane = (lkey, dict(spot, blockedBy=labels))
+                continue
             if copper is not None:
                 ids = copper.conflicts(probe, x, y)
                 if ids:
@@ -1476,7 +1801,7 @@ class PlacementCommands:
                     ckey = (len(ids), dist)
                     if best_cu is None or ckey < best_cu[0]:
                         best_cu = (ckey, dict(spot, blockedBy=labels[:6], copperItems=len(ids)))
-        inside = counts["courtyard"] + counts["copper"]
+        inside = counts["courtyard"] + counts["copper"] + counts["escapeLane"]
         if not inside:
             code = "outsideZone" if zone_box is not None else "outsideBoard"
             out: Dict[str, Any] = {
@@ -1493,6 +1818,15 @@ class PlacementCommands:
                 "reasonCode": "copper",
                 "reason": f"every courtyard-clear spot inside {where} touches other-net copper "
                 f"(avoidCopper); least: {', '.join(spot['blockedBy'][:3])}",
+                "bestRejectedSpot": spot,
+            }
+        elif best_lane is not None:
+            spot = best_lane[1]
+            out = {
+                "reasonCode": "escapeLane",
+                "reason": f"every courtyard-clear spot inside {where} sits in front of another "
+                f"net's pin (escape lane, keepEscapeLanes); least: "
+                f"{', '.join(spot['blockedBy'][:3])}",
                 "bestRejectedSpot": spot,
             }
         else:

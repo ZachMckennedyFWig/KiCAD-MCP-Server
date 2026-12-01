@@ -6,7 +6,10 @@ together on the A* grid of ``route_connection`` and lets them negotiate:
 
 1. Every net is routed as a tree: from its first copper cluster to the
    nearest other cluster, then from the grown tree to the next, until all
-   clusters of the net are joined.
+   clusters of the net are joined. A net with pads on two boards of a panel
+   (a cable net, MCP_ISSUES #70) is routed as one tree per board outline: the
+   gap between the boards is closed by the cable, so it is reported as
+   ``crossesBoards`` and never routed.
 2. Copper that exists on the board (pads, tracks, vias, zones' items, other
    nets) is a hard obstacle. The *new* routes of the other nets in the set
    are not: entering their footprint (track + clearance) costs
@@ -42,9 +45,16 @@ try:
 except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
+from commands.astar_reroute import (
+    rebuild_window_corridors,
+    records_box,
+    restore_window_corridors,
+    suspend_window_corridors,
+)
 from utils.summarize import resolve_limit, summarize_items
 
 from utils import copper_geometry as cg
+from utils import native_astar
 
 logger = logging.getLogger("kicad_interface")
 
@@ -76,14 +86,35 @@ def _fail(message: str, details: str = "", **extra: Any) -> Dict[str, Any]:
 
 
 class Task:
-    """One net to route: its options and the anchor points of each copper cluster."""
+    """One net to route: its options and the anchor points of each copper cluster.
 
-    def __init__(self, net: str, opts: Dict[str, Any], clusters: List[List[Tuple]], labels):
+    ``groups`` (cluster indices) are joined separately: one group per board outline of a
+    cable net. Default: one group of every cluster."""
+
+    def __init__(
+        self,
+        net: str,
+        opts: Dict[str, Any],
+        clusters: List[List[Tuple]],
+        labels,
+        groups: Optional[List[List[int]]] = None,
+    ):
         self.net = net
         self.opts = opts
         self.clusters = clusters  # [[(x, y, layer), ...], ...]
         self.labels = labels  # cluster -> label (first pad)
+        self.groups = groups if groups else [list(range(len(clusters)))]
         self.no_board_path = False  # a whole-board search already failed
+
+    @property
+    def connections(self) -> int:
+        """Connections to route: clusters - 1 per group."""
+        return sum(max(0, len(g) - 1) for g in self.groups)
+
+    @property
+    def cross_boards(self) -> int:
+        """Gaps between board outlines left open by design."""
+        return max(0, len(self.groups) - 1)
 
 
 class Negotiator:
@@ -161,8 +192,11 @@ class Negotiator:
         self.failed: Dict[str, List[str]] = {}
 
     # -------------------------------------------------------------- windows
-    def _window(self, task: Task) -> Tuple[float, float, float, float]:
-        pts = [a for c in task.clusters for a in c]
+    def _window(
+        self, task: Task, idxs: Optional[Sequence[int]] = None
+    ) -> Tuple[float, float, float, float]:
+        cl = task.clusters if idxs is None else [task.clusters[i] for i in idxs]
+        pts = [a for c in cl for a in c]
         m = float(task.opts.get("searchMargin", DEFAULT_MARGIN))
         x0 = max(min(p[0] for p in pts) - m, self.gx0 + self.res)
         y0 = max(min(p[1] for p in pts) - m, self.gy0 + self.res)
@@ -271,11 +305,22 @@ class Negotiator:
 
     # -------------------------------------------------------------- routing
     def _route_net(self, task: Task) -> Tuple[List[Any], List[str]]:
-        """Grow a tree over the net's clusters against the current congestion."""
-        window = self._window(task)
+        """Grow a tree over each group of the net's clusters against the current congestion."""
+        plans: List[Any] = []
+        errors: List[str] = []
+        for group in task.groups:
+            if len(group) >= 2:
+                p, e = self._route_group(task, group)
+                plans += p
+                errors += e
+        return plans, errors
+
+    def _route_group(self, task: Task, group: Sequence[int]) -> Tuple[List[Any], List[str]]:
+        """One tree over the clusters ``group`` (indices into ``task.clusters``)."""
+        window = self._window(task, group)
         cost_fn = self._cost_fn()
-        tree = list(task.clusters[0])
-        remaining = list(range(1, len(task.clusters)))
+        tree = list(task.clusters[group[0]])
+        remaining = list(group[1:])
         plans: List[Any] = []
         errors: List[str] = []
         steps = [task.opts["gridStep"]]
@@ -407,14 +452,14 @@ class Negotiator:
         self.clean = {
             t.net: (
                 not self.failed.get(t.net)
-                and len(self.plans.get(t.net) or []) == len(t.clusters) - 1
+                and len(self.plans.get(t.net) or []) == t.connections
                 and t.net not in colliding
             )
             for t in self.tasks
         }
         clean = sum(1 for ok in self.clean.values() if ok)
         found = sum(len(self.plans.get(t.net) or []) for t in self.tasks)
-        missing = sum(len(t.clusters) - 1 - len(self.plans.get(t.net) or []) for t in self.tasks)
+        missing = sum(t.connections - len(self.plans.get(t.net) or []) for t in self.tasks)
         length = sum(p.length for t in self.tasks for p in self.plans.get(t.net) or [])
         return {
             "iteration": it,
@@ -551,6 +596,7 @@ class NetsRouter:
                     ),
                     "stopReason": outcome["stopReason"],
                     "iterations": summary,
+                    "engine": native_astar.engine(),
                     "seconds": round(time.time() - start, 2),
                 }
 
@@ -623,16 +669,30 @@ class NetsRouter:
         skipped: List[Dict[str, Any]] = []
         layers = None
         locked = self._locked_counts(nets)
+        index = rc._outline_index(ctx)
         for net in nets:
             opts = rc._options(ctx, net, shared)
             opts["searchMargin"] = float(params.get("searchMargin", DEFAULT_MARGIN))
+            # the negotiation's congestion map lives on one grid: no multi-resolution
+            opts["multiRes"] = False
             if layers is None:
                 layers = opts["layers"]
-            clusters, labels = self._clusters(ctx, net, opts["layers"])
-            if len(clusters) >= 2:
-                tasks.append(Task(net, opts, clusters, labels))
+            clusters, labels, seeds = self._clusters(ctx, net, opts["layers"], with_pads=True)
+            groups = _board_groups(clusters, seeds, index, rc) if len(clusters) >= 2 else None
+            task = Task(net, opts, clusters, labels, groups)
+            if task.connections >= 1:
+                tasks.append(task)
                 continue
             row: Dict[str, Any] = {"net": net}
+            if task.cross_boards:
+                row["status"] = "alreadyConnected"
+                row["crossesBoards"] = task.cross_boards
+                row["reason"] = (
+                    "each board's piece is connected; the gap between board outlines is open "
+                    "by design (a cable joins it)"
+                )
+                skipped.append(row)
+                continue
             if not clusters:
                 row["status"] = "nothingToRoute"
                 row["reason"] = f"no pads with copper on {opts['layers']}"
@@ -703,14 +763,16 @@ class NetsRouter:
         except Exception:
             pass
 
-    def _clusters(self, ctx, net: str, layers: Sequence[str]):
-        """Anchor points of each separately connected copper cluster of ``net``."""
+    def _clusters(self, ctx, net: str, layers: Sequence[str], with_pads: bool = False):
+        """Anchor points of each separately connected copper cluster of ``net`` (and, with
+        ``with_pads``, the pad that seeded each cluster)."""
         rc = self.rc
         board = rc.board
         pads = [p for fp in board.GetFootprints() for p in fp.Pads() if p.GetNetname() == net]
         seen: set = set()
         clusters: List[List[Tuple]] = []
         labels: List[str] = []
+        seeds: List[Any] = []
         for pad in pads:
             if pad.m_Uuid.AsString() in seen:
                 continue
@@ -722,9 +784,64 @@ class NetsRouter:
             if anchors:
                 clusters.append(anchors)
                 labels.append(label)
+                seeds.append(pad)
+        if with_pads:
+            return clusters, labels, seeds
         return clusters, labels
 
     # ------------------------------------------------------------- apply
+    def _verify_written(
+        self,
+        to_write: Sequence[Tuple[str, Any, Dict[str, Any]]],
+        written: List[Any],
+        rows: List[Dict[str, Any]],
+    ) -> Tuple[List[Any], Set[str]]:
+        """MCP_ISSUES #57: check the copper as written (read back from the board, against a
+        fresh model of the whole board) with the project's ``.kicad_dru`` rules and the pads'
+        own clearances. A net that fails is deleted again and its row becomes ``rejected``.
+        Returns (the items still written, the nets dropped)."""
+        rc = self.rc
+        if not written:
+            return written, set()
+        try:
+            ctx = rc._context()
+        except Exception:
+            logger.debug("route_nets final check: no context", exc_info=True)
+            return written, set()
+        opts_of = {net: o for net, _plan, o in to_write}
+        by_net: Dict[str, List[Any]] = {}
+        for it in written:
+            try:
+                by_net.setdefault(it.GetNetname(), []).append(it)
+            except Exception:
+                continue
+        dropped: Set[str] = set()
+        for net, items in by_net.items():
+            try:
+                bad = rc._final_check(ctx, net, items, opts_of.get(net) or {})
+            except Exception:
+                logger.debug("route_nets final check failed", exc_info=True)
+                continue
+            if not bad:
+                continue
+            dropped.add(net)
+            rc._delete(items)
+            v = bad[0]
+            for r in rows:
+                if r["net"] == net:
+                    r["status"] = "rejected"
+                    r["reason"] = (
+                        f"written copper fails the .kicad_dru check at {v['at']} vs "
+                        f"{v['obstacle']} (gap {v['gapMm']} < {v['requiredMm']} mm); removed"
+                    )
+        if dropped:
+            try:
+                rc.board.BuildConnectivity()
+            except Exception:
+                pass
+        keep = [it for n, items in by_net.items() if n not in dropped for it in items]
+        return keep, dropped
+
     def _check_plans(self, ctx, tasks, best, old_copper: List[cg.Shape], keep_old: Set[str]):
         """Exact check of the best iteration's plans; (rows, plans to write)."""
         rc = self.rc
@@ -735,9 +852,11 @@ class NetsRouter:
             plans = best["plans"].get(task.net) or []
             row: Dict[str, Any] = {
                 "net": task.net,
-                "connections": len(task.clusters) - 1,
+                "connections": task.connections,
                 "found": len(plans),
             }
+            if task.cross_boards:
+                row["crossesBoards"] = task.cross_boards
             errors = best["failed"].get(task.net) or []
             if errors:
                 row["unrouted"] = errors[:3]
@@ -811,6 +930,7 @@ class NetsRouter:
         written: List[Any] = []
         keep_report = None
         reverted = False
+        corridors: Optional[Dict[str, Any]] = None
         try:
             if keep_if and before is None:
                 before = rc._net_metrics(requested)
@@ -819,6 +939,9 @@ class NetsRouter:
             by_net: Dict[str, List[Dict[str, Any]]] = {}
             for r in pending:
                 by_net.setdefault(r["net"], []).append(r)
+            if pending and not dry:
+                # power corridors over the ripped copper are suspended, rebuilt below (A9)
+                corridors = suspend_window_corridors(rc.board, records_box(pending))
             ctx = rc._context()
             keep_old: Set[str] = set()
             while True:
@@ -842,6 +965,9 @@ class NetsRouter:
             if to_write and (not dry or keep_if):
                 for net, plan, o in to_write:
                     written += rc._write(net, plan, o, locked)
+                written, dropped = self._verify_written(to_write, written, rows)
+                # a ripped (locked) net whose new routes failed gets its old copper back
+                keep_old |= {n for n in dropped if n in by_net}
             restore_now = [r for r in pending if r["net"] in keep_old]
             self._restore(restore_now)
             pending = [r for r in pending if r["net"] not in keep_old]
@@ -862,7 +988,14 @@ class NetsRouter:
             logger.exception("route_nets apply failed")
             rc._delete(written)
             self._restore(pending)
+            restore_window_corridors(rc.board, corridors)
             return _fail("Writing the routes failed; the board is unchanged", str(exc))
+        corridor_info = None
+        if corridors:
+            if written and not dry:
+                corridor_info = rebuild_window_corridors(rc.board, corridors)
+            else:
+                restore_window_corridors(rc.board, corridors)
         rows_all = rows + [dict(s) for s in skipped]
         index = {n: i for i, n in enumerate(requested)}
         rows_all.sort(key=lambda r: index.get(r["net"], len(index)))
@@ -892,6 +1025,7 @@ class NetsRouter:
             "stopReason": outcome.get("stopReason"),
             "written": bool(written) and not dry,
             "dryRun": dry,
+            "engine": native_astar.engine(),
             "seconds": round(time.time() - t0, 3),
         }
         if first:
@@ -902,8 +1036,29 @@ class NetsRouter:
                 "items": sum(len(v) for v in by_net.values()),
                 "restoredNets": sorted(keep_old),
             }
+            if corridor_info:
+                out["lockedRipped"]["corridors"] = corridor_info
         if keep_report is not None:
             out["keepIf"] = keep_report
+        cross_nets = [t.net for t in tasks if t.cross_boards] + [
+            s["net"] for s in skipped if s.get("crossesBoards")
+        ]
+        if cross_nets:
+            out["crossesBoards"] = {
+                "nets": cross_nets[:20],
+                "count": len(cross_nets),
+                "note": "gaps between board outlines are open by design (a cable joins them)",
+            }
+        # spec 2.8: compact audit of the requested nets after the write (or of the board as it
+        # stands when nothing was written): power copper below class width, vias in pads,
+        # track per layer, and the connections still missing within each board
+        try:
+            audit = rc._post_route_audit(requested, full=True)
+            audit.update(rc._real_unconnected(requested))
+            out["audit"] = audit
+        except Exception as exc:  # never fail a route over its audit
+            logger.debug("route_nets audit failed", exc_info=True)
+            out["audit"] = {"error": f"{type(exc).__name__}: {exc}"}
         out.update(summarize_items(history, limit, "iterations"))
         out.update(summarize_items(rows_all, limit, "nets"))
         alr = by_status.get("alreadyConnected") or []
@@ -924,6 +1079,32 @@ class NetsRouter:
         if dry or not out["written"]:
             out["_skipAutoSave"] = True
         return out
+
+
+def _board_groups(clusters, seeds, index, rc) -> Optional[List[List[int]]]:
+    """Cluster indices grouped by board outline (MCP_ISSUES #70), or None when the clusters do
+    not span two outlines. A cluster outside every outline joins the group of its nearest
+    cluster."""
+    if not index.multi:
+        return None
+    oids = rc._cluster_outlines([[p] for p in seeds], index)
+    known = sorted({o for o in oids if o is not None})
+    if len(known) < 2:
+        return None
+    by: Dict[int, List[int]] = {o: [] for o in known}
+    for i, o in enumerate(oids):
+        if o is not None:
+            by[o].append(i)
+    for i, o in enumerate(oids):
+        if o is not None:
+            continue
+        ax, ay = clusters[i][0][0], clusters[i][0][1]
+        best = min(
+            (j for j, oj in enumerate(oids) if oj is not None),
+            key=lambda j: math.hypot(clusters[j][0][0] - ax, clusters[j][0][1] - ay),
+        )
+        by[oids[best]].append(i)
+    return [sorted(g) for g in by.values() if g]
 
 
 def _keep_decision(mode, before, after):

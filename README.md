@@ -43,8 +43,8 @@ The [Model Context Protocol](https://modelcontextprotocol.io/) is an open standa
 
 **Key Capabilities:**
 
-- 347 tools registered, every one of them indexed for keyword discovery
-- 347 tools across 30 categories with JSON Schema validation
+- 368 tools registered, every one of them indexed for keyword discovery
+- 368 tools across 31 categories with JSON Schema validation
 - Keyword tool discovery via `search_tools` / `get_category_tools`
 - Optional toolboxes: start with a 37-tool core and open the rest by category,
   to save context and stay under client tool limits
@@ -277,10 +277,16 @@ disables only the schematic tools that need it (#389, @AmirF194).
 
 ### GUI driver, opt-in
 
-Eleven tools drive KiCad's live GUI: menus, toolbars, dialogs and
+Twelve tools drive KiCad's live GUI: menus, toolbars, dialogs and
 action-plugin buttons (#333, @rossvonfange). Nothing is installed until you run
 `install_gui_driver`, and the helper listens only when
 `KICAD_GUI_DRIVER_ENABLE=1` is set, on 127.0.0.1, with a per-session token.
+Run `uninstall_gui_driver` to remove the deployed helper (restart KiCad for a
+loaded helper to go away), or delete
+`<kicad-data>/<ver>/3rdparty/plugins/com_github_rossvonfange_kicad-gui-driver/`
+by hand. For a complete clean-up, also delete the session token file
+`gui_driver_<port>.token` (in `~/.local/share/kicad/` on Linux,
+`%APPDATA%\kicad\` on Windows, `~/Library/Preferences/kicad/` on macOS).
 
 ### KiCad 10, IPC and Freerouting
 
@@ -303,7 +309,7 @@ sheet: about ten times faster on KiCad's demo projects, with identical results
 
 ### New tools
 
-- **GUI driver**: the eleven tools above.
+- **GUI driver**: the twelve tools above.
 - **Digi-Key**: `digikey_search_parts`, `digikey_check_library_availability`,
   `digikey_test_connection` (#368, @karu2003).
 - **`set_net_color`** (#375, @JMcordobamendez).
@@ -745,9 +751,9 @@ instead of guessing:
 
 - **33 core tools** that `search_tools` surfaces first, covering the
   operations nearly every session needs
-- **30 categories** (board, component, export, drc, schematic, library,
+- **31 categories** (board, component, export, drc, schematic, library,
   symbol_library, symbol_pins, schematic_hierarchy, schematic_layout,
-  schematic_batch, routing, board_repair, inspection, finishing, autoroute,
+  schematic_batch, routing, board_repair, power, inspection, finishing, autoroute,
   routing_workflows, placement, panelization, jobs, variants, validation,
   footprint, import, jlcpcb, parts-registry, digikey, gui-driver, snapshots,
   code_mode)
@@ -894,10 +900,10 @@ Access project state without executing tools:
 
 ## Available Tools
 
-The server exposes every tool directly, so your assistant can call any of them without a discovery step -- just ask for what you want to accomplish. All **347 tools** are also indexed into 30 functional categories, so `search_tools` and `get_category_tools` can find one by keyword, and each category doubles as a [toolbox](#toolboxes).
+The server exposes every tool directly, so your assistant can call any of them without a discovery step -- just ask for what you want to accomplish. All **368 tools** are also indexed into 31 functional categories, so `search_tools` and `get_category_tools` can find one by keyword, and each category doubles as a [toolbox](#toolboxes).
 
 The lists below are a curated tour of the most useful tools, not the full set.
-For the complete, generated reference of all 347 tools -- including how each one
+For the complete, generated reference of all 368 tools -- including how each one
 is discovered -- see [Tool Inventory](docs/TOOL_INVENTORY.md).
 For a worked example of per-variant DNP, field overrides and BOM export, see
 [KiCad 10 design variants](docs/DESIGN_VARIANTS.md).
@@ -2129,6 +2135,23 @@ npm run build
 # Watch mode for development
 npm run dev
 ```
+
+### Optional: compiled A\* search
+
+The A\* routing tools (`route_connection`, `route_nets`, `route_diff_pair`, `route_bus`) run
+their grid search in a small Rust extension when it is built, with the same results as the
+pure-Python search and about 15-30x faster searches (a 31-net `route_nets` run: 13 min to
+under 2 min; easy single routes gain little). It is optional: `npm run build`
+never needs Rust. With Rust's cargo installed (https://rustup.rs), build it into the venv,
+and rebuild after pulling changes to `native/`:
+
+```bash
+npm run build:native          # build + install into .venv
+npm run build:native:check    # is a current build installed?
+```
+
+Replies report `engine: "native"` or `"python"`; `KICAD_MCP_NATIVE_ASTAR=0` turns the
+extension off. Details and benchmarks: [docs/NATIVE_ASTAR.md](docs/NATIVE_ASTAR.md).
 
 ### Running Tests
 

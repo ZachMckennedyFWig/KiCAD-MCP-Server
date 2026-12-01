@@ -13,6 +13,8 @@
                           import debris) and duplicate vias (``commands.track_cleanup``)
 * ``widen_tracks``     -- widen segments of some nets wherever per-neighbour clearance allows
                           (``commands.track_cleanup``)
+* ``repair_slivers``   -- move track segments out of sub-0.01 mm clearance errors, DRC-checked
+                          (``commands.sliver_repair``, MCP_ISSUES #74)
 * ``detour_report``    -- routed length vs pad MST per net, worst first
                           (``commands.copper_reports``)
 * ``fix_duplicate_uuids`` -- fresh UUIDs for items that share one (``utils.uuid_audit``)
@@ -40,6 +42,7 @@ from commands import copper_reports as reports_mod
 from commands import merge_routes as merge_mod
 from commands import pin_audit as audit_mod
 from commands import track_cleanup as cleanup_mod
+from commands import sliver_repair
 from utils.board_items import delete_board_item
 from utils.standards_profile import net_matches_any
 from utils.summarize import group_counts, resolve_limit, summarize_items
@@ -467,6 +470,14 @@ class RepairCommands:
             "widen_tracks",
             lambda: self._finish(
                 params, self._baseline(params), cleanup_mod.widen_tracks(self.board, params or {})
+            ),
+        )
+
+    def repair_slivers(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        return self._guard(
+            "repair_slivers",
+            lambda: self._finish(
+                params, None, sliver_repair.repair_slivers(self.board, params or {})
             ),
         )
 
@@ -1036,6 +1047,7 @@ def board_repair_routes(
         "check_decap_orientation": repair.check_decap_orientation,
         "dedupe_tracks": repair.dedupe_tracks,
         "widen_tracks": repair.widen_tracks,
+        "repair_slivers": repair.repair_slivers,
         "detour_report": repair.detour_report,
         "fix_duplicate_uuids": repair.fix_duplicate_uuids,
     }

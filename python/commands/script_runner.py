@@ -29,6 +29,9 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from utils.py_subprocess import python_command
+from utils.subprocess_flags import windows_no_console_flags
+
 logger = logging.getLogger("kicad_interface")
 
 CHILD = Path(__file__).with_name("pcbnew_script_child.py")
@@ -142,7 +145,8 @@ class ScriptRunnerCommands:
             }
             req_file = work / "request.json"
             req_file.write_bytes((json.dumps(request)).encode("utf-8"))
-            cmd = [_interpreter(), str(CHILD), str(req_file)]
+            interpreter = _interpreter()
+            cmd = python_command(str(CHILD), [str(req_file)], python=interpreter)
             try:
                 proc = subprocess.run(
                     cmd,
@@ -151,6 +155,7 @@ class ScriptRunnerCommands:
                     text=True,
                     timeout=timeout,
                     stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
             except subprocess.TimeoutExpired as exc:
                 return {
@@ -176,11 +181,20 @@ class ScriptRunnerCommands:
                 "saved": False,
                 "durationSec": round(time.time() - started, 2),
                 "timing": child.get("timing"),
-                "interpreter": cmd[0],
+                "interpreter": interpreter,
             }
             for key in ("error", "traceback", "preloadErrors"):
                 if child.get(key):
                     out[key] = child[key]
+            if child.get("removeRedirected"):
+                # The child's RemoveGuard (utils/swig_remove_guard.py, MCP_ISSUES #31).
+                out["removeRedirected"] = child["removeRedirected"]
+                out["warnings"] = [
+                    f"board.Remove() detached {child['removeRedirected']} item(s) with their "
+                    "ownership left in KiCad, so the script's later SWIG calls kept working "
+                    "(KiCad's own Remove breaks them, MCP_ISSUES #31). board.Delete(item) "
+                    "deletes an item for good."
+                ]
             if not child.get("ok"):
                 out["message"] = f"Script failed: {child.get('error', 'unknown error')}"
                 return out

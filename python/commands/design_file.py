@@ -59,7 +59,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -68,6 +67,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from utils.file_io import read_text_preserve_newline, write_text_atomic
 from utils.paren_match import match_paren
 from utils.sexpr_format import escape_sexpr_string
+from utils.subprocess_flags import windows_no_console_flags
 from utils.summarize import resolve_limit, summarize_items
 
 logger = logging.getLogger("kicad_interface")
@@ -128,13 +128,16 @@ def load_design_file(path: Path, timeout: int = 120) -> Dict[str, Any]:
             raise DesignError("YAML design files need PyYAML (pip install pyyaml)") from exc
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     elif suffix == ".py":
+        from utils.py_subprocess import python_command
+
         proc = subprocess.run(
-            [sys.executable, "-c", _PY_LOADER, str(path)],
+            python_command(code=_PY_LOADER, args=[str(path)]),
             cwd=str(path.parent),
             capture_output=True,
             text=True,
             timeout=timeout,
             stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
         if proc.returncode != 0:
             raise DesignError(

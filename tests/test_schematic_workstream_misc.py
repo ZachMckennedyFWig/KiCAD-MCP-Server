@@ -193,7 +193,10 @@ class TestSyncSummary:
             )
 
         assert board_only_reason(fp(attrs=8), pcb) == "board-only attribute"
-        assert "BOM" in board_only_reason(fp(attrs=4), pcb)
+        assert "BOM" in board_only_reason(fp(attrs=4, path=""), pcb)
         assert "no symbol link" in board_only_reason(fp(path=""), pcb)
-        assert board_only_reason(fp(nets=(0, 0)), pcb) == "no pad with a net"
+        # MCP_ISSUES #54: a symbol path whose symbol is gone is not board-only, even when
+        # its pads just lost their nets or it is excluded from the BOM.
+        assert board_only_reason(fp(nets=(0, 0)), pcb) is None
+        assert board_only_reason(fp(attrs=4), pcb) is None
         assert board_only_reason(fp(), pcb) is None

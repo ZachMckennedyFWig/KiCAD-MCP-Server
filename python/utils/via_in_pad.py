@@ -27,8 +27,10 @@ Exposed / thermal pads are skipped by default (thermal vias in them are intended
    area of its largest pad (a QFN/QFP exposed pad, a SOT-223/DPAK tab, a PowerPAK drain).
    Two-pad parts (0402 ... 1206, SOD, SMA) never have an exposed pad by this rule.
 
-Geometry is exact for 0/90-degree rect, rounded-rect (taken as its rectangle), oval and circle
-pads; rotated and custom pads use KiCad's effective polygon (``utils.copper_geometry``).
+Geometry is exact: 0/90-degree rect, oval and circle pads analytically; rounded-rect,
+chamfered, custom, trapezoid and rotated pads through KiCad's effective polygon (error inside,
+:func:`exact_pad_shapes`), so a via beside a rounded corner is not flagged. A via counts as
+touching only when its copper overlaps the pad by more than 1 um.
 """
 
 from __future__ import annotations
@@ -38,7 +40,7 @@ import importlib
 import math
 import re
 import statistics
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from utils import copper_geometry as cg
 
@@ -54,6 +56,8 @@ _EXPOSED_NAME = re.compile(
     re.IGNORECASE,
 )
 _EPS = 1e-6
+#: Overlap (mm) a via's copper must exceed to count as touching a pad (polygon round-off).
+TOUCH_TOL_MM = 0.001
 
 CLASSES = ("drillInside", "touching")
 OTHER_NET_NOTE = (
@@ -90,8 +94,9 @@ def inside_depth(shape: cg.Shape, x: float, y: float) -> float:
 
 
 def classify(shape: cg.Shape, x: float, y: float, via_size: float, drill: float) -> Optional[str]:
-    """``drillInside`` / ``touching`` / None for a via at (x, y) against one pad shape."""
-    if shape.distance(x, y) >= via_size / 2 - _EPS:
+    """``drillInside`` / ``touching`` / None for a via at (x, y) against one pad shape. The
+    via's copper must overlap the pad by more than :data:`TOUCH_TOL_MM` to count."""
+    if shape.distance(x, y) >= via_size / 2 - TOUCH_TOL_MM:
         return None
     if inside_depth(shape, x, y) >= drill / 2 - _EPS:
         return "drillInside"
@@ -164,6 +169,59 @@ def _footprint_name(fp: Any) -> str:
         return ""
 
 
+def _rounded_shape_ids(pcbnew: Any) -> set:
+    """Pad shapes whose copper is not its bounding rectangle (rounded / chamfered / custom /
+    trapezoid): copper_geometry takes 0/90-degree roundrects as their rectangle, which is fine
+    for an obstacle but flags vias near a rounded corner as touching the pad."""
+    names = (
+        "PAD_SHAPE_ROUNDRECT",
+        "PAD_SHAPE_CHAMFERED_RECT",
+        "PAD_SHAPE_CUSTOM",
+        "PAD_SHAPE_TRAPEZOID",
+    )
+    return {getattr(pcbnew, n) for n in names if hasattr(pcbnew, n)}
+
+
+def exact_pad_shapes(board: Any, pad: Any, pcbnew: Any, cu_names: Dict[int, str]) -> List[cg.Shape]:
+    """``copper_geometry.pad_shapes`` with KiCad's exact copper outline (``GetEffectivePolygon``,
+    error inside) for rounded-rect, chamfered, custom and trapezoid pads. Rect, oval and circle
+    pads at 0/90 degrees are already exact there."""
+    shapes = cg.pad_shapes(board, pad, pcbnew, cu_names)
+    special = _rounded_shape_ids(pcbnew)
+    if not special:
+        return shapes
+    ids = {name: lid for lid, name in cu_names.items()}
+    out: List[cg.Shape] = []
+    for s in shapes:
+        lid = next((ids[n] for n in sorted(s.layers) if n in ids), None)
+        if s.kind == "poly" or lid is None:
+            out.append(s)
+            continue
+        try:
+            try:
+                kind = pad.GetShape(lid)
+            except TypeError:
+                kind = pad.GetShape()
+            if kind not in special:
+                out.append(s)
+                continue
+            poly = pad.GetEffectivePolygon(lid, getattr(pcbnew, "ERROR_INSIDE", 0))
+            parts = []
+            for i in range(poly.OutlineCount()):
+                ch = poly.COutline(i)
+                pts = tuple(
+                    (cg.mm(ch.CPoint(k).x), cg.mm(ch.CPoint(k).y)) for k in range(ch.PointCount())
+                )
+                if len(pts) >= 3:
+                    parts.append(
+                        cg.Shape("poly", (pts,), s.layers, s.net, s.role, s.ref, meta=dict(s.meta))
+                    )
+            out.extend(parts or [s])
+        except Exception:
+            out.append(s)
+    return out
+
+
 def collect_pads(board: Any, pcbnew: Any, cu_names: Dict[int, str]) -> List[Dict[str, Any]]:
     """Every copper SMD/connector pad: shapes per layer group, net, footprint and the
     exposed-pad verdict (``exposed``: the reason, or None)."""
@@ -186,7 +244,7 @@ def collect_pads(board: Any, pcbnew: Any, cu_names: Dict[int, str]) -> List[Dict
             lids = [lid for lid in cu_names if pad.IsOnLayer(lid)]
             if not lids:
                 continue  # paste/mask-only aperture pads
-            shapes = cg.pad_shapes(board, pad, pcbnew, cu_names)
+            shapes = exact_pad_shapes(board, pad, pcbnew, cu_names)
             if not shapes:
                 continue
             fp_pads.append(
@@ -332,7 +390,12 @@ def scan_board(
     if ref_pats:
         pads = [p for p in pads if _matches(p["ref"], ref_pats)]
     hits, skipped = find_hits(vias, pads, include_exposed)
-    return {"hits": hits, "vias": len(vias), "exposedSkipped": skipped}
+    return {
+        "hits": hits,
+        "vias": len(vias),
+        "exposedSkipped": skipped,
+        "copperLayers": len(cu_names),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -413,6 +476,82 @@ def warning_text(c: Dict[str, Any]) -> Optional[str]:
     if c.get("otherNet"):
         text += f" {c['otherNet']} overlap a pad of another net (a short DRC reports)."
     return text
+
+
+#: JLC's name for the via-in-pad process (MCP_ISSUES #48, wishlist "fab-options note").
+POFV_OPTION = "Via Covering: Epoxy Filled & Capped (POFV, plated over filled via)"
+
+
+def pofv_cost_note(copper_layers: Optional[int]) -> str:
+    """What filling and capping the leftover vias costs at JLC, by layer count.
+
+    Kept qualitative on purpose: prices change, and the order page shows the figure.
+    """
+    if copper_layers is not None and copper_layers >= 6:
+        return (
+            "JLCPCB includes POFV on 6+ layer boards at no extra charge: select it on the "
+            "order page (check the quote)."
+        )
+    if copper_layers == 4:
+        return (
+            "On 4-layer boards JLCPCB charges extra for epoxy filling and capping (shown on "
+            "the order page, and it adds build time); moving the vias out with "
+            "fix_via_in_pad avoids the charge."
+        )
+    return (
+        "On 1-2 layer boards JLCPCB may not offer filled & capped vias, or prices them as an "
+        "extra (check the order page); moving the vias out with fix_via_in_pad is the "
+        "usual fix."
+    )
+
+
+def fab_option(
+    c: Union[int, Dict[str, Any]],
+    copper_layers: Optional[int] = None,
+    hits: Sequence[Dict[str, Any]] = (),
+    limit: int = 10,
+) -> Optional[Dict[str, Any]]:
+    """The POFV fab-option note for via-in-pad leftovers (wishlist), or None when none.
+
+    ``{option, vias, drillInside, touching, cost, leftovers[{via, pad, net, class}],
+    alternative}``: the vias a fab would have to fill and cap (same-net ones; an
+    other-net via is a short to fix, not to fill).
+    """
+    if not isinstance(c, dict):  # a bare count of same-net leftovers (fix_via_in_pad)
+        c = {"sameNet": int(c)}
+    rows = [h for h in hits if h.get("sameNet")]
+    same = int(c.get("sameNet", 0))
+    if not same:
+        return None
+    seen: set = set()
+    leftovers = []
+    for h in rows:
+        if h["via"] in seen:
+            continue
+        seen.add(h["via"])
+        leftovers.append(
+            {"via": h["via"][:8], "pad": h["pad"], "net": h["net"], "class": h["class"]}
+        )
+    out: Dict[str, Any] = {
+        "option": POFV_OPTION,
+        "vias": same,
+        "copperLayers": copper_layers,
+        "cost": pofv_cost_note(copper_layers),
+        "note": (
+            "Order POFV so these joints do not lose solder down the drill; it is a per-board "
+            "surcharge and can add lead time, so move the vias out (fix_via_in_pad "
+            "{mode:'auto'}) where the layout allows and accept POFV only for the rest"
+        ),
+        "alternative": (
+            "fix_via_in_pad (dryRun first) moves same-net vias out of the pads; order POFV "
+            "only for the ones that must stay (thermal or fine-pitch escapes)"
+        ),
+    }
+    if leftovers:
+        out["leftovers"] = leftovers[:limit]
+        if len(leftovers) > limit:
+            out["leftoversCount"] = len(leftovers)
+    return out
 
 
 def scan_board_file(path: str, include_exposed: bool = False) -> Dict[str, Any]:

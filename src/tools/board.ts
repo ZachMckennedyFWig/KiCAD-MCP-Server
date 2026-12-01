@@ -79,7 +79,7 @@ export function registerBoardTools(
     {
       width: z.number().describe("Board width"),
       height: z.number().describe("Board height"),
-      unit: z.enum(["mm", "mil", "inch"]).describe("Unit of measurement"),
+      unit: z.enum(["mm", "mil", "inch"]).optional().describe("Unit of measurement (default mm)"),
     },
     async ({ width, height, unit }) => {
       logger.debug(`Setting board size to ${width}x${height} ${unit}`);
@@ -384,7 +384,10 @@ export function registerBoardTools(
           // Position: top-left corner for rectangles/rounded_rectangle, center for circle
           x: z.number().describe("X coordinate of top-left corner for rectangles (default: 0)"),
           y: z.number().describe("Y coordinate of top-left corner for rectangles (default: 0)"),
-          unit: z.enum(["mm", "mil", "inch"]).describe("Unit of measurement"),
+          unit: z
+            .enum(["mm", "mil", "inch"])
+            .optional()
+            .describe("Unit of measurement (default mm)"),
         })
         .describe("Parameters for the outline shape"),
     },
@@ -499,7 +502,10 @@ export function registerBoardTools(
         .object({
           x: z.number().describe("X coordinate"),
           y: z.number().describe("Y coordinate"),
-          unit: z.enum(["mm", "mil", "inch"]).describe("Unit of measurement"),
+          unit: z
+            .enum(["mm", "mil", "inch"])
+            .optional()
+            .describe("Unit of measurement (default mm)"),
         })
         .describe("Position of the mounting hole"),
       diameter: z.number().describe("Diameter of the hole"),
@@ -524,6 +530,60 @@ export function registerBoardTools(
     },
   );
 
+  server.tool(
+    "add_mounting_holes",
+    "Place mounting holes at a list of positions as copies of one footprint template, each with fresh UUIDs " +
+      "for the footprint and every pad/field/drawing (copies made with FOOTPRINT(template) share one UUID, so " +
+      "DRC names the wrong hole). Template: footprint (a library footprint, e.g. " +
+      "'MountingHole:MountingHole_3.2mm_M3_Pad_Via'), template (the reference of a footprint already on the board " +
+      "to copy) or diameter (a plain NPTH/PTH hole, like add_mounting_hole). References are numbered from the " +
+      "first free <refPrefix>N (default H1, H2, ...); copies carry no symbol link (board-only, never deleted by " +
+      "sync_schematic_to_board). net ties plated pads to a net (e.g. GND). dryRun lists the refs and positions " +
+      "without changing the board. Reply: placed [{ref, x, y, uuid}], uuidsUnique.",
+    {
+      positions: z
+        .array(
+          z.union([
+            z.object({
+              x: z.number(),
+              y: z.number(),
+              unit: z.enum(["mm", "mil", "inch"]).optional().describe("Default mm"),
+            }),
+            z.array(z.number()).length(2),
+          ]),
+        )
+        .min(1)
+        .describe("Hole centres: [{x, y}] or [[x, y]] (mm)"),
+      footprint: z
+        .string()
+        .optional()
+        .describe("Library footprint 'Lib:Name' to copy (e.g. MountingHole:MountingHole_3.2mm_M3)"),
+      template: z
+        .string()
+        .optional()
+        .describe("Reference of a footprint on the board to copy instead (e.g. H1)"),
+      diameter: z
+        .number()
+        .optional()
+        .describe("Plain hole drill (mm) when neither footprint nor template is given"),
+      padDiameter: z.number().optional().describe("Plain hole: pad diameter (mm)"),
+      plated: z.boolean().optional().describe("Plain hole: PTH instead of NPTH (default false)"),
+      refPrefix: z.string().optional().describe("Reference prefix (default H)"),
+      startNumber: z.number().int().optional().describe("First number to try (default 1)"),
+      rotation: z.number().optional().describe("Rotation in degrees (default 0)"),
+      side: z.enum(["top", "bottom"]).optional().describe("Board side (default top)"),
+      net: z.string().optional().describe("Net for the plated pads (e.g. GND)"),
+      locked: z.boolean().optional().describe("Lock the placed holes"),
+      dryRun: z.boolean().optional().describe("List what would be placed; change nothing"),
+      limit: z.number().int().optional().describe("Max holes listed in the reply"),
+      detail: z.enum(["summary", "full"]).optional().describe("full: every placed hole"),
+    },
+    async (args: any) => {
+      const result = await callKicadScript("add_mounting_holes", args);
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    },
+  );
+
   // ------------------------------------------------------
   // Add Text Tool
   // ------------------------------------------------------
@@ -536,7 +596,10 @@ export function registerBoardTools(
         .object({
           x: z.number().describe("X coordinate"),
           y: z.number().describe("Y coordinate"),
-          unit: z.enum(["mm", "mil", "inch"]).describe("Unit of measurement"),
+          unit: z
+            .enum(["mm", "mil", "inch"])
+            .optional()
+            .describe("Unit of measurement (default mm)"),
         })
         .describe("Position of the text"),
       layer: z.string().describe("Layer to place the text on"),

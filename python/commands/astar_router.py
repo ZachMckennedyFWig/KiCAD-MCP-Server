@@ -59,11 +59,17 @@ from commands.astar_support import (
     tags_for,
     zone_rings,
 )
+from commands.astar_reroute import (
+    rebuild_window_corridors,
+    restore_window_corridors,
+    suspend_window_corridors,
+    window_box,
+)
 from commands.bus_corridor import route_corridor_bus
 from utils.board_items import delete_board_item
 
 from utils import copper_geometry as cg
-from utils import mcp_project_settings
+from utils import mcp_project_settings, native_astar
 
 logger = logging.getLogger("kicad_interface")
 
@@ -73,6 +79,21 @@ TURN_COST = [0.0, 0.35, 1.2, 8.0, 20.0]
 MAX_EXPANSIONS = 4_000_000
 # Largest search grid (cells x layers) before a search is refused (memory).
 MAX_GRID_CELLS = 40_000_000
+# Multi-resolution grid (MCP_ISSUES #60): a single fine grid larger than this (cells x
+# layers) is searched as fine patches around the ends joined by a coarse grid, whose
+# step is the smallest multiple of the fine step that keeps it under MULTIRES_COARSE_CELLS.
+MULTIRES_AUTO_CELLS = 4_000_000
+MULTIRES_COARSE_CELLS = 2_000_000
+# half size of the fine patch around each end (mm)
+MULTIRES_PATCH_MM = 2.0
+# Off-grid escape channels (MCP_ISSUES #60): straight stubs out of a boxed pad, sampled
+# every CHANNEL_DO mm across the pad and CHANNEL_DT mm along, up to CHANNEL_LEN mm long.
+CHANNEL_DO = 0.002
+CHANNEL_DT = 0.01
+CHANNEL_LEN = 2.5
+CHANNEL_HALF_WIDTH = 0.35
+# a stub may also start up to this far beside the pad (a sideways jog off its edge)
+CHANNEL_SIDE = 0.1
 # Blocked rim cells sampled for the "what blocked the search" summary.
 FRONTIER_SAMPLE = 1500
 # route_connection: default and largest maxSeconds (src/command-timeout.ts adds
@@ -87,6 +108,15 @@ PLANE_SEARCH_MARGIN = 5.0
 KEEP_MODES = ("fewerUnconnected", "shorter")
 # from-alone targets: track sample spacing (mm)
 TRACK_SAMPLE_MM = 0.5
+# relaxed path (route_connection relaxed:true / relaxed_path): step cost multiplier added
+# per cell inside another net's unlocked track/via (x the base step, on top of 1)
+RELAXED_DEFAULT_COST = 20.0
+# The exact check demands this much more than each rule (mm), so written copper is DRC-legal
+# with margin after KiCad's nm rounding (MCP_ISSUES #57).
+EXACT_MARGIN = 0.001
+# Designed spacings (a pair's P-to-N gap, a bus pitch: shapes with extra_clearance) are
+# exact by construction and only need the rounding tolerance.
+DESIGNED_TOL = 1e-4
 # Keys kept in the default (lean) route_connection reply.
 LEAN_KEYS = (
     "success",
@@ -110,10 +140,17 @@ LEAN_KEYS = (
     "neckDown",
     "planeVia",
     "ripup",
+    "keep",
     "keepIf",
     "nearest",
     "diagnostics",
     "clearanceViolations",
+    "drcCheck",
+    "crossesBoards",
+    "relaxed",
+    "path",
+    "audit",
+    "engine",
     "seconds",
 )
 
@@ -142,9 +179,12 @@ class _Plan:
 class RouterCommands:
     """route_connection / route_bus / length_match."""
 
-    def __init__(self, board: Any = None, board_provider: Any = None) -> None:
+    def __init__(self, board: Any = None, board_provider: Any = None, iface: Any = None) -> None:
         self._board = board
         self._board_provider = board_provider
+        # the dispatcher (kicad_interface), for rerouteWith: 'freerouting' (checkpoints,
+        # fanout_to_planes, autoroute); None outside the MCP session
+        self._iface = iface
 
     @property
     def board(self) -> Any:
@@ -270,8 +310,42 @@ class RouterCommands:
             except Exception:
                 pass
 
+    def _outline_index(self, ctx: Optional[Dict[str, Any]] = None):
+        """Board outlines for cross-board checks (cached in ``ctx``; utils.board_outlines)."""
+        from utils.board_outlines import OutlineIndex
+
+        if ctx is not None and ctx.get("_outlineIndex") is not None:
+            return ctx["_outlineIndex"]
+        try:
+            import pcbnew
+
+            index = OutlineIndex.for_board(self.board, pcbnew)
+        except Exception:
+            index = OutlineIndex([])
+        if ctx is not None:
+            ctx["_outlineIndex"] = index
+        return index
+
+    def _cluster_outlines(self, clusters: Sequence[Sequence[Any]], index) -> List[Optional[int]]:
+        """The board outline of each pad cluster (None when no pad of it lies in one)."""
+        from utils.board_outlines import pad_outline
+
+        out: List[Optional[int]] = []
+        for members in clusters:
+            oid = None
+            for q in members:
+                oid = pad_outline(q, index)
+                if oid is not None:
+                    break
+            out.append(oid)
+        return out
+
     def _missing_connection(
-        self, net: str, prefer: Optional[str] = None, ctx: Optional[Dict[str, Any]] = None
+        self,
+        net: str,
+        prefer: Optional[str] = None,
+        ctx: Optional[Dict[str, Any]] = None,
+        info: Optional[Dict[str, Any]] = None,
     ) -> Optional[Tuple[Any, Any, float]]:
         """A pair of pads of ``net`` that KiCad does not see as connected.
 
@@ -279,6 +353,10 @@ class RouterCommands:
         pad with the most other-net copper within 1 mm, paired with its
         closest pad in another cluster; "REF.PAD" = that pad, paired the same
         way.
+
+        Pairs whose pads lie in different board outlines (a cable net on a panel,
+        MCP_ISSUES #70) are never chosen: a cable joins them, not copper. ``info`` gets
+        ``crossesBoards`` ({count, outlines, example}) when such gaps remain.
         """
         pads, clusters = self._pad_clusters(net)
         explicit = prefer not in (None, "", "easiest", "hardest")
@@ -289,12 +367,42 @@ class RouterCommands:
             )
         if len(clusters) < 2:
             return None
+        index = self._outline_index(ctx)
+        oids: List[Optional[int]] = (
+            self._cluster_outlines(clusters, index) if index.multi else [None] * len(clusters)
+        )
+
+        def same_board(c1: int, c2: int) -> bool:
+            return oids[c1] is None or oids[c2] is None or oids[c1] == oids[c2]
+
+        known = sorted({o for o in oids if o is not None})
+        if len(known) >= 2 and info is not None:
+            example = None
+            for a in range(len(clusters)):
+                for b in range(a + 1, len(clusters)):
+                    if same_board(a, b):
+                        continue
+                    for p in clusters[a]:
+                        pp = p.GetPosition()
+                        for q in clusters[b]:
+                            qp = q.GetPosition()
+                            d = math.hypot(pp.x - qp.x, pp.y - qp.y) / cg.NM
+                            if example is None or d < example[2]:
+                                example = (p, q, d)
+            info["crossesBoards"] = {
+                "count": len(known) - 1,
+                "outlines": {str(o): sum(1 for x in oids if x == o) for o in known},
+                "example": (
+                    f"{_pad_label(example[0])} - {_pad_label(example[1])}" if example else None
+                ),
+                "note": "pads in different board outlines: open by design (a cable joins them)",
+            }
 
         def closest_to(p: Any, cid: int):
             pp = p.GetPosition()
             best = None
             for c2, members in enumerate(clusters):
-                if c2 == cid:
+                if c2 == cid or not same_board(cid, c2):
                     continue
                 for q in members:
                     qp = q.GetPosition()
@@ -306,22 +414,26 @@ class RouterCommands:
         if prefer == "hardest":
             if ctx is None:
                 ctx = self._context()
-            index = ctx.get("_allIndex")
-            if index is None:
-                index = cg.SpatialIndex(ctx["shapes"])
-                ctx["_allIndex"] = index
+            index_all = ctx.get("_allIndex")
+            if index_all is None:
+                index_all = cg.SpatialIndex(ctx["shapes"])
+                ctx["_allIndex"] = index_all
             scored = []
             for cid, members in enumerate(clusters):
                 for p in members:
                     x, y = cg.mm(p.GetPosition().x), cg.mm(p.GetPosition().y)
                     crowd = sum(
                         1
-                        for s in index.query(x - 1, y - 1, x + 1, y + 1)
+                        for s in index_all.query(x - 1, y - 1, x + 1, y + 1)
                         if s.net != net and s.distance(x, y) < 1.0
                     )
                     scored.append((crowd, cid, p))
             scored.sort(key=lambda t: (-t[0], _pad_label(t[2])))
-            return closest_to(scored[0][2], scored[0][1])
+            for _crowd, cid, p in scored:
+                pick = closest_to(p, cid)
+                if pick is not None:
+                    return pick
+            return None
         if explicit:
             for cid, members in enumerate(clusters):
                 for p in members:
@@ -330,6 +442,8 @@ class RouterCommands:
         best = None
         for a in range(len(clusters)):
             for b in range(a + 1, len(clusters)):
+                if not same_board(a, b):
+                    continue
                 for p in clusters[a]:
                     pp = p.GetPosition()
                     for q in clusters[b]:
@@ -362,6 +476,53 @@ class RouterCommands:
                     cluster[qid] = cid
                     clusters[cid].append(q)
         return pads, clusters
+
+    def _real_unconnected(
+        self, nets: Sequence[str], ctx: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """Missing connections of ``nets`` within each board outline (cluster count - 1 per
+        outline), and the gaps between outlines left open by design (MCP_ISSUES #70)."""
+        index = self._outline_index(ctx)
+        by_net: Dict[str, int] = {}
+        cross = 0
+        for n in nets:
+            _, clusters = self._pad_clusters(n)
+            if len(clusters) < 2:
+                continue
+            oids = self._cluster_outlines(clusters, index) if index.multi else [None]
+            known = {o for o in oids if o is not None}
+            gaps = max(0, len(known) - 1)
+            cross += gaps
+            left = len(clusters) - 1 - gaps
+            if left > 0:
+                by_net[n] = left
+        return {
+            "realOpens": sum(by_net.values()),
+            "crossesBoards": cross,
+            "byNet": dict(sorted(by_net.items(), key=lambda kv: (-kv[1], kv[0]))[:10]),
+        }
+
+    def _post_route_audit(self, nets: Sequence[str], full: bool = False) -> Dict[str, Any]:
+        """Compact quality audit of ``nets`` after routing (spec 2.8; utils.route_audit):
+        underWidth (power copper below class width), viaInPad, trackPerLayer. With ``full``
+        False only the notable parts are kept ({} when nothing is notable)."""
+        from utils import route_audit
+
+        try:
+            a = route_audit.audit(self.board, nets=list(nets), detail="summary", limit=3)
+        except Exception as exc:
+            logger.debug("post-route audit failed", exc_info=True)
+            return {"error": f"{type(exc).__name__}: {exc}"} if full else {}
+        vip = a.get("viaInPad") or {}
+        out: Dict[str, Any] = {}
+        if full or (a["underWidth"] or {}).get("mm"):
+            out["underWidth"] = a["underWidth"]
+        if full or vip.get("count"):
+            keys = ("count", "drillInside", "first") if full else ("count", "drillInside")
+            out["viaInPad"] = {k: vip[k] for k in keys if k in vip}
+        if full:
+            out["trackPerLayer"] = a["trackPerLayer"]
+        return out
 
     def _net_metrics(self, nets: Sequence[str]) -> Dict[str, Dict[str, float]]:
         """Per net: unconnected connections (pad clusters - 1) and routed track length (mm)."""
@@ -423,10 +584,7 @@ class RouterCommands:
         res = float(opts["gridStep"])
         layers: List[str] = opts["layers"]
         nl = len(layers)
-        hw = opts["width"] / 2
-        vr = opts["viaSize"] / 2
-        rules: cg.Rules = ctx["rules"]
-        margin = 0.15 * res + 0.002
+        lindex = {L: k for k, L in enumerate(layers)}
         t0 = time.time()
         deadline = opts.get("deadline")
         neck = opts.get("neck")
@@ -442,6 +600,21 @@ class RouterCommands:
         x0, y0 = math.floor(x0 / res) * res, math.floor(y0 / res) * res
         nx = int(math.ceil((x1 - x0) / res)) + 1
         ny = int(math.ceil((y1 - y0) / res)) + 1
+        # multi-resolution (MCP_ISSUES #60): fine patches at the ends, a coarse grid between,
+        # when the single fine grid would be too large (or multiRes: true)
+        mr = opts.get("multiRes", "auto")
+        big = nl * nx * ny > MULTIRES_AUTO_CELLS
+        if goal_fn is None and (mr is True or (mr == "auto" and big)):
+            mplan, mstats = self._plan_multires(
+                ctx, net, src, dst, opts, extra, (x0, y0, nx, ny), whole_board, cost_fn
+            )
+            if (
+                mplan is not None
+                or mr is True
+                or mstats.get("timedOut")
+                or nl * nx * ny > MAX_GRID_CELLS
+            ):
+                return mplan, mstats
         if nl * nx * ny > MAX_GRID_CELLS:
             return None, {
                 "reason": (
@@ -451,164 +624,25 @@ class RouterCommands:
                 "grid": [nx, ny, nl],
                 "gridStep": res,
             }
-        gxs = x0 + np.arange(nx) * res
-        gys = y0 + np.arange(ny) * res
-        clr_override = opts.get("clearance")
-        lindex = {L: k for k, L in enumerate(layers)}
-        key = None
-        if cache is not None and not extra:
-            key = (
-                net,
-                round(x0, 6),
-                round(y0, 6),
-                nx,
-                ny,
-                res,
-                tuple(layers),
-                hw,
-                vr,
-                clr_override,
-                repr(sorted((neck or {}).items())) if neck else None,
-                len(opts.get("avoid") or []),
-                opts.get("viaDrill"),
-                bool(opts.get("allowViaInPad")),
+        raster = self._raster(ctx, net, opts, extra, (x0, y0, nx, ny), cache)
+        if raster[0] is None:
+            return None, raster[3]
+        trk, via, soft = raster[0], raster[1], raster[2]
+        relaxed = opts.get("relaxed")
+        escapes: Dict[Tuple[float, float, str], List[Tuple[float, float, str]]] = {}
+        if opts.get("_channel"):
+            # off-grid escape channels at boxed pad ends (MCP_ISSUES #60)
+            src, dst, escapes = self._inject_channels(
+                ctx, net, opts, extra, trk, (x0, y0, res), src, dst
             )
-        cached = cache.get(key) if key is not None else None
-        if cached is not None:
-            trk, via = cached[0].copy(), cached[1].copy()
-        else:
-            trk = np.zeros((nl, nx, ny), dtype=bool)
-            via = np.zeros((nx, ny), dtype=bool)
-            trk_n = np.zeros((nl, nx, ny), dtype=bool) if neck else None
-            hwn = neck["width"] / 2 if neck else hw
-            neck_clr = neck.get("clearance") if neck else None
-
-            def mark_multi(shape: cg.Shape, targets) -> None:
-                rmax = max(r for _, r in targets)
-                bx0, by0, bx1, by1 = shape.bbox
-                i0 = max(0, int((bx0 - rmax - x0) / res))
-                i1 = min(nx - 1, int((bx1 + rmax - x0) / res) + 1)
-                j0 = max(0, int((by0 - rmax - y0) / res))
-                j1 = min(ny - 1, int((by1 + rmax - y0) / res) + 1)
-                if i0 > i1 or j0 > j1:
-                    return
-                gx, gy = np.meshgrid(gxs[i0 : i1 + 1], gys[j0 : j1 + 1], indexing="ij")
-                d = shape.distance_grid(gx, gy)
-                for grid, r in targets:
-                    grid[i0 : i1 + 1, j0 : j1 + 1] |= d < r
-
-            obstacles = [s for s in ctx["shapes"] if s.net != net or s.role == "hole"]
-            obstacles += list(extra)
-            h2h = float(getattr(rules, "hole_to_hole", 0.0) or 0.0)
-            r_drill = float(opts.get("viaDrill") or 0.0) / 2
-            for n_done, s in enumerate(obstacles):
-                if deadline and (n_done & 255) == 0 and time.time() > deadline:
-                    return None, {
-                        "reason": "time limit reached (maxSeconds) while building the grid",
-                        "timedOut": True,
-                        "grid": [nx, ny, nl],
-                        "gridStep": res,
-                    }
-                bx0, by0, bx1, by1 = s.bbox
-                if bx1 < x0 - 2 or bx0 > x1 + 2 or by1 < y0 - 2 or by0 > y1 + 2:
-                    continue
-                if s.role == "hole":
-                    clr = max(rules.hole_clearance, clr_override or 0.0)
-                    clr_n = clr
-                elif s.extra_clearance:
-                    clr = clr_n = s.extra_clearance
-                else:
-                    clr = clr_override if clr_override is not None else rules.clearance(net, s.net)
-                    clr_n = clr
-                    if neck_clr is not None and clr_override is None:
-                        other = rules.for_net(s.net)["clearance"] if s.net else neck_clr
-                        clr_n = min(clr, max(neck_clr, other))
-                targets = []
-                for L in s.layers:
-                    k = lindex.get(L)
-                    if k is not None:
-                        targets.append((trk[k], clr + hw + margin))
-                        if trk_n is not None:
-                            targets.append((trk_n[k], clr_n + hwn + margin))
-                if s.layers:
-                    r_via = clr + vr
-                    if s.role == "hole":
-                        r_via = max(r_via, h2h + r_drill)
-                    targets.append((via, r_via + margin))
-                if targets:
-                    mark_multi(s, targets)
-            # drills of vias and plated pads: hole clearance (other nets), hole to hole (all)
-            hole_clr = max(rules.hole_clearance, clr_override or 0.0)
-            for dr in _drills(ctx, extra):
-                bx0, by0, bx1, by1 = dr.bbox
-                if bx1 < x0 - 2 or bx0 > x1 + 2 or by1 < y0 - 2 or by0 > y1 + 2:
-                    continue
-                targets = []
-                if dr.net != net:
-                    for k in range(nl):
-                        targets.append((trk[k], hole_clr + hw + margin))
-                        if trk_n is not None:
-                            targets.append((trk_n[k], hole_clr + hwn + margin))
-                    targets.append((via, max(hole_clr + vr, h2h + r_drill) + margin))
-                elif h2h + r_drill > 0:
-                    targets.append((via, h2h + r_drill + margin))
-                if targets:
-                    mark_multi(dr, targets)
-            if not opts.get("allowViaInPad"):
-                # no via in (or overlapping) an SMD pad of the net itself
-                for s in ctx["shapes"]:
-                    if s.net == net and s.role == "pad" and not s.meta.get("pth") and s.layers:
-                        bx0, by0, bx1, by1 = s.bbox
-                        if bx1 < x0 - 2 or bx0 > x1 + 2 or by1 < y0 - 2 or by0 > y1 + 2:
-                            continue
-                        mark_multi(s, [(via, vr + margin)])
-            for s in ctx["keepouts"]:
-                targets = []
-                if s.meta.get("noTracks"):
-                    for L in s.layers:
-                        k = lindex.get(L)
-                        if k is not None:
-                            targets.append((trk[k], hw + margin))
-                            if trk_n is not None:
-                                targets.append((trk_n[k], hwn + margin))
-                if s.meta.get("noVias") and s.layers:
-                    targets.append((via, vr + margin))
-                if targets:
-                    mark_multi(s, targets)
-            for poly, layer_names in opts.get("avoid") or []:
-                reg = cg.Shape("poly", (tuple(poly),), layer_names or layers, "", "keepout")
-                targets = [(via, vr + margin)]
-                for L in reg.layers:
-                    k = lindex.get(L)
-                    if k is not None:
-                        targets.append((trk[k], hw + margin))
-                        if trk_n is not None:
-                            targets.append((trk_n[k], hwn + margin))
-                mark_multi(reg, targets)
-            if trk_n is not None:
-                # narrow track only within withinMm (less one cell) of the neck points
-                gx, gy = np.meshgrid(gxs, gys, indexing="ij")
-                near = np.zeros((nx, ny), dtype=bool)
-                r_near = max(0.0, float(neck["withinMm"]) - res)
-                for px, py in neck.get("points") or []:
-                    near |= np.hypot(gx - px, gy - py) <= r_near
-                trk = np.where(near[None, :, :], trk_n, trk)
-            # board edge: outside the outline, or too close to an edge
-            gx, gy = np.meshgrid(gxs, gys, indexing="ij")
-            outside = ~even_odd_mask(ctx["outlines"], gx, gy)
-            trk |= outside[None, :, :]
-            via |= outside
-            for e in cg.outline_edges(ctx["outlines"]):
-                targets = [(trk[k], rules.edge_clearance + hw + margin) for k in range(nl)]
-                targets.append((via, rules.edge_clearance + vr + margin))
-                mark_multi(e, targets)
-            if key is not None:
-                cache[key] = (trk.copy(), via.copy())
         t_raster = time.time() - t0
 
         def cell(x: float, y: float) -> Optional[Tuple[int, int]]:
+            # the outer ring is the blocked window border: an anchor rounded onto it (copper
+            # right at the window edge, MCP_ISSUES #25) would let the search step off the
+            # grid (IndexError on the last row), so it is treated as outside the window
             i, j = int(round((x - x0) / res)), int(round((y - y0) / res))
-            if 0 <= i < nx and 0 <= j < ny:
+            if 0 < i < nx - 1 and 0 < j < ny - 1:
                 return i, j
             return None
 
@@ -676,110 +710,49 @@ class RouterCommands:
             sy = np.mean([j for _, j, _ in starts])
             goal_cells.sort(key=lambda c: (c[0] - sx) ** 2 + (c[1] - sy) ** 2)
             goal_cells = goal_cells[:64]
-        ii, jj = np.meshgrid(np.arange(nx), np.arange(ny), indexing="ij")
-        hmap = np.full((nx, ny), np.inf)
-        for gi, gj in goal_cells:
-            adx, ady = np.abs(ii - gi), np.abs(jj - gj)
-            hmap = np.minimum(
-                hmap, np.maximum(adx, ady) + (math.sqrt(2.0) - 1.0) * np.minimum(adx, ady)
-            )
+        hmap = octile_map(nx, ny, goal_cells)
         min_cost = min(opts["layerCost"].values()) if opts.get("layerCost") else 1.0
-        h = (hmap.ravel() * min_cost).tolist()
+        h = hmap.ravel() * min_cost
         for k in range(nl):
             trk[k] |= border
         via |= border
         border_b = border.ravel().tobytes()
         blocked = trk.reshape(-1).tobytes()  # index k * n_cells + idx
         vblocked = via.ravel().tobytes()
-        penl = None
         soft_mask = None
+        pen = None
         if cost_fn is not None:
             pen = cost_fn(x0, y0, nx, ny, res)
             if pen is not None:
                 pen = np.asarray(pen, dtype=np.float64).reshape(-1)
-                penl = pen.tolist()
-                soft_mask = pen > 0
+        if soft is not None and soft.any():
+            extra_pen = float(relaxed) * soft.reshape(-1).astype(np.float64)
+            pen = extra_pen if pen is None else pen + extra_pen
+        if pen is not None:
+            soft_mask = pen > 0
         lcost = [opts.get("layerCost", {}).get(L, 1.0) for L in layers]
-        via_cost = opts["viaCost"] / res
-        moves = []
-        for d, (di, dj) in enumerate(DIRS):
-            diag = bool(di and dj)
-            moves.append((d, di * ny + dj, di * ny if diag else 0, dj if diag else 0, diag))
-        sq2 = math.sqrt(2.0)
-        turn_tab = [
-            [TURN_COST[min(abs(a - b), 8 - abs(a - b))] for b in range(8)] for a in range(8)
-        ]
-        turn_tab.append([0.0] * 8)  # arrival direction 8 = start / after a via
-
-        # State = cell on a layer (s = k * n_cells + idx). The arrival direction
-        # of the best path to a state is kept alongside so turns can be charged;
-        # not exactly optimal with turn costs, but 8x smaller than a
-        # direction-aware search, and complete (every move stays allowed).
-        weight = float(opts.get("heuristicWeight", 1.25))
-        total = nl * n_cells
-        inf = float("inf")
-        best = array("d", [inf]) * total
-        arrive = bytearray([8]) * total
-        closed = bytearray(total)
-        came: Dict[int, int] = {}
-        pq: List[Tuple[float, float, int]] = []
-        for i, j, k in starts:
-            st = k * n_cells + i * ny + j
-            best[st] = 0.0
-            heapq.heappush(pq, (h[i * ny + j] * weight, 0.0, st))
-        expanded = 0
-        goal_state = None
-        touched_edge = False
-        timed_out = False
         max_exp = int(opts.get("maxExpansions", MAX_EXPANSIONS))
         t1 = time.time()
-        heappush, heappop = heapq.heappush, heapq.heappop
-        while pq:
-            f, ng_neg, st = heappop(pq)
-            if closed[st]:
-                continue
-            closed[st] = 1
-            expanded += 1
-            if st in goal_set:
-                goal_state = st
-                break
-            if expanded > max_exp:
-                break
-            if deadline and (expanded & 4095) == 0 and time.time() > deadline:
-                timed_out = True
-                break
-            k, idx = divmod(st, n_cells)
-            lc = lcost[k]
-            g = -ng_neg
-            tt = turn_tab[arrive[st]]
-            for nd, step, ci, cj, diag in moves:
-                ns = st + step
-                if blocked[ns]:
-                    if border_b[idx + step]:
-                        touched_edge = True
-                    continue
-                if diag and (blocked[st + ci] or blocked[st + cj]):
-                    continue  # no corner cutting
-                stepc = (sq2 if diag else 1.0) * lc
-                if penl is not None:
-                    stepc *= 1.0 + penl[ns]
-                ng = g + stepc + tt[nd]
-                if ng < best[ns] and not closed[ns]:
-                    best[ns] = ng
-                    arrive[ns] = nd
-                    came[ns] = st
-                    heappush(pq, (ng + h[idx + step] * weight, -ng, ns))
-            if nl > 1 and not vblocked[idx]:
-                for k2 in range(nl):
-                    ns = k2 * n_cells + idx
-                    if k2 == k or blocked[ns]:
-                        continue
-                    ng = g + (via_cost * (1.0 + penl[ns]) if penl is not None else via_cost)
-                    if ng < best[ns] and not closed[ns]:
-                        best[ns] = ng
-                        arrive[ns] = 8
-                        came[ns] = st
-                        heappush(pq, (ng + h[idx] * weight, -ng, ns))
+        found = grid_search(
+            blocked,
+            vblocked,
+            border_b,
+            h,
+            pen,
+            [(k * n_cells + i * ny + j, 0.0) for i, j, k in starts],
+            goal_set,
+            nl,
+            nx,
+            ny,
+            lcost,
+            opts["viaCost"] / res,
+            float(opts.get("heuristicWeight", 1.25)),
+            max_exp,
+            deadline,
+        )
+        goal_state, came, closed = found["goal"], found["came"], found["closed"]
+        expanded, touched_edge = found["expanded"], found["touchedEdge"]
+        timed_out = found["timedOut"]
         t_search = time.time() - t1
         stats: Dict[str, Any] = {
             "raster": round(t_raster, 3),
@@ -872,6 +845,7 @@ class RouterCommands:
         pts[-1] = (ex, ey, pts[-1][2])
         if len(pts) == 1:
             pts.append(pts[0])
+        pts = _splice_escapes(pts, escapes, stats)
         plan = _simplify(pts, opts["width"])
         stats["end"] = [round(ex, 4), round(ey, 4), layers[k1]]
         if end_via:
@@ -881,6 +855,629 @@ class RouterCommands:
             _apply_neck(plan, neck)
         return plan, stats
 
+    # ------------------------------------------------------ off-grid escape channels
+    def _inject_channels(
+        self,
+        ctx: Dict[str, Any],
+        net: str,
+        opts: Dict[str, Any],
+        extra: Sequence[cg.Shape],
+        trk: Any,
+        grid: Tuple[float, float, float],
+        src: List[Tuple[float, float, str]],
+        dst: List[Tuple[float, float, str]],
+    ):
+        """Add off-grid escape stubs of the boxed pad ends in ``opts["_channel"]`` as extra
+        start/goal anchors (MCP_ISSUES #60).
+
+        A fine-pitch pad whose only exit is a DRC-legal channel narrower than the grid (or
+        off its lines) has no free grid cell next to it. For each direction out of the pad
+        the stub is snapped to the exact centreline of the free channel (exact geometry,
+        not the grid: ``_channel_stubs``), run straight until the nearest grid point is free
+        in ``trk`` and the jog to it is legal, and that grid point becomes an anchor.
+        Returns (src, dst, {anchor: [pad point, stub end, anchor]}); ``_splice_escapes``
+        puts the stub into the found path.
+        """
+        x0, y0, res = grid
+        out_src, out_dst = list(src), list(dst)
+        escapes: Dict[Tuple[float, float, str], List[Tuple[float, float, str]]] = {}
+        lindex = {L: k for k, L in enumerate(opts["layers"])}
+        nx, ny = trk.shape[1], trk.shape[2]
+        for side, shapes in opts.get("_channel") or []:
+            for pad_shape in shapes:
+                for L in sorted(pad_shape.layers):
+                    k = lindex.get(L)
+                    if k is None:
+                        continue
+                    for starts, walk, jog_ok in _channel_stubs(ctx, net, opts, extra, pad_shape, L):
+                        # walk out along the stub through the blocked (narrow) stretch to the
+                        # first free grid point beyond it with a legal jog
+                        seen_block = False
+                        for px, py in walk:
+                            i, j = int(round((px - x0) / res)), int(round((py - y0) / res))
+                            if not (0 < i < nx - 1 and 0 < j < ny - 1):
+                                break
+                            if trk[k, i, j]:
+                                seen_block = True
+                                continue
+                            if not seen_block:
+                                continue
+                            gx, gy = round(x0 + i * res, 4), round(y0 + j * res, 4)
+                            if not jog_ok((px, py), (gx, gy)):
+                                continue
+                            key = (gx, gy, L)
+                            if key not in escapes:
+                                escapes[key] = [
+                                    (round(q[0], 4), round(q[1], 4), L) for q in starts
+                                ] + [(round(px, 4), round(py, 4), L), key]
+                                (out_src if side == "src" else out_dst).append(key)
+                            break
+        return out_src, out_dst, escapes
+
+    # ------------------------------------------------------------- multi-resolution
+    def _plan_multires(
+        self,
+        ctx: Dict[str, Any],
+        net: str,
+        src: List[Tuple[float, float, str]],
+        dst: List[Tuple[float, float, str]],
+        opts: Dict[str, Any],
+        extra: Sequence[cg.Shape],
+        grid: Tuple[float, float, int, int],
+        whole_board: bool,
+        cost_fn: Any = None,
+    ) -> Tuple[Optional[_Plan], Dict[str, Any]]:
+        """Multi-resolution A* (MCP_ISSUES #60): fine near the ends, coarse in between.
+
+        Each end gets a fine patch (``gridStep``, MULTIRES_PATCH_MM around its anchors) that
+        is flooded from its anchors. The patch cells that are also points of the coarse grid
+        (a whole multiple of the fine step, absolutely aligned, so they coincide) are its
+        portals. A coarse A* runs from the start portals (seeded with their fine cost) to the
+        goal portals; the path is fine escape + coarse middle + fine escape, simplified and
+        exactly checked by the caller like any plan. Memory and time are bounded by the
+        coarse grid and the patches instead of the full fine grid (6721 x 9433 cells at
+        0.025 mm over a 168 x 236 mm board).
+        """
+        t0 = time.time()
+        f = float(opts["gridStep"])
+        layers: List[str] = opts["layers"]
+        nl = len(layers)
+        x0, y0, nx, ny = grid
+        if not src or not dst:
+            return None, {"reason": "an endpoint lies outside the search window"}
+        kf = 2
+        while nl * math.ceil(nx / kf) * math.ceil(ny / kf) > MULTIRES_COARSE_CELLS:
+            kf += 1
+        c = f * kf
+        base: Dict[str, Any] = {
+            "multiRes": {"fineStep": f, "coarseStep": round(c, 6)},
+            "gridStep": f,
+        }
+        patches = []
+        for side, pts, other in (("src", src, dst), ("dst", dst, src)):
+            patch = self._multires_patch(ctx, net, opts, extra, side, pts, other, f, kf, cost_fn)
+            if patch.get("timedOut"):
+                return None, dict(base, reason=patch["reason"], timedOut=True)
+            if not patch.get("portals"):
+                st = dict(base, reason=patch.get("reason") or "no exit from the end patch")
+                st["enclosed"] = side == "src" and not whole_board
+                return None, st
+            patches.append(patch)
+        pa, pb = patches
+        # coarse grid aligned to absolute multiples of c (so its points are fine points)
+        cx0 = math.floor(round(x0 / c, 9)) * c
+        cy0 = math.floor(round(y0 / c, 9)) * c
+        cnx = int(math.ceil((x0 + (nx - 1) * f - cx0) / c)) + 1
+        cny = int(math.ceil((y0 + (ny - 1) * f - cy0) / c)) + 1
+        co = dict(opts, gridStep=c)
+        co.pop("_channel", None)
+        raster = self._raster(ctx, net, co, extra, (cx0, cy0, cnx, cny), None)
+        if raster[0] is None:
+            return None, dict(base, **raster[3])
+        trk, via, soft = raster[0], raster[1], raster[2]
+        border = np.zeros((cnx, cny), dtype=bool)
+        border[0, :] = border[-1, :] = border[:, 0] = border[:, -1] = True
+        n_cells = cnx * cny
+
+        def coarse_state(x: float, y: float, k: int) -> Optional[int]:
+            i, j = int(round((x - cx0) / c)), int(round((y - cy0) / c))
+            if 0 < i < cnx - 1 and 0 < j < cny - 1:
+                return k * n_cells + i * cny + j
+            return None
+
+        # a portal was reached at fine resolution: its coarse cell is enterable
+        starts: Dict[int, Tuple[float, int]] = {}
+        for (x, y, k), (g, fs) in pa["portals"].items():
+            cs = coarse_state(x, y, k)
+            if cs is not None and (cs not in starts or g < starts[cs][0]):
+                starts[cs] = (g, fs)
+        goals: Dict[int, int] = {}
+        for (x, y, k), (_g, fs) in pb["portals"].items():
+            cs = coarse_state(x, y, k)
+            if cs is not None:
+                goals[cs] = fs
+        if not starts or not goals:
+            return None, dict(base, reason="the end patches have no exit on the coarse grid")
+        flat = trk.reshape(-1)
+        for cs in list(starts) + list(goals):
+            flat[cs] = False
+        for k in range(nl):
+            trk[k] |= border
+        via |= border
+        # heuristic: octile distance (coarse cells) to the nearest goal portals (subsampled)
+        gl = sorted({((s_ % n_cells) // cny, (s_ % n_cells) % cny) for s_ in goals})
+        if len(gl) > 64:
+            ax = float(np.mean([(s_ % n_cells) // cny for s_ in starts]))
+            ay = float(np.mean([(s_ % n_cells) % cny for s_ in starts]))
+            gl.sort(key=lambda q: (q[0] - ax) ** 2 + (q[1] - ay) ** 2)
+            gl = gl[:64]
+        hmap = octile_map(cnx, cny, gl)
+        min_cost = min(opts["layerCost"].values()) if opts.get("layerCost") else 1.0
+        pen = _pen_grid(cost_fn, soft, opts, (cx0, cy0, cnx, cny, c))
+        blocked = trk.reshape(-1).tobytes()
+        t1 = time.time()
+        found = grid_search(
+            blocked,
+            via.ravel().tobytes(),
+            border.ravel().tobytes(),
+            hmap.ravel() * min_cost,
+            pen,
+            [(cs, g * f / c) for cs, (g, _fs) in starts.items()],
+            set(goals),
+            nl,
+            cnx,
+            cny,
+            [opts.get("layerCost", {}).get(L, 1.0) for L in layers],
+            opts["viaCost"] / c,
+            float(opts.get("heuristicWeight", 1.25)),
+            int(opts.get("maxExpansions", MAX_EXPANSIONS)),
+            opts.get("deadline"),
+        )
+        stats: Dict[str, Any] = dict(base)
+        stats["multiRes"] = dict(
+            base["multiRes"],
+            coarseGrid=[cnx, cny, nl],
+            patches=[pa["grid"], pb["grid"]],
+            portals=[len(pa["portals"]), len(pb["portals"])],
+            cells=nl * n_cells + sum(g[0] * g[1] * g[2] for g in (pa["grid"], pb["grid"])),
+            fineCells=nl * nx * ny,
+        )
+        stats["grid"] = [cnx, cny, nl]
+        stats["expanded"] = found["expanded"] + pa["expanded"] + pb["expanded"]
+        stats["search"] = round(time.time() - t1, 3)
+        stats["raster"] = round(t1 - t0, 3)
+        if found["goal"] is None:
+            if found["timedOut"]:
+                stats["timedOut"] = True
+                stats["reason"] = "time limit reached (maxSeconds) during the coarse search"
+            elif found["limitHit"]:
+                stats["reason"] = "search limit reached"
+            else:
+                stats["reason"] = "no free path in the coarse grid between the end patches"
+            stats["enclosed"] = False
+            return None, stats
+        came = found["came"]
+        seq = [found["goal"]]
+        while seq[-1] in came:
+            seq.append(came[seq[-1]])
+        seq.reverse()
+        mid = _cells_to_points(seq, n_cells, cny, cx0, cy0, c, layers, blocked, pen)
+        first = _patch_path(pa, starts[seq[0]][1])
+        last = _patch_path(pb, goals[seq[-1]])
+        last.reverse()
+        path: List[Tuple[float, float, str]] = []
+        for p_ in first + mid[1:] + last[1:]:
+            if not path or path[-1] != p_:
+                path.append(p_)
+        if len(path) == 1:
+            path.append(path[0])
+        escapes = dict(pa["escapes"])
+        escapes.update(pb["escapes"])
+        path = _splice_escapes(path, escapes, stats)
+        plan = _simplify(path, opts["width"])
+        stats["end"] = [round(path[-1][0], 4), round(path[-1][1], 4), path[-1][2]]
+        if opts.get("neck"):
+            _apply_neck(plan, opts["neck"])
+        return plan, stats
+
+    def _multires_patch(
+        self,
+        ctx: Dict[str, Any],
+        net: str,
+        opts: Dict[str, Any],
+        extra: Sequence[cg.Shape],
+        side: str,
+        pts: List[Tuple[float, float, str]],
+        other: List[Tuple[float, float, str]],
+        f: float,
+        kf: int,
+        cost_fn: Any,
+    ) -> Dict[str, Any]:
+        """Flood one end's fine patch from its anchors. The reachable coarse-lattice cells are
+        its portals ``{(x, y, layer index): (cost in fine cells, fine state)}``."""
+        layers: List[str] = opts["layers"]
+        nl = len(layers)
+        lindex = {L: k for k, L in enumerate(layers)}
+        r = max(MULTIRES_PATCH_MM, 3 * f * kf)
+        ox = float(np.mean([p[0] for p in other]))
+        oy = float(np.mean([p[1] for p in other]))
+        near = min(pts, key=lambda p: (p[0] - ox) ** 2 + (p[1] - oy) ** 2)
+        # around the end's anchor nearest the other end (a long connected copper tree would
+        # make a patch as large as the fine grid); the anchors inside it start the flood
+        box = (near[0] - r, near[1] - r, near[0] + r, near[1] + r)
+        px0 = math.floor(round(box[0] / f, 9)) * f
+        py0 = math.floor(round(box[1] / f, 9)) * f
+        pnx = int(math.ceil((box[2] - px0) / f)) + 1
+        pny = int(math.ceil((box[3] - py0) / f)) + 1
+        raster = self._raster(ctx, net, opts, extra, (px0, py0, pnx, pny), None)
+        if raster[0] is None:
+            return dict(raster[3])
+        trk, via, soft = raster[0], raster[1], raster[2]
+        anchors = [p for p in pts if box[0] <= p[0] <= box[2] and box[1] <= p[1] <= box[3]]
+        escapes: Dict[Tuple[float, float, str], List[Tuple[float, float, str]]] = {}
+        chan = [("src", shp) for sd, shp in opts.get("_channel") or [] if sd == side]
+        if chan:
+            anchors, _none, escapes = self._inject_channels(
+                ctx, net, dict(opts, _channel=chan), extra, trk, (px0, py0, f), anchors, []
+            )
+        n_cells = pnx * pny
+        border = np.zeros((pnx, pny), dtype=bool)
+        border[0, :] = border[-1, :] = border[:, 0] = border[:, -1] = True
+        starts: Dict[int, Tuple[float, float]] = {}
+        for x, y, L in anchors:
+            k = lindex.get(L)
+            i, j = int(round((x - px0) / f)), int(round((y - py0) / f))
+            if k is None or not (0 < i < pnx - 1 and 0 < j < pny - 1):
+                continue
+            trk[k, i, j] = False
+            starts[k * n_cells + i * pny + j] = (x, y)
+        for k in range(nl):
+            trk[k] |= border
+        via |= border
+        if not starts:
+            return {"reason": "no anchor of the end inside its patch", "portals": {}}
+        pen = _pen_grid(cost_fn, soft, opts, (px0, py0, pnx, pny, f))
+        blocked = trk.reshape(-1).tobytes()
+        found = grid_search(
+            blocked,
+            via.ravel().tobytes(),
+            border.ravel().tobytes(),
+            None,
+            pen,
+            [(st, 0.0) for st in starts],
+            set(),
+            nl,
+            pnx,
+            pny,
+            [opts.get("layerCost", {}).get(L, 1.0) for L in layers],
+            opts["viaCost"] / f,
+            1.0,
+            nl * n_cells + 1,
+            opts.get("deadline"),
+        )
+        if found["timedOut"]:
+            return {"reason": "time limit reached (maxSeconds) in an end patch", "timedOut": True}
+        best = found["best"]
+        # coarse lattice points inside the patch: absolute multiples of kf fine steps
+        bi = (-int(round(px0 / f))) % kf
+        bj = (-int(round(py0 / f))) % kf
+        inf = float("inf")
+        portals: Dict[Tuple[float, float, int], Tuple[float, int]] = {}
+        for k in range(nl):
+            for i in range(bi or kf, pnx - 1, kf):
+                for j in range(bj or kf, pny - 1, kf):
+                    st = k * n_cells + i * pny + j
+                    g = best[st]
+                    if g < inf:
+                        portals[(px0 + i * f, py0 + j * f, k)] = (g, st)
+        return {
+            "portals": portals,
+            "came": found["came"],
+            "starts": starts,
+            "grid": [pnx, pny, nl],
+            "origin": (px0, py0, f, n_cells, pny),
+            "layers": layers,
+            "blocked": blocked,
+            "pen": pen,
+            "expanded": found["expanded"],
+            "escapes": escapes,
+        }
+
+    def _raster(
+        self,
+        ctx: Dict[str, Any],
+        net: str,
+        opts: Dict[str, Any],
+        extra: Sequence[cg.Shape],
+        grid: Tuple[float, float, int, int],
+        cache: Optional[Dict[Any, Any]] = None,
+    ) -> Tuple[Any, Any, Any, Dict[str, Any]]:
+        """Obstacle rasters of ``_plan`` on the grid ``(x0, y0, nx, ny)`` at ``opts["gridStep"]``:
+        ``(trk (layers, nx, ny) bool, via (nx, ny) bool, soft (layers, nx, ny) bool or None,
+        stats)``; ``(None, None, None, stats)`` when ``opts["deadline"]`` passed. ``trk`` marks
+        the cells where a track centre may not go, ``via`` where a via centre may not go,
+        ``soft`` (relaxed paths only) the cells inside other nets' unlocked copper."""
+        x0, y0, nx, ny = grid
+        res = float(opts["gridStep"])
+        layers: List[str] = opts["layers"]
+        nl = len(layers)
+        hw = opts["width"] / 2
+        vr = opts["viaSize"] / 2
+        rules: cg.Rules = ctx["rules"]
+        margin = 0.15 * res + 0.002
+        deadline = opts.get("deadline")
+        neck = opts.get("neck")
+        x1, y1 = x0 + (nx - 1) * res, y0 + (ny - 1) * res
+        gxs = x0 + np.arange(nx) * res
+        gys = y0 + np.arange(ny) * res
+        clr_override = opts.get("clearance")
+        lindex = {L: k for k, L in enumerate(layers)}
+        key = None
+        if cache is not None and not extra:
+            key = (
+                net,
+                round(x0, 6),
+                round(y0, 6),
+                nx,
+                ny,
+                res,
+                tuple(layers),
+                hw,
+                vr,
+                clr_override,
+                repr(sorted((neck or {}).items())) if neck else None,
+                len(opts.get("avoid") or []),
+                opts.get("viaDrill"),
+                bool(opts.get("allowViaInPad")),
+                opts.get("relaxed"),
+            )
+        relaxed = opts.get("relaxed")
+        # relaxed path: other nets' unlocked tracks/vias cost instead of blocking (soft)
+        soft = np.zeros((nl, nx, ny), dtype=bool) if relaxed else None
+        cached = cache.get(key) if key is not None else None
+        if cached is not None:
+            trk, via = cached[0].copy(), cached[1].copy()
+            if soft is not None and len(cached) > 2 and cached[2] is not None:
+                soft = cached[2].copy()
+        else:
+            trk = np.zeros((nl, nx, ny), dtype=bool)
+            via = np.zeros((nx, ny), dtype=bool)
+            trk_n = np.zeros((nl, nx, ny), dtype=bool) if neck else None
+            hwn = neck["width"] / 2 if neck else hw
+            neck_clr = neck.get("clearance") if neck else None
+
+            def mark_multi(shape: cg.Shape, targets) -> None:
+                rmax = max(r for _, r in targets)
+                bx0, by0, bx1, by1 = shape.bbox
+                i0 = max(0, int((bx0 - rmax - x0) / res))
+                i1 = min(nx - 1, int((bx1 + rmax - x0) / res) + 1)
+                j0 = max(0, int((by0 - rmax - y0) / res))
+                j1 = min(ny - 1, int((by1 + rmax - y0) / res) + 1)
+                if i0 > i1 or j0 > j1:
+                    return
+                gx, gy = np.meshgrid(gxs[i0 : i1 + 1], gys[j0 : j1 + 1], indexing="ij")
+                d = shape.distance_grid(gx, gy)
+                for grid, r in targets:
+                    grid[i0 : i1 + 1, j0 : j1 + 1] |= d < r
+
+            obstacles = [s for s in ctx["shapes"] if s.net != net or s.role == "hole"]
+            obstacles += list(extra)
+            h2h = float(getattr(rules, "hole_to_hole", 0.0) or 0.0)
+            r_drill = float(opts.get("viaDrill") or 0.0) / 2
+            hole_clr = max(rules.hole_clearance, clr_override or 0.0)
+            for n_done, s in enumerate(obstacles):
+                if deadline and (n_done & 255) == 0 and time.time() > deadline:
+                    return (
+                        None,
+                        None,
+                        None,
+                        {
+                            "reason": "time limit reached (maxSeconds) while building the grid",
+                            "timedOut": True,
+                            "grid": [nx, ny, nl],
+                            "gridStep": res,
+                        },
+                    )
+                bx0, by0, bx1, by1 = s.bbox
+                if bx1 < x0 - 2 or bx0 > x1 + 2 or by1 < y0 - 2 or by0 > y1 + 2:
+                    continue
+                if soft is not None and _is_soft(s, net):
+                    clr = clr_override if clr_override is not None else rules.clearance(net, s.net)
+                    r_soft = clr + max(hw, vr) + margin
+                    mark_multi(s, [(soft[k], r_soft) for k in range(nl) if layers[k] in s.layers])
+                    continue
+                if s.role == "hole":
+                    clr = max(rules.hole_clearance, clr_override or 0.0)
+                    clr_n = clr
+                elif s.extra_clearance:
+                    clr = clr_n = s.extra_clearance
+                else:
+                    clr = clr_override if clr_override is not None else rules.clearance(net, s.net)
+                    clr_n = clr
+                    if neck_clr is not None and clr_override is None:
+                        other = rules.for_net(s.net)["clearance"] if s.net else neck_clr
+                        clr_n = min(clr, max(neck_clr, other))
+                targets = []
+                for L in s.layers:
+                    k = lindex.get(L)
+                    if k is not None:
+                        targets.append((trk[k], clr + hw + margin))
+                        if trk_n is not None:
+                            targets.append((trk_n[k], clr_n + hwn + margin))
+                if s.layers:
+                    r_via = clr + vr
+                    if s.role == "hole":
+                        r_via = max(r_via, h2h + r_drill)
+                    else:
+                        # the new via's own drill keeps the hole clearance from other-net
+                        # copper too (MCP_ISSUES #57: a 0.5/0.25 via with a 0.12 mm class
+                        # clearance sat 0.245 mm from a track against a 0.25 mm rule)
+                        r_via = max(r_via, hole_clr + r_drill)
+                    targets.append((via, r_via + margin))
+                if targets:
+                    mark_multi(s, targets)
+            # drills of vias and plated pads: hole clearance (other nets), hole to hole (all)
+            for dr in _drills(ctx, extra):
+                bx0, by0, bx1, by1 = dr.bbox
+                if bx1 < x0 - 2 or bx0 > x1 + 2 or by1 < y0 - 2 or by0 > y1 + 2:
+                    continue
+                if soft is not None and _is_soft(dr, net):
+                    r_soft = max(hole_clr + max(hw, vr), h2h + r_drill) + margin
+                    mark_multi(dr, [(soft[k], r_soft) for k in range(nl)])
+                    continue
+                targets = []
+                if dr.net != net:
+                    for k in range(nl):
+                        targets.append((trk[k], hole_clr + hw + margin))
+                        if trk_n is not None:
+                            targets.append((trk_n[k], hole_clr + hwn + margin))
+                    targets.append((via, max(hole_clr + vr, h2h + r_drill) + margin))
+                elif h2h + r_drill > 0:
+                    targets.append((via, h2h + r_drill + margin))
+                if targets:
+                    mark_multi(dr, targets)
+            if not opts.get("allowViaInPad"):
+                # no via in (or overlapping) an SMD pad of the net itself
+                for s in ctx["shapes"]:
+                    if s.net == net and s.role == "pad" and not s.meta.get("pth") and s.layers:
+                        bx0, by0, bx1, by1 = s.bbox
+                        if bx1 < x0 - 2 or bx0 > x1 + 2 or by1 < y0 - 2 or by0 > y1 + 2:
+                            continue
+                        mark_multi(s, [(via, vr + margin)])
+            for s in ctx["keepouts"]:
+                targets = []
+                if s.meta.get("noTracks"):
+                    for L in s.layers:
+                        k = lindex.get(L)
+                        if k is not None:
+                            targets.append((trk[k], hw + margin))
+                            if trk_n is not None:
+                                targets.append((trk_n[k], hwn + margin))
+                if s.meta.get("noVias") and s.layers:
+                    targets.append((via, vr + margin))
+                if targets:
+                    mark_multi(s, targets)
+            for poly, layer_names in opts.get("avoid") or []:
+                reg = cg.Shape("poly", (tuple(poly),), layer_names or layers, "", "keepout")
+                targets = [(via, vr + margin)]
+                for L in reg.layers:
+                    k = lindex.get(L)
+                    if k is not None:
+                        targets.append((trk[k], hw + margin))
+                        if trk_n is not None:
+                            targets.append((trk_n[k], hwn + margin))
+                mark_multi(reg, targets)
+            if trk_n is not None:
+                # narrow track only within withinMm (less one cell) of the neck points
+                gx, gy = np.meshgrid(gxs, gys, indexing="ij")
+                near = np.zeros((nx, ny), dtype=bool)
+                r_near = max(0.0, float(neck["withinMm"]) - res)
+                for px, py in neck.get("points") or []:
+                    near |= np.hypot(gx - px, gy - py) <= r_near
+                trk = np.where(near[None, :, :], trk_n, trk)
+            # board edge: outside the outline, or too close to an edge
+            gx, gy = np.meshgrid(gxs, gys, indexing="ij")
+            outside = ~even_odd_mask(ctx["outlines"], gx, gy)
+            trk |= outside[None, :, :]
+            via |= outside
+            for e in cg.outline_edges(ctx["outlines"]):
+                targets = [(trk[k], rules.edge_clearance + hw + margin) for k in range(nl)]
+                targets.append((via, rules.edge_clearance + vr + margin))
+                mark_multi(e, targets)
+            if key is not None:
+                cache[key] = (trk.copy(), via.copy(), None if soft is None else soft.copy())
+        return trk, via, soft, {}
+
+    def _own_clearances(self, ctx: Dict[str, Any]):
+        """``own(shape, layer) -> mm``: a pad's own clearance from KiCad's rule engine (local
+        pad/footprint overrides), looked up lazily by the shape's ``REF.PAD`` (cached)."""
+        from utils.clearance_model import own_clearance_mm
+
+        cache = ctx.setdefault("_ownClearance", {})
+        cu_ids = ctx.get("cu_ids") or {}
+        board = self.board
+
+        def own(s: cg.Shape, layer: Optional[str]) -> float:
+            if s.role != "pad" or not s.ref:
+                return 0.0
+            key = (s.ref, layer)
+            if key not in cache:
+                val = 0.0
+                try:
+                    ref, _, num = s.ref.rpartition(".")
+                    fp = board.FindFootprintByReference(ref)
+                    lids = [cu_ids[layer]] if layer in cu_ids else [cu_ids[L] for L in s.layers]
+                    for pad in fp.Pads() if fp is not None else []:
+                        if pad.GetNumber() == num:
+                            val = max([val] + [own_clearance_mm(pad, lid) for lid in lids])
+                except Exception:
+                    val = 0.0
+                cache[key] = val
+            return cache[key]
+
+        return own
+
+    def _final_check(
+        self,
+        ctx: Dict[str, Any],
+        net: str,
+        items: Sequence[Any],
+        opts: Dict[str, Any],
+        extra: Sequence[cg.Shape] = (),
+        neck_clearance: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """The exact check of copper as written (nm coordinates read back from the board
+        items of ``net``) with the project's ``.kicad_dru`` clearance rules and the pads'
+        own clearances (MCP_ISSUES #57), against the other-net copper of ``ctx``/``extra``.
+        Returns violations (empty = DRC-legal)."""
+        from utils.clearance_model import ClearanceModel
+
+        model = ctx.get("_clearanceModel")
+        if model is None:
+            try:
+                model = ClearanceModel.for_board(self.board, ctx["rules"])
+            except Exception:
+                model = None
+            ctx["_clearanceModel"] = model
+        plan = _Plan()
+        via_size, via_drill = opts["viaSize"], opts["viaDrill"]
+        widths = []
+        for it in items:
+            try:
+                if it.GetNetname() != net:
+                    continue
+                if it.GetClass() == "PCB_VIA":
+                    p = it.GetPosition()
+                    plan.vias.append((cg.mm(p.x), cg.mm(p.y)))
+                    try:
+                        via_size = cg.mm(it.GetWidth(ctx["pcbnew"].F_Cu))
+                    except TypeError:
+                        via_size = cg.mm(it.GetWidth())
+                    via_drill = cg.mm(it.GetDrillValue())
+                else:
+                    a, b = it.GetStart(), it.GetEnd()
+                    w = cg.mm(it.GetWidth())
+                    widths.append(w)
+                    plan.tracks.append(
+                        (
+                            self.board.GetLayerName(it.GetLayer()),
+                            (cg.mm(a.x), cg.mm(a.y)),
+                            (cg.mm(b.x), cg.mm(b.y)),
+                            w,
+                        )
+                    )
+            except Exception:
+                continue
+        if not plan.tracks and not plan.vias:
+            return []
+        full = max(widths) if widths else opts["width"]
+        if neck_clearance is not None:
+            plan.neck_tracks = {i for i, t in enumerate(plan.tracks) if t[3] < full - 1e-6}
+            plan.neck_clearance = neck_clearance
+        o = dict(opts, viaSize=via_size, viaDrill=via_drill, width=full)
+        o.pop("relaxed", None)
+        return self._check(ctx, net, plan, o, extra, model=model, tol=DESIGNED_TOL)
+
     def _check(
         self,
         ctx: Dict[str, Any],
@@ -888,18 +1485,33 @@ class RouterCommands:
         plan: _Plan,
         opts: Dict[str, Any],
         extra: Sequence[cg.Shape] = (),
+        model: Any = None,
+        tol: float = -EXACT_MARGIN,
     ) -> List[Dict[str, Any]]:
-        """Exact clearance check of a planned path; returns violations."""
+        """Exact clearance check of a planned path; returns violations.
+
+        ``model`` (``utils.clearance_model.ClearanceModel``) raises each copper pair's
+        clearance to what the project's ``.kicad_dru`` rules and the pads' own (local)
+        clearances require: the final check of written copper (MCP_ISSUES #57). ``tol``:
+        how far a gap may fall short of its rule (negative = it must clear it by that much;
+        by default EXACT_MARGIN)."""
         rules: cg.Rules = ctx["rules"]
         hw, vr = opts["width"] / 2, opts["viaSize"] / 2
         clr_override = opts.get("clearance")
+        relaxed = bool(opts.get("relaxed"))
         idx = cg.SpatialIndex(
-            [s for s in ctx["shapes"] if s.net != net or s.role == "hole"]
+            [
+                s
+                for s in ctx["shapes"]
+                if (s.net != net or s.role == "hole") and not (relaxed and _is_soft(s, net))
+            ]
             + list(ctx["keepouts"])
             + list(extra)
         )
         edges = cg.SpatialIndex(cg.outline_edges(ctx["outlines"]))
-        drills = cg.SpatialIndex(_drills(ctx, extra))
+        drills = cg.SpatialIndex(
+            [d for d in _drills(ctx, extra) if not (relaxed and _is_soft(d, net))]
+        )
         own_smd = cg.SpatialIndex(
             [
                 s
@@ -911,22 +1523,27 @@ class RouterCommands:
         h2h = float(getattr(rules, "hole_to_hole", 0.0) or 0.0)
         r_drill = float(opts.get("viaDrill") or 0.0) / 2
         bad: List[Dict[str, Any]] = []
-        tol = 1e-4
+        own_of = self._own_clearances(ctx) if model is not None else None
 
-        def need(s: cg.Shape) -> float:
+        def need(s: cg.Shape, kind: str = "track", layer: Optional[str] = None) -> float:
             if s.role == "keepout":
                 return 0.0
             if s.role == "hole":
                 return max(rules.hole_clearance, clr_override or 0.0)
             if s.extra_clearance:
                 return s.extra_clearance
-            return clr_override if clr_override is not None else rules.clearance(net, s.net)
+            req = clr_override if clr_override is not None else rules.clearance(net, s.net)
+            # an explicit clearance param is the caller's decision: taken as given
+            if model is not None and clr_override is None and s.role in ("pad", "track", "via"):
+                own = own_of(s, layer) if own_of is not None else 0.0
+                req = max(req, model.pair(net, kind, s.net, s.role, layer, 0.0, own))
+            return req
 
         neck_idx = getattr(plan, "neck_tracks", None) or set()
         neck_clr = getattr(plan, "neck_clearance", None)
 
-        def need_track(ti: int, s: cg.Shape) -> float:
-            req = need(s)
+        def need_track(ti: int, s: cg.Shape, layer: str) -> float:
+            req = need(s, "track", layer)
             if (
                 ti in neck_idx
                 and neck_clr is not None
@@ -950,8 +1567,8 @@ class RouterCommands:
                 if layer not in s.layers or (s.role == "keepout" and not s.meta.get("noTracks")):
                     continue
                 gap = s.segment_distance(a, b) - r
-                req = need_track(ti, s)
-                if gap < req - tol:
+                req = need_track(ti, s, layer)
+                if gap < req - (DESIGNED_TOL if s.extra_clearance else tol):
                     bad.append(_viol("track", layer, a, b, s, gap, req))
             for e in edges.query(*box):
                 gap = e.segment_distance(a, b) - r
@@ -963,8 +1580,14 @@ class RouterCommands:
                 if not s.layers or (s.role == "keepout" and not s.meta.get("noVias")):
                     continue
                 gap = s.distance(x, y) - vr
-                if gap < need(s) - tol:
-                    bad.append(_viol("via", None, (x, y), (x, y), s, gap, need(s)))
+                req = need(s, "via", None)
+                if gap < req - (DESIGNED_TOL if s.extra_clearance else tol):
+                    bad.append(_viol("via", None, (x, y), (x, y), s, gap, req))
+                if s.role not in ("hole", "keepout") and r_drill > 0:
+                    # the via's own drill to other-net copper: hole clearance
+                    gap = s.distance(x, y) - r_drill
+                    if gap < hole_clr - tol:
+                        bad.append(_viol("viaHole", None, (x, y), (x, y), s, gap, hole_clr))
                 if s.role == "hole" and h2h > 0:
                     gap = s.distance(x, y) - r_drill
                     if gap < h2h - tol:
@@ -988,6 +1611,8 @@ class RouterCommands:
                     if gap < hole_clr - tol:
                         bad.append(_viol("track", layer, a, b, d, gap, hole_clr))
             for x, y in plan.vias:
+                if not other and math.hypot(d.geom[0] - x, d.geom[1] - y) < 1e-4:
+                    continue  # the via's own drill (the copper is already on the board)
                 if other:
                     gap = d.distance(x, y) - vr
                     if gap < hole_clr - tol:
@@ -1046,16 +1671,30 @@ class RouterCommands:
             "refine": bool(params.get("refine", True)),
             "deadline": params.get("_deadline"),
             "allowViaInPad": bool(params.get("allowViaInPad", False)),
+            "channelEscapes": bool(params.get("channelEscapes", True)),
         }
+        multi = params.get("multiRes", "auto")
+        if multi not in (True, False, "auto"):
+            raise ValueError("multiRes must be true, false or 'auto'")
+        opts["multiRes"] = multi
         if opts["width"] <= 0 or opts["viaSize"] <= opts["viaDrill"]:
             raise ValueError("width must be > 0 and via size > via drill")
+        if params.get("relaxed"):
+            cost = params.get("otherNetCost")
+            cost = RELAXED_DEFAULT_COST if cost is None else cost
+            if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost <= 0:
+                raise ValueError("otherNetCost must be a positive number")
+            opts["relaxed"] = float(cost)
         return opts
 
     def _neck_spec(
         self, ctx: Dict[str, Any], net: str, params: Dict[str, Any], width: float
     ) -> Optional[Dict[str, Any]]:
         """The neck-down to use: the ``neckDown`` param, else the project's setting for the
-        net's class (``<project>.kicad_mcp.json``). None when off or not narrower."""
+        net's own class (``<project>.kicad_mcp.json``; with a composite of several classes
+        the first one in KiCad's priority order that has a setting). Never another class's
+        setting: a net of a class without one (e.g. USB90 while only Default has a neckDown)
+        is not necked (MCP_ISSUES #57). None when off or not narrower."""
         spec = params.get("neckDown")
         source = "neckDown"
         if spec is False:
@@ -1064,9 +1703,12 @@ class RouterCommands:
             path = _board_path(self.board)
             spec = None
             if path:
-                cls = ctx["rules"].class_of(net)
-                spec = mcp_project_settings.neck_down(path).get(cls)
-                source = f"project neckDown for class {cls}"
+                table = mcp_project_settings.neck_down(path)
+                for cls in ctx["rules"].classes_of(net):
+                    if isinstance(table.get(cls), dict):
+                        spec = table[cls]
+                        source = f"project neckDown for class {cls}"
+                        break
         if not isinstance(spec, dict) or not spec.get("width"):
             return None
         w = float(spec["width"])
@@ -1111,14 +1753,25 @@ class RouterCommands:
             )
         nearest = frm is not None and to is None
         if frm is None:
-            pair = self._missing_connection(net, params.get("prefer"), ctx)
+            info: Dict[str, Any] = {}
+            pair = self._missing_connection(net, params.get("prefer"), ctx, info)
+            if info.get("crossesBoards"):
+                ctx["_crossesBoards"] = info["crossesBoards"]
             if pair is None:
-                return {
+                out_none: Dict[str, Any] = {
                     "success": True,
                     "alreadyConnected": True,
                     "message": f"{net} has no missing connection",
                     "net": net,
                 }
+                if info.get("crossesBoards"):
+                    cb = info["crossesBoards"]
+                    out_none["crossesBoards"] = cb
+                    out_none["message"] = (
+                        f"{net} has no missing connection within a board; {cb['count']} gap(s) "
+                        "between board outlines are open by design (a cable joins them)"
+                    )
+                return out_none
             ep_a: Dict[str, Any] = {"kind": "pad", "pad": pair[0], "label": _pad_label(pair[0])}
             ep_b: Optional[Dict[str, Any]]
             ep_b = {"kind": "pad", "pad": pair[1], "label": _pad_label(pair[1])}
@@ -1226,9 +1879,13 @@ class RouterCommands:
             ]
 
         neck = self._neck_spec(ctx, net, params, opts["width"])
-        neck_pts = [a0] if plane is not None else [a0, b0]
         if neck is not None:
-            neck["points"] = [(round(x, 4), round(y, 4)) for x, y in neck_pts]
+            # only within withinMm of a pad of the net (MCP_ISSUES #57): the end pads, or
+            # the net's pads near a point end (a track end far from any pad is not necked)
+            eps = [ep_a] if (plane is not None or nearest) else [ep_a, ep_b]
+            neck["points"] = _neck_points(ctx, net, eps, float(neck["withinMm"]))
+            if not neck["points"]:
+                neck = None
         # whole-board fallback only when searchMargin was not given (it is a hard
         # bound when it was), unless boardFallback says otherwise
         board_fallback = params.get("boardFallback")
@@ -1242,19 +1899,35 @@ class RouterCommands:
         local_steps = [opts["gridStep"]]
         if opts["refine"] and opts["gridStep"] / 2 >= 0.025:
             local_steps.append(opts["gridStep"] / 2)
-        tries: List[Tuple[float, Any, bool]] = []
+        tries: List[Tuple[float, Any, bool, bool]] = []
         neck_always = neck is not None and neck["mode"] == "always"
         if not neck_always:
-            tries += [(st, window, False) for st in local_steps]
+            tries += [(st, window, False, False) for st in local_steps]
         if neck is not None:
-            tries += [(st, window, True) for st in local_steps]
+            tries += [(st, window, True, False) for st in local_steps]
+        # then off-grid escape channels out of the pad ends (MCP_ISSUES #60)
+        channel_ends: List[Tuple[str, List[cg.Shape]]] = []
+        if opts.get("channelEscapes", True):
+            for side, ep in (("src", ep_a), ("dst", ep_b if goal_fn is None else None)):
+                if ep and ep.get("kind") == "pad":
+                    shapes = [
+                        s
+                        for s in ctx["shapes"]
+                        if s.role == "pad" and s.net == net and s.ref == ep["label"]
+                    ]
+                    if shapes:
+                        channel_ends.append((side, shapes))
+        if channel_ends:
+            tries.append((opts["gridStep"], window, neck_always, True))
+            if neck is not None and not neck_always:
+                tries.append((opts["gridStep"], window, True, True))
         if board_fallback:
-            tries.append((opts["gridStep"], None, neck_always))
+            tries.append((opts["gridStep"], None, neck_always, bool(channel_ends)))
         attempts: List[Dict[str, Any]] = []
         plan = None
         used_neck = False
         cost_cache: Dict[Any, Any] = {}
-        for step, win, with_neck in tries:
+        for step, win, with_neck, channel in tries:
             if win is None and attempts and all(a.get("enclosed") for a in attempts):
                 break
             if opts["deadline"] and time.time() > opts["deadline"]:
@@ -1265,6 +1938,8 @@ class RouterCommands:
             o = dict(opts, gridStep=step)
             if with_neck:
                 o["neck"] = neck
+            if channel:
+                o["_channel"] = channel_ends
             s_pts, d_pts = (near(src), near(dst)) if win is not None else (src, dst)
             cost_fn = None
             if escapes:
@@ -1278,6 +1953,8 @@ class RouterCommands:
             st["window"] = "local" if win is not None else "board"
             if with_neck:
                 st["neckDown"] = True
+            if channel:
+                st["channel"] = True
             attempts.append(st)
             if plan is not None:
                 used_neck = with_neck
@@ -1382,12 +2059,21 @@ class RouterCommands:
                 out["neckDown"]["clearance"] = neck["clearance"]
         if notes:
             out["notes"] = notes
+        if opts.get("relaxed"):
+            crossed = _crossings(ctx, net, plan, opts)
+            out["relaxed"] = {
+                "otherNetCost": opts["relaxed"],
+                "crossedNets": crossed,
+                "crossedItems": sum(len(v) for v in crossed.values()),
+            }
         if violations:
             out["message"] = (
                 "The grid path fails the exact clearance check; nothing was written. "
                 "Try a smaller gridStep or a larger clearance margin."
             )
             out["clearanceViolations"] = violations[:10]
+            return out
+        if opts.get("relaxed"):
             return out
         # length sanity: maxLengthFactor / net tags keepShort, switching
         if plane is None:
@@ -1649,6 +2335,11 @@ class RouterCommands:
             if prefer is not None and not isinstance(prefer, str):
                 raise ValueError('prefer must be "easiest", "hardest" or a pad like "U7.44"')
             keep_if = _keep_mode(params)
+            reroute_with = params.get("rerouteWith", "astar")
+            if reroute_with not in ("astar", "freerouting"):
+                raise ValueError("rerouteWith must be 'astar' or 'freerouting'")
+            if reroute_with == "freerouting" and not ripup_r:
+                raise ValueError("rerouteWith: 'freerouting' needs ripupRadius")
         except ValueError as exc:
             return _reply(_fail("Invalid route_connection request", str(exc)), params, t0)
         p = dict(params, _deadline=t0 + max_s)
@@ -1665,12 +2356,27 @@ class RouterCommands:
             return _reply(
                 _fail("route_connection failed", f"{type(exc).__name__}: {exc}"), params, t0
             )
+        if ctx.get("_crossesBoards") and "crossesBoards" not in out:
+            out["crossesBoards"] = ctx["_crossesBoards"]
         if out.get("alreadyConnected"):
             return _reply(out, params, t0)
+        if params.get("relaxed"):
+            return _reply(_relaxed_reply(out), params, t0)
         affected = [net]
         rollback = None
         if not out.get("success"):
             if not (ripup_r and not out.get("refused") and not out.get("clearanceViolations")):
+                return _reply(out, params, t0)
+            if reroute_with == "freerouting":
+                from commands.astar_reroute import ripup_with_freerouting
+
+                try:
+                    out = ripup_with_freerouting(self, self._iface, net, p, out)
+                except ValueError as exc:
+                    return _reply(_fail("Invalid route_connection request", str(exc)), params, t0)
+                except Exception as exc:
+                    logger.exception("route_connection rerouteWith freerouting failed")
+                    out["ripup"] = {"error": f"{type(exc).__name__}: {exc}"}
                 return _reply(out, params, t0)
             try:
                 out = self._route_with_ripup(ctx, net, p, out)
@@ -1682,6 +2388,7 @@ class RouterCommands:
                 return _reply(out, params, t0)
             # the rip-up wrote the route and the re-routes; undo with _rollback
             rollback = out.pop("_rollback")
+            check_ctx, added = out.pop("_ctx", ctx), out.pop("_added", [])
             affected += list(out["ripup"].get("rippedNets") or [])
             if before is not None:
                 before.update(out.pop("_beforeRipped", {}))
@@ -1706,6 +2413,27 @@ class RouterCommands:
                     except Exception:
                         pass
 
+                check_ctx = ctx
+        if rollback is not None:
+            # MCP_ISSUES #57: the copper as written, checked with the .kicad_dru rules and
+            # the pads' own clearances; any violation reverts the whole write
+            failed_check = self._verify_written(check_ctx, net, added, out)
+            if failed_check:
+                rollback()
+                out["success"] = False
+                out["written"] = False
+                out["drcCheck"] = failed_check
+                out["message"] = (
+                    f"The route of {net} fails the exact check of the written copper with the "
+                    "project's .kicad_dru rules; reverted, the board is unchanged"
+                )
+                v = failed_check["violations"][0]
+                out["errorDetails"] = (
+                    f"{v['item']} at {v['at']} vs {v['obstacle']}: gap {v['gapMm']} < "
+                    f"{v['requiredMm']} mm"
+                )
+                return _reply(out, params, t0)
+
         written = rollback is not None
         kept = True
         if keep_if and rollback is not None:
@@ -1721,6 +2449,9 @@ class RouterCommands:
         out["written"] = written
         out["dryRun"] = dry
         out["locked"] = locked
+        corridors = out.pop("_corridors", None)
+        if written and corridors and out.get("ripup"):
+            out["ripup"]["corridors"] = rebuild_window_corridors(self.board, corridors)
         if not kept and not dry:
             rep = out["keepIf"]
             out["success"] = False
@@ -1745,7 +2476,41 @@ class RouterCommands:
             else:
                 verdict = "kept"
             out["message"] += f" (keepIf {keep_if}: {verdict})"
+        if written:
+            # spec 2.8: power copper below class width / vias in pads of this net, reported
+            # when there is any (audit: true always reports, with track per layer)
+            audit = self._post_route_audit(affected, full=bool(params.get("audit")))
+            if audit:
+                out["audit"] = audit
         return _reply(out, params, t0)
+
+    def _verify_written(
+        self, ctx: Dict[str, Any], net: str, added: Sequence[Any], out: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """``_final_check`` of every net among ``added`` (the routed net with its neck-down
+        clearance); None when all are legal, else ``{violations (first 5), count, nets}``."""
+        by_net: Dict[str, List[Any]] = {}
+        for it in added:
+            try:
+                by_net.setdefault(it.GetNetname(), []).append(it)
+            except Exception:
+                continue
+        plan = out.get("plan")
+        bad: List[Dict[str, Any]] = []
+        nets: List[str] = []
+        for n, items in by_net.items():
+            neck_clr = getattr(plan, "neck_clearance", None) if n == net else None
+            try:
+                v = self._final_check(ctx, n, items, out["_opts"], neck_clearance=neck_clr)
+            except Exception:
+                logger.debug("final check failed", exc_info=True)
+                continue
+            if v:
+                nets.append(n)
+                bad += v
+        if not bad:
+            return None
+        return {"violations": bad[:5], "count": len(bad), "nets": nets}
 
     def _island_warnings(self, ctx, net, plan, opts, out) -> None:
         try:
@@ -1788,12 +2553,15 @@ class RouterCommands:
         records = [record_item(board, pcbnew, it) for it in items]
         ripped_nets = sorted({r["net"] for r in records})
         before_ripped = self._net_metrics(ripped_nets) if p.get("keepIf") else {}
+        # power corridors touching the rip window are suspended (spec A9), rebuilt once kept
+        corridors = suspend_window_corridors(board, window_box(ends, radius))
         self._delete(items)
         added: List[Any] = []
 
         def rollback() -> None:
             self._delete(added)
             restore_items(board, pcbnew, records)
+            restore_window_corridors(board, corridors)
             try:
                 board.BuildConnectivity()
             except Exception:
@@ -1858,8 +2626,12 @@ class RouterCommands:
             rollback()
             raise
         out["ripup"] = info
-        # the caller (route_connection) measures keepIf and reverts dry runs
+        # the caller (route_connection) checks the written copper, measures keepIf and
+        # reverts dry runs
         out["_rollback"] = rollback
+        out["_ctx"] = ctx2
+        out["_added"] = added
+        out["_corridors"] = corridors
         out["_beforeRipped"] = before_ripped
         out["locked"] = locked
         failed_n = len(info["reroutedFailed"])
@@ -2167,6 +2939,416 @@ class RouterCommands:
         }
 
 
+# ---------------------------------------------------------------------------
+# Core search (plain inputs; the unit a compiled accelerator would replace)
+# ---------------------------------------------------------------------------
+
+_TURN_TAB = [[TURN_COST[min(abs(a - b), 8 - abs(a - b))] for b in range(8)] for a in range(8)]
+_TURN_TAB.append([0.0] * 8)  # arrival direction 8 = start / after a via
+
+
+def grid_search(
+    blocked: bytes,
+    vblocked: bytes,
+    border: bytes,
+    h: Optional[Sequence[float]],
+    pen: Optional[Sequence[float]],
+    starts: Sequence[Tuple[int, float]],
+    goals: Set[int],
+    nl: int,
+    nx: int,
+    ny: int,
+    lcost: Sequence[float],
+    via_cost: float,
+    weight: float = 1.25,
+    max_expansions: int = MAX_EXPANSIONS,
+    deadline: Optional[float] = None,
+) -> Dict[str, Any]:
+    """A* over a layered 8-connected grid; the inner loop of every A* tool.
+
+    Runs in the compiled ``kicad_astar`` extension when it is built (``npm run
+    build:native``; ``utils.native_astar``, ``KICAD_MCP_NATIVE_ASTAR=0`` disables it), else in
+    ``grid_search_py``; both give identical results (the result's ``engine`` says which ran,
+    and ``came`` is a dict or an equivalent read-only ``ParentMap``). ``h`` and ``pen`` may be
+    lists or float64 numpy arrays. See ``grid_search_py`` for the semantics.
+    """
+    mod = native_astar.module()
+    if mod is not None:
+        try:
+            return native_astar.grid_search(
+                mod, blocked, vblocked, border, h, pen, starts, goals, nl, nx, ny, lcost,
+                via_cost, weight, max_expansions, deadline, _TURN_TAB, DIRS,
+            )  # fmt: skip
+        except (ValueError, TypeError, OverflowError) as exc:
+            logger.warning("native A* rejected the grid (%s); using the Python search", exc)
+    if np is not None:
+        h = h.tolist() if isinstance(h, np.ndarray) else h  # list indexing is faster
+        pen = pen.tolist() if isinstance(pen, np.ndarray) else pen
+    found = grid_search_py(
+        blocked, vblocked, border, h, pen, starts, goals, nl, nx, ny, lcost, via_cost, weight,
+        max_expansions, deadline,
+    )  # fmt: skip
+    found["engine"] = "python"
+    return found
+
+
+def grid_search_py(
+    blocked: bytes,
+    vblocked: bytes,
+    border: bytes,
+    h: Optional[Sequence[float]],
+    pen: Optional[Sequence[float]],
+    starts: Sequence[Tuple[int, float]],
+    goals: Set[int],
+    nl: int,
+    nx: int,
+    ny: int,
+    lcost: Sequence[float],
+    via_cost: float,
+    weight: float = 1.25,
+    max_expansions: int = MAX_EXPANSIONS,
+    deadline: Optional[float] = None,
+) -> Dict[str, Any]:
+    """A* over a layered 8-connected grid in pure Python (the reference implementation;
+    ``native/kicad_astar`` mirrors it operation for operation).
+
+    State ``s = k * nx * ny + i * ny + j`` (layer k, cell i, j). Inputs are plain buffers:
+    ``blocked`` (nl * nx * ny bytes, nonzero = no track centre; the grid's outer ring must be
+    blocked so moves need no bounds checks), ``vblocked`` (nx * ny, no via), ``border``
+    (nx * ny, the window's outer ring, to tell "touched the window edge"), ``h`` (nx * ny
+    heuristic in cells, None = 0: a Dijkstra flood), ``pen`` (nl * nx * ny extra step cost
+    factor, None = none: a step into s costs base x (1 + pen[s])), ``starts`` [(state,
+    initial cost)], ``goals`` (states; empty = flood until exhausted), ``lcost`` per-layer
+    step factor, ``via_cost`` (cells) for a layer change at one cell (all layers).
+    Moves: 8 directions without corner cutting, turns charged by ``TURN_COST``.
+
+    Returns ``{goal (state or None), came {state: parent}, closed (bytearray), best (array
+    of costs), expanded, touchedEdge, timedOut, limitHit}``.
+    """
+    n_cells = nx * ny
+    total = nl * n_cells
+    inf = float("inf")
+    best = array("d", [inf]) * total
+    arrive = bytearray([8]) * total
+    closed = bytearray(total)
+    came: Dict[int, int] = {}
+    hh = h if h is not None else [0.0] * n_cells
+    moves = []
+    for d, (di, dj) in enumerate(DIRS):
+        diag = bool(di and dj)
+        moves.append((d, di * ny + dj, di * ny if diag else 0, dj if diag else 0, diag))
+    sq2 = math.sqrt(2.0)
+    turn_tab = _TURN_TAB
+    pq: List[Tuple[float, float, int]] = []
+    heappush, heappop = heapq.heappush, heapq.heappop
+    for st, g0 in starts:
+        if not 0 <= st < total or border[st % n_cells]:
+            continue  # a start on (or off) the blocked border would step off the grid
+        if g0 < best[st]:
+            best[st] = g0
+            heappush(pq, (g0 + hh[st % n_cells] * weight, -g0, st))
+    expanded = 0
+    goal_state = None
+    touched_edge = False
+    timed_out = False
+    # State = cell on a layer. The arrival direction of the best path to a state is kept
+    # alongside so turns can be charged; not exactly optimal with turn costs, but 8x
+    # smaller than a direction-aware search, and complete (every move stays allowed).
+    while pq:
+        f, ng_neg, st = heappop(pq)
+        if closed[st]:
+            continue
+        closed[st] = 1
+        expanded += 1
+        if st in goals:
+            goal_state = st
+            break
+        if expanded > max_expansions:
+            break
+        if deadline and (expanded & 4095) == 0 and time.time() > deadline:
+            timed_out = True
+            break
+        k, idx = divmod(st, n_cells)
+        lc = lcost[k]
+        g = -ng_neg
+        tt = turn_tab[arrive[st]]
+        for nd, step, ci, cj, diag in moves:
+            ns = st + step
+            if blocked[ns]:
+                if border[idx + step]:
+                    touched_edge = True
+                continue
+            if diag and (blocked[st + ci] or blocked[st + cj]):
+                continue  # no corner cutting
+            stepc = (sq2 if diag else 1.0) * lc
+            if pen is not None:
+                stepc *= 1.0 + pen[ns]
+            ng = g + stepc + tt[nd]
+            if ng < best[ns] and not closed[ns]:
+                best[ns] = ng
+                arrive[ns] = nd
+                came[ns] = st
+                heappush(pq, (ng + hh[idx + step] * weight, -ng, ns))
+        if nl > 1 and not vblocked[idx]:
+            for k2 in range(nl):
+                ns = k2 * n_cells + idx
+                if k2 == k or blocked[ns]:
+                    continue
+                ng = g + (via_cost * (1.0 + pen[ns]) if pen is not None else via_cost)
+                if ng < best[ns] and not closed[ns]:
+                    best[ns] = ng
+                    arrive[ns] = 8
+                    came[ns] = st
+                    heappush(pq, (ng + hh[idx] * weight, -ng, ns))
+    return {
+        "goal": goal_state,
+        "came": came,
+        "closed": closed,
+        "best": best,
+        "expanded": expanded,
+        "touchedEdge": touched_edge,
+        "timedOut": timed_out,
+        "limitHit": expanded > max_expansions,
+    }
+
+
+def octile_map(nx: int, ny: int, cells: Sequence[Tuple[int, int]]) -> Any:
+    """(nx, ny) float64 map of the octile distance (cells) to the nearest of ``cells``: the
+    A* heuristic. Compiled when the extension is built (equal values)."""
+    mod = native_astar.module()
+    if mod is not None:
+        try:
+            return native_astar.octile_map(mod, nx, ny, cells)
+        except (ValueError, TypeError, OverflowError) as exc:
+            logger.warning("native octile_map failed (%s); using numpy", exc)
+    ii, jj = np.meshgrid(np.arange(nx), np.arange(ny), indexing="ij")
+    hmap = np.full((nx, ny), np.inf)
+    for gi, gj in cells:
+        adx, ady = np.abs(ii - gi), np.abs(jj - gj)
+        hmap = np.minimum(
+            hmap, np.maximum(adx, ady) + (math.sqrt(2.0) - 1.0) * np.minimum(adx, ady)
+        )
+    return hmap
+
+
+def _pen_grid(cost_fn: Any, soft: Any, opts: Dict[str, Any], grid) -> Any:
+    """The per-state step cost factor of a grid: ``cost_fn`` plus the relaxed soft cost."""
+    x0, y0, nx, ny, res = grid
+    pen = None
+    if cost_fn is not None:
+        p0 = cost_fn(x0, y0, nx, ny, res)
+        if p0 is not None:
+            pen = np.asarray(p0, dtype=np.float64).reshape(-1)
+    if soft is not None and soft.any():
+        sp = float(opts["relaxed"]) * soft.reshape(-1).astype(np.float64)
+        pen = sp if pen is None else pen + sp
+    return pen
+
+
+def _cells_to_points(seq, n_cells, ny, x0, y0, res, layers, blocked, pen):
+    """Grid states of a found path -> straightened (x, y, layer) points."""
+    cells = [divmod(s_, n_cells) for s_ in seq]
+    if pen is not None and (pen > 0).any():
+        sb = np.frombuffer(blocked, dtype=np.uint8).astype(bool) | (pen > 0)
+        sb[np.array(seq, dtype=np.int64)] = False
+        cells = _straighten(cells, sb.astype(np.uint8).tobytes(), n_cells, ny)
+    else:
+        cells = _straighten(cells, blocked, n_cells, ny)
+    pts: List[Tuple[float, float, str]] = []
+    for k, idx in cells:
+        i, j = divmod(idx, ny)
+        p = (round(x0 + i * res, 4), round(y0 + j * res, 4), layers[k])
+        if not pts or pts[-1] != p:
+            pts.append(p)
+    return pts
+
+
+def _patch_path(patch: Dict[str, Any], fs: int) -> List[Tuple[float, float, str]]:
+    """Points from a patch anchor to the patch state ``fs`` (exact anchor coordinates first)."""
+    came = patch["came"]
+    seq = [fs]
+    while seq[-1] in came:
+        seq.append(came[seq[-1]])
+    seq.reverse()
+    px0, py0, f, n_cells, pny = patch["origin"]
+    pts = _cells_to_points(
+        seq, n_cells, pny, px0, py0, f, patch["layers"], patch["blocked"], patch["pen"]
+    )
+    ax, ay = patch["starts"][seq[0]]
+    pts[0] = (round(ax, 4), round(ay, 4), pts[0][2])
+    return pts
+
+
+def _splice_escapes(
+    pts: List[Tuple[float, float, str]],
+    escapes: Dict[Tuple[float, float, str], List[Tuple[float, float, str]]],
+    stats: Dict[str, Any],
+) -> List[Tuple[float, float, str]]:
+    """Put the escape stub of an off-grid channel anchor in front of / after the path."""
+    if not escapes or not pts:
+        return pts
+    used = []
+    a = (round(pts[0][0], 4), round(pts[0][1], 4), pts[0][2])
+    if a in escapes:
+        pts = escapes[a][:-1] + [a] + pts[1:]
+        used.append("start")
+    b = (round(pts[-1][0], 4), round(pts[-1][1], 4), pts[-1][2])
+    if b in escapes:
+        pts = pts[:-1] + [b] + list(reversed(escapes[b][:-1]))
+        used.append("end")
+    if used:
+        stats["channelEscape"] = used
+    return pts
+
+
+def _channel_obstacles(ctx, net, opts, extra, box, layer):
+    """(shape, required gap) of everything a track on ``layer`` must clear inside ``box``."""
+    rules: cg.Rules = ctx["rules"]
+    clr_o = opts.get("clearance")
+    hole_clr = max(rules.hole_clearance, clr_o or 0.0)
+    relaxed = bool(opts.get("relaxed"))
+
+    def hits(s: cg.Shape) -> bool:
+        b = s.bbox
+        return not (b[2] < box[0] or b[0] > box[2] or b[3] < box[1] or b[1] > box[3])
+
+    out: List[Tuple[cg.Shape, float]] = []
+    for s in list(ctx["shapes"]) + list(extra):
+        if not hits(s):
+            continue
+        if s.role == "hole":
+            out.append((s, hole_clr))
+            continue
+        if s.net == net or layer not in s.layers or (relaxed and _is_soft(s, net)):
+            continue
+        need = s.extra_clearance or (clr_o if clr_o is not None else rules.clearance(net, s.net))
+        out.append((s, need))
+    for d in _drills(ctx, extra):
+        if d.net != net and hits(d) and not (relaxed and _is_soft(d, net)):
+            out.append((d, hole_clr))
+    for s in ctx["keepouts"]:
+        if s.meta.get("noTracks") and layer in s.layers and hits(s):
+            out.append((s, 0.0))
+    for e in cg.outline_edges(ctx["outlines"]):
+        if hits(e):
+            out.append((e, rules.edge_clearance))
+    for poly, lays in opts.get("avoid") or []:
+        reg = cg.Shape("poly", (tuple(poly),), lays or opts["layers"], "", "keepout")
+        if layer in reg.layers and hits(reg):
+            out.append((reg, 0.0))
+    return out
+
+
+def _channel_stubs(ctx, net, opts, extra, pad_shape: cg.Shape, layer: str):
+    """Straight escape stubs out of ``pad_shape`` on ``layer`` along each of the 8 directions,
+    on the exact centreline of the free channel (MCP_ISSUES #60).
+
+    For each direction the stub's start slides across the pad (every CHANNEL_DO mm); a
+    stub offset is legal as far as every sampled point (every CHANNEL_DT mm) keeps the
+    track's half width plus the required gap (+ EXACT_MARGIN) from every obstacle. Of the
+    legal offsets the one with the largest smallest gap over the stub is taken (the channel
+    centreline), plus the one that runs straight the furthest. A start up to CHANNEL_SIDE
+    beside the pad is joined to the pad edge by a sideways jog (a channel just off the pad,
+    e.g. U901.28 of BC_Player v2: pad edge 95.6, legal centreline 95.606-95.621). Yields
+    ``(start points [pad edge?, stub start], walk [(x, y) along the stub],
+    jog_ok((x, y), (gx, gy)) -> bool)``.
+    """
+    hw = opts["width"] / 2
+    b = pad_shape.bbox
+    cx, cy = pad_shape.meta.get("at") or ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+    reach = CHANNEL_LEN + CHANNEL_HALF_WIDTH + 1.0
+    obs = _channel_obstacles(
+        ctx, net, opts, extra, (cx - reach, cy - reach, cx + reach, cy + reach), layer
+    )
+    need_min = EXACT_MARGIN + 0.001
+
+    def margin_at(x: float, y: float) -> float:
+        m = float("inf")
+        for s, need in obs:
+            m = min(m, s.distance(x, y) - need - hw)
+        return m
+
+    def jog_ok(p, g) -> bool:
+        for t in (0.25, 0.5, 0.75, 1.0):
+            if margin_at(p[0] + (g[0] - p[0]) * t, p[1] + (g[1] - p[1]) * t) < need_min:
+                return False
+        return True
+
+    out = []
+    if not obs:
+        return out
+    ts = np.arange(0.0, CHANNEL_LEN + 1e-9, CHANNEL_DT)
+    for dx, dy in DIRS:
+        norm = math.hypot(dx, dy)
+        ux, uy = dx / norm, dy / norm
+        vx, vy = -uy, ux
+        across = abs(vx) * (b[2] - b[0]) + abs(vy) * (b[3] - b[1])
+        edge = across / 2
+        half = min(CHANNEL_HALF_WIDTH, edge)
+        # across the pad's middle, plus a band at each edge reaching CHANNEL_SIDE beyond it
+        offs = np.unique(
+            np.round(
+                np.concatenate(
+                    [
+                        np.arange(-half, half + 1e-9, CHANNEL_DO),
+                        np.arange(edge - 0.05, edge + CHANNEL_SIDE + 1e-9, CHANNEL_DO),
+                        -np.arange(edge - 0.05, edge + CHANNEL_SIDE + 1e-9, CHANNEL_DO),
+                    ]
+                ),
+                6,
+            )
+        )
+        if not len(offs):
+            continue
+        gx = cx + offs[:, None] * vx + ts[None, :] * ux
+        gy = cy + offs[:, None] * vy + ts[None, :] * uy
+        inside = pad_shape.distance_grid(gx[:, :1], gy[:, :1])[:, 0] <= 1e-9
+        if not inside.any():
+            continue
+        sx0, sx1 = float(gx.min()) - 0.5, float(gx.max()) + 0.5
+        sy0, sy1 = float(gy.min()) - 0.5, float(gy.max()) + 0.5
+        marg = np.full(gx.shape, np.inf)
+        for s, need in obs:
+            sb = s.bbox
+            if sb[2] < sx0 - need or sb[0] > sx1 + need or sb[3] < sy0 - need or sb[1] > sy1 + need:
+                continue
+            marg = np.minimum(marg, s.distance_grid(gx, gy) - need - hw)
+        good = marg >= need_min
+        # a start beside the pad (a channel just off its edge) is reached by a short sideways
+        # jog from the pad edge, legal all the way (the t = 0 column)
+        lo, hi = int(np.argmax(inside)), len(inside) - 1 - int(np.argmax(inside[::-1]))
+        start_ok = inside.copy()
+        start_ok[hi + 1 :] = np.logical_and.accumulate(good[hi + 1 :, 0])
+        if lo > 0:
+            start_ok[:lo] = np.logical_and.accumulate(good[:lo, 0][::-1])[::-1]
+        ok = np.logical_and.accumulate(good, axis=1)
+        ok[~start_ok] = False
+        run = ok.sum(axis=1)  # samples of straight legal stub per offset
+        if run.max() < 2:
+            continue
+        # gap profile over the stub's first stretch (the narrow channel at the pad)
+        reach_n = int(min(run.max(), max(2, round(0.5 / CHANNEL_DT))))
+        legal = run >= reach_n
+        picks = set()
+        if legal.any():
+            worst = np.where(legal, np.min(marg[:, :reach_n], axis=1), -np.inf)
+            picks.add(int(np.argmax(worst)))
+        floor = np.min(np.where(ok, marg, np.inf), axis=1)
+        floor = np.where(run > 0, np.minimum(floor, 1.0), -1.0)
+        picks.add(int(np.argmax(run + 1e-3 * floor)))
+        for o in sorted(picks):
+            n = int(run[o])
+            if n < 2:
+                continue
+            start = [(float(gx[o, 0]), float(gy[o, 0]))]
+            if not inside[o]:  # from the pad edge sideways to the channel
+                e = lo if o < lo else hi
+                start.insert(0, (float(gx[e, 0]), float(gy[e, 0])))
+            walk = [(float(gx[o, t]), float(gy[o, t])) for t in range(1, n)]
+            out.append((start, walk, jog_ok))
+    return out
+
+
 def _octilinear_cells(i0: int, j0: int, i1: int, j1: int, diag_first: bool):
     """Cells of a two-segment 0/45/90-degree path from (i0, j0) to (i1, j1)."""
     di, dj = i1 - i0, j1 - j0
@@ -2311,6 +3493,54 @@ def _zone_goal_fn(rings_by_layer: Dict[str, Any], layers: Sequence[str], half_wi
     return fn
 
 
+def _is_soft(s: cg.Shape, net: str) -> bool:
+    """Copper a relaxed path may cross: another net's unlocked track or via (or its drill).
+    Pads, locked copper, holes, keepouts and the board edge stay hard obstacles."""
+    if not s.net or s.net == net or s.meta.get("locked"):
+        return False
+    if s.role in ("track", "via"):
+        return True
+    return s.role == "drill" and s.meta.get("of") == "via"
+
+
+def _crossings(
+    ctx: Dict[str, Any], net: str, plan: "_Plan", opts: Dict[str, Any]
+) -> Dict[str, List[str]]:
+    """Other-net items (uuids, by net) a relaxed plan violates: every unlocked track/via of
+    another net closer to the plan's copper than the clearance (or hole clearance) needs."""
+    rules: cg.Rules = ctx["rules"]
+    clr_override = opts.get("clearance")
+    soft = [s for s in ctx["shapes"] if _is_soft(s, net)]
+    soft += [d for d in _drills(ctx) if _is_soft(d, net)]
+    if not soft or not (plan.tracks or plan.vias):
+        return {}
+    index = cg.SpatialIndex(soft)
+    hole_clr = max(rules.hole_clearance, clr_override or 0.0)
+    vr = opts["viaSize"] / 2
+    out: Dict[str, Set[str]] = {}
+
+    def need(s: cg.Shape) -> float:
+        if s.role == "drill":
+            return hole_clr
+        return clr_override if clr_override is not None else rules.clearance(net, s.net)
+
+    def hit(s: cg.Shape) -> None:
+        out.setdefault(s.net, set()).add(str(s.meta.get("uuid") or f"{s.role}@{s.bbox[:2]}"))
+
+    for layer, a, b, w in plan.tracks:
+        box = (min(a[0], b[0]) - 2, min(a[1], b[1]) - 2, max(a[0], b[0]) + 2, max(a[1], b[1]) + 2)
+        for s in index.query(*box):
+            if layer not in s.layers:
+                continue
+            if s.segment_distance(a, b) - w / 2 < need(s) - 1e-4:
+                hit(s)
+    for x, y in plan.vias:
+        for s in index.query(x - 2, y - 2, x + 2, y + 2):
+            if s.distance(x, y) - vr < need(s) - 1e-4:
+                hit(s)
+    return {n: sorted(u) for n, u in sorted(out.items())}
+
+
 def _drills(ctx: Dict[str, Any], extra: Sequence[cg.Shape] = ()) -> List[cg.Shape]:
     """Drill circles of the vias and plated pad holes in ``ctx`` (cached) and ``extra``."""
     key = len(ctx["shapes"])
@@ -2384,6 +3614,30 @@ def _simplify(pts: List[Tuple[float, float, str]], width: float) -> _Plan:
     return plan
 
 
+def _neck_points(
+    ctx: Dict[str, Any], net: str, eps: Sequence[Optional[Dict[str, Any]]], within: float
+) -> List[Tuple[float, float]]:
+    """Centres of the pads a neck-down may narrow next to: each pad endpoint, and for a point
+    endpoint the net's pads whose copper is within ``within`` mm of the point."""
+    out: List[Tuple[float, float]] = []
+    pads = None
+    for ep in eps:
+        if not ep:
+            continue
+        if ep.get("kind") == "pad":
+            x, y = _endpoint_xy(ep)
+            out.append((round(x, 4), round(y, 4)))
+        elif ep.get("kind") == "point":
+            if pads is None:
+                pads = [s for s in ctx["shapes"] if s.role == "pad" and s.net == net]
+            for s in pads:
+                if s.distance(ep["x"], ep["y"]) <= within:
+                    b = s.bbox
+                    c = s.meta.get("at") or ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+                    out.append((round(c[0], 4), round(c[1], 4)))
+    return sorted(set(out))
+
+
 def _apply_neck(plan: _Plan, neck: Dict[str, Any]) -> None:
     """Narrow the parts of ``plan``'s tracks within ``withinMm`` of the neck points."""
     pts = neck.get("points") or []
@@ -2442,13 +3696,99 @@ def _max_seconds(params: Dict[str, Any]) -> float:
     return min(float(val), MAX_MAX_SECONDS)
 
 
+def _relaxed_reply(out: Dict[str, Any]) -> Dict[str, Any]:
+    """route_connection relaxed:true: the path and what it crosses; never written."""
+    out["written"] = False
+    out["dryRun"] = True
+    rel = out.get("relaxed")
+    if out.get("success") and rel is not None:
+        crossed = rel["crossedNets"]
+        out["message"] = (
+            f"Relaxed path for {out['net']} {out['from']} -> {out['to']}: {out['lengthMm']} mm, "
+            f"{out['vias']} vias, crossing {rel['crossedItems']} item(s) of {len(crossed)} "
+            "other net(s) (not written: other-net copper was a cost, not an obstacle)"
+        )
+    return out
+
+
+def relaxed_path(
+    board: Any,
+    net: str,
+    frm: Optional[Dict[str, Any]] = None,
+    to: Optional[Dict[str, Any]] = None,
+    other_net_cost: float = RELAXED_DEFAULT_COST,
+    layers: Optional[Sequence[str]] = None,
+    grid_step: float = 0.1,
+    search_margin: Optional[float] = None,
+    max_seconds: float = DEFAULT_MAX_SECONDS,
+    **params: Any,
+) -> Dict[str, Any]:
+    """A* where other nets' unlocked tracks and vias are a high cost instead of an obstacle.
+
+    The primitive behind corridor windows (spec 3.4 "Long opens", ``complete_opens``): find
+    where a connection *would* go, and which copper is in its way, without writing anything.
+
+    ``frm`` / ``to``: endpoints as in route_connection (``{ref, pad}`` or ``{x, y, layer?}``);
+    both None = the net's closest missing connection (``prefer`` in ``params``). Pads, locked
+    copper, NPTH holes, rule areas and the board edge stay hard obstacles; another net's
+    unlocked track or via (and its drill) costs ``other_net_cost`` x the step per grid cell
+    inside its clearance zone. ``layers``: copper layers (default the outer two);
+    ``params`` takes any other route_connection option (``via``, ``width``, ``viaCost``,
+    ``boardFallback``, ``avoidRegions`` ...).
+
+    Returns ``{success, message, net, from, to, path: [{x, y, layer}], lengthMm, segments,
+    vias, crossedNets: {net: [uuid, ...]}, crossedItems, errorDetails?}``. ``path`` is the
+    centreline (the layer changes are the vias); ``crossedNets`` lists, per other net, the
+    uuids of the tracks/vias the path's copper would violate (rip those to make room). On
+    failure ``success`` is False and ``errorDetails`` says why. The board is never changed.
+    """
+    req: Dict[str, Any] = dict(params)
+    req.update(
+        {
+            "net": net,
+            "relaxed": True,
+            "otherNetCost": float(other_net_cost),
+            "gridStep": float(grid_step),
+            "maxSeconds": float(max_seconds),
+            "dryRun": True,
+            "detail": "full",
+        }
+    )
+    if frm is not None:
+        req["from"] = frm
+    if to is not None:
+        req["to"] = to
+    if layers:
+        req["layersAllowed"] = list(layers)
+    if search_margin is not None:
+        req["searchMargin"] = float(search_margin)
+    res = RouterCommands(board).route_connection(req)
+    rel = res.get("relaxed") or {}
+    out: Dict[str, Any] = {
+        k: res[k]
+        for k in ("success", "message", "errorDetails", "net", "from", "to", "lengthMm")
+        if k in res
+    }
+    out["path"] = res.get("path") or []
+    out["segments"] = res.get("segments", 0)
+    out["vias"] = res.get("vias", 0)
+    out["crossedNets"] = rel.get("crossedNets", {})
+    out["crossedItems"] = rel.get("crossedItems", 0)
+    if res.get("alreadyConnected"):
+        out["alreadyConnected"] = True
+    if not res.get("success") and res.get("clearanceViolations"):
+        out["clearanceViolations"] = res["clearanceViolations"][:3]
+    return out
+
+
 def _reply(out: Dict[str, Any], params: Dict[str, Any], t0: float) -> Dict[str, Any]:
     """Summary-first reply: lean keys by default, path/stats/options with detail="full"."""
     full = str(params.get("detail", "")).lower() in ("full", "all")
+    out["engine"] = native_astar.engine()  # grid search backend: "native" | "python"
     out["seconds"] = round(time.time() - t0, 3)
     if full:
         return {k: v for k, v in out.items() if not k.startswith("_") and k != "plan"}
-    res = {k: out[k] for k in LEAN_KEYS if k in out}
+    res = {k: out[k] for k in LEAN_KEYS if k in out and (k != "path" or "relaxed" in out)}
     if "clearanceViolations" in res:
         res["clearanceViolationCount"] = len(res["clearanceViolations"])
         res["clearanceViolations"] = res["clearanceViolations"][:3]

@@ -138,7 +138,7 @@ def test_delete_keeps_mounting_holes_and_hand_placed_parts():
     fps = [
         _FootprintWithPads("H1", nets=(0,), bom_excluded=True),  # stock MountingHole
         _FootprintWithPads("H2", nets=(5,)),  # hole tied to GND, placed on the board
-        _FootprintWithPads("FID1", "/sheet-a/fid", nets=(0,)),  # no pad with a net
+        _FootprintWithPads("FID1", "/sheet-a/fid", attrs=BOARD_ONLY, nets=(0,)),  # attribute
         _FootprintWithPads("R9", "/sheet-a/sym-gone", nets=(3, 4)),  # really unused
     ]
     board = _Board(fps)
@@ -151,7 +151,29 @@ def test_delete_keeps_mounting_holes_and_hand_placed_parts():
     reasons = {k["reference"]: k["reason"] for k in board_only}
     assert set(reasons) == {"H1", "H2", "FID1"}
     assert "BOM" in reasons["H1"] and "no symbol link" in reasons["H2"]
-    assert reasons["FID1"] == "no pad with a net"
+    assert reasons["FID1"] == "board-only attribute"
+
+
+@pytest.mark.unit
+def test_delete_orphans_whose_pads_lost_their_nets():
+    """MCP_ISSUES #54: footprints whose symbol was deleted in the same run had just lost
+    their pad nets, matched the old "no pad with a net" board-only rule and were kept.
+    A footprint that carries a symbol path with no symbol is deleted (also when it is
+    excluded from the BOM); a hand-placed hole with no symbol path is still kept."""
+    fps = [
+        _FootprintWithPads("U902", "/sheet-a/u902-gone", nets=(0, 0, 0)),
+        _FootprintWithPads("MH9", "/sheet-a/mh-gone", nets=(0,), bom_excluded=True),
+        _FootprintWithPads("H1", nets=(0,), bom_excluded=True),
+    ]
+    board = _Board(fps)
+    board_only = []
+    with patch("commands.schematic_handlers.pcbnew", SimpleNamespace(FP_BOARD_ONLY=BOARD_ONLY)):
+        deleted, kept = _handlers()._delete_footprints_without_symbols(
+            board, COMPONENTS, board_only_out=board_only
+        )
+    assert sorted(deleted) == ["MH9", "U902"]
+    assert [k["reference"] for k in board_only] == ["H1"]
+    assert [fp.ref for fp in board.fps] == ["H1"]
 
 
 @pytest.mark.unit

@@ -1,0 +1,22 @@
+[package]
+name = "kicad_astar"
+version = "0.1.0"
+edition = "2021"
+description = "Optional compiled grid A* for the KiCad MCP server (python/utils/native_astar.py)"
+license = "MIT"
+publish = false
+
+[lib]
+name = "kicad_astar"
+crate-type = ["cdylib"]
+
+[dependencies]
+# abi3-py311: one build loads in any CPython >= 3.11 (the venv and KiCad's bundled 3.11);
+# generate-import-lib: KiCad's Python ships no python3.lib to link against on Windows
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py311", "generate-import-lib"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

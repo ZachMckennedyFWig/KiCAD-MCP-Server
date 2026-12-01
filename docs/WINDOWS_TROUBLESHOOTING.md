@@ -311,7 +311,11 @@ workers as threads instead of child processes.
 How it works:
 - The Node bridge starts the Python worker with `windowsHide`.
 - The worker, and every helper Python process, starts its own children with
-  `CREATE_NO_WINDOW`, so nothing further down gets a window either.
+  `CREATE_NO_WINDOW`, so nothing further down gets a window either. Each
+  `subprocess` call in `python/` also passes the flag itself
+  (`utils.subprocess_flags.windows_no_console_flags`, checked by
+  `tests/test_subprocess_flags.py`), so code run outside the worker hides its
+  children too.
 - The flag only affects console programs: KiCad's own windows
   (`launch_kicad_ui`, the GUI driver) still open normally.
 - Program output is still captured and logged as before; only the window is

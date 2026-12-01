@@ -13,6 +13,7 @@ import pcbnew
 from commands.library import LibraryManager
 from commands.placement_optimizer import PlacementOptimizerCommands
 from utils.board_items import delete_board_item
+from utils.board_side import box_overlap, fp_side, through_pad_boxes
 from utils.footprint_swap import (
     FootprintLoadError,
     footprint_lib_id,
@@ -202,10 +203,10 @@ class ComponentCommands(PlacementOptimizerCommands):
                 }
 
             # Set position
+            # position.unit is optional and defaults to mm, as in every other tool (#62)
+            unit = position.get("unit") or "mm"
             scale = (
-                1000000
-                if position["unit"] == "mm"
-                else (25400 if position["unit"] == "mil" else 25400000)
+                1000000 if unit == "mm" else (25400 if unit == "mil" else 25400000)
             )  # mm, mil, or inch to nm
             x_nm = int(position["x"] * scale)
             y_nm = int(position["y"] * scale)
@@ -260,7 +261,7 @@ class ComponentCommands(PlacementOptimizerCommands):
                 "component": {
                     "reference": module.GetReference(),
                     "value": module.GetValue(),
-                    "position": {"x": position["x"], "y": position["y"], "unit": position["unit"]},
+                    "position": {"x": position["x"], "y": position["y"], "unit": unit},
                     "rotation": rotation,
                     "layer": layer,
                 },
@@ -306,10 +307,10 @@ class ComponentCommands(PlacementOptimizerCommands):
                 }
 
             # Set new position
+            # position.unit is optional and defaults to mm, as in every other tool (#62)
+            unit = position.get("unit") or "mm"
             scale = (
-                1000000
-                if position["unit"] == "mm"
-                else (25400 if position["unit"] == "mil" else 25400000)
+                1000000 if unit == "mm" else (25400 if unit == "mil" else 25400000)
             )  # mm, mil, or inch to nm
             x_nm = int(position["x"] * scale)
             y_nm = int(position["y"] * scale)
@@ -333,7 +334,7 @@ class ComponentCommands(PlacementOptimizerCommands):
                 "message": f"Moved component: {reference}",
                 "component": {
                     "reference": reference,
-                    "position": {"x": position["x"], "y": position["y"], "unit": position["unit"]},
+                    "position": {"x": position["x"], "y": position["y"], "unit": unit},
                     "rotation": (
                         rotation if rotation is not None else module.GetOrientation().AsDegrees()
                     ),
@@ -1504,10 +1505,17 @@ class ComponentCommands(PlacementOptimizerCommands):
                 ("text_overlap", "text_bbox", "text_bbox", margin),
                 ("pad_clearance", "pads_bbox", "pads_bbox", pad_clearance),
             ]
+            sides = self._geometry_sides(geometries)
             for i in range(len(geometries)):
                 for j in range(i + 1, len(geometries)):
                     a = geometries[i]
                     b = geometries[j]
+                    sa, sb = sides.get(a["reference"]), sides.get(b["reference"])
+                    if sa and sb and sa[0] != sb[0]:
+                        # MCP_ISSUES #63: parts on opposite sides only meet through the
+                        # through-hole pins, which go through the board.
+                        violations += self._through_hole_hits(a, b, sa, sb, margin, pad_clearance)
+                        continue
                     for vtype, a_key, b_key, clearance in checks:
                         for left, right in ((a, b), (b, a)) if a_key != b_key else ((a, b),):
                             abox = left.get(a_key)
@@ -1539,6 +1547,52 @@ class ComponentCommands(PlacementOptimizerCommands):
                 "message": "Failed to check placement clearance",
                 "errorDetails": str(e),
             }
+
+    def _geometry_sides(self, geometries: List[Dict[str, Any]]) -> Dict[str, Tuple[str, list]]:
+        """Per reference: (side, through-hole pad boxes in mm)."""
+        out: Dict[str, Tuple[str, list]] = {}
+        try:
+            fps = {fp.GetReference(): fp for fp in self.board.GetFootprints()}
+        except Exception:
+            return out
+        for geo in geometries:
+            fp = fps.get(geo.get("reference"))
+            if fp is not None:
+                out[geo["reference"]] = (fp_side(fp), through_pad_boxes(fp))
+        return out
+
+    @staticmethod
+    def _through_hole_hits(a, b, sa, sb, margin: float, pad_clearance: float) -> List[Dict]:
+        """Opposite-side pair: each part's through-hole pins against the other's
+        courtyard (courtyard_overlap) and pads (pad_clearance)."""
+        out: List[Dict[str, Any]] = []
+        for left, right, thru in ((a, b, sa[1]), (b, a, sb[1])):
+            for vtype, key, clr in (
+                ("courtyard_overlap", "courtyard_bbox", margin),
+                ("pad_clearance", "pads_bbox", pad_clearance),
+            ):
+                box = right.get(key)
+                if not box or not thru:
+                    continue
+                rb = (box["min_x"], box["min_y"], box["max_x"], box["max_y"])
+                hit = next((t for t in thru if box_overlap(t, rb, clr)), None)
+                if hit is not None:
+                    out.append(
+                        {
+                            "type": vtype,
+                            "a": left["reference"],
+                            "b": right["reference"],
+                            "throughHole": True,
+                            "bbox": {
+                                "min_x": round(max(hit[0], rb[0]), 3),
+                                "min_y": round(max(hit[1], rb[1]), 3),
+                                "max_x": round(min(hit[2], rb[2]), 3),
+                                "max_y": round(min(hit[3], rb[3]), 3),
+                                "unit": "mm",
+                            },
+                        }
+                    )
+        return out
 
     def move_footprint_text(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Move or update a footprint's reference/value/user text field."""
@@ -2286,7 +2340,10 @@ class ComponentCommands(PlacementOptimizerCommands):
                 if margin_mm:
                     bbox = self._expand_box(bbox, margin_mm)
                     boxes = [self._expand_box(b, margin_mm) for b in boxes]
-                entries.append((ref, bbox, boxes))
+                # MCP_ISSUES #63: courtyards are compared on the same side only; a
+                # through-hole part's pins go through the board and count on both.
+                thru = [self._reanchor_box(fp, b, virtual.get(ref)) for b in through_pad_boxes(fp)]
+                entries.append((ref, bbox, boxes, fp_side(fp), thru))
 
             # Pairwise overlap (AABB intersect — matches KiCad DRC's
             # courtyard-overlap detection model). Two footprints overlap when
@@ -2295,41 +2352,47 @@ class ComponentCommands(PlacementOptimizerCommands):
             overlaps = []
             entries_sorted = sorted(entries, key=lambda e: e[0])
             for i in range(len(entries_sorted)):
-                a_ref, _, a_boxes = entries_sorted[i]
+                a_ref, _, a_boxes, a_side, a_thru = entries_sorted[i]
                 for j in range(i + 1, len(entries_sorted)):
-                    b_ref, _, b_boxes = entries_sorted[j]
+                    b_ref, _, b_boxes, b_side, b_thru = entries_sorted[j]
+                    if a_side == b_side:
+                        pairs = [(a, b) for a in a_boxes for b in b_boxes]
+                    else:
+                        # Other side: only through-hole pins against the courtyard.
+                        pairs = [(a, b) for a in a_thru for b in b_boxes]
+                        pairs += [(a, b) for a in a_boxes for b in b_thru]
                     hit = None
-                    for a in a_boxes:
-                        for b in b_boxes:
-                            if a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]:
-                                ox = min(a[2], b[2]) - max(a[0], b[0])
-                                oy = min(a[3], b[3]) - max(a[1], b[1])
-                                if hit is None or ox * oy > hit[2] * hit[3]:
-                                    hit = (a, b, ox, oy)
+                    for a, b in pairs:
+                        if a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]:
+                            ox = min(a[2], b[2]) - max(a[0], b[0])
+                            oy = min(a[3], b[3]) - max(a[1], b[1])
+                            if hit is None or ox * oy > hit[2] * hit[3]:
+                                hit = (a, b, ox, oy)
                     if hit is not None:
                         a, b, ox, oy = hit
-                        overlaps.append(
-                            {
-                                "a": a_ref,
-                                "b": b_ref,
-                                "overlap_x_mm": round(ox, 3),
-                                "overlap_y_mm": round(oy, 3),
-                                "overlap_area_mm2": round(ox * oy, 4),
-                                "bbox": {
-                                    "x1": round(max(a[0], b[0]), 3),
-                                    "y1": round(max(a[1], b[1]), 3),
-                                    "x2": round(min(a[2], b[2]), 3),
-                                    "y2": round(min(a[3], b[3]), 3),
-                                    "unit": "mm",
-                                },
-                            }
-                        )
+                        entry = {
+                            "a": a_ref,
+                            "b": b_ref,
+                            "overlap_x_mm": round(ox, 3),
+                            "overlap_y_mm": round(oy, 3),
+                            "overlap_area_mm2": round(ox * oy, 4),
+                            "bbox": {
+                                "x1": round(max(a[0], b[0]), 3),
+                                "y1": round(max(a[1], b[1]), 3),
+                                "x2": round(min(a[2], b[2]), 3),
+                                "y2": round(min(a[3], b[3]), 3),
+                                "unit": "mm",
+                            },
+                        }
+                        if a_side != b_side:
+                            entry["throughHole"] = True
+                        overlaps.append(entry)
 
             # Boundary violations
             boundary_violations = []
             if include_boundary and outline_bbox is not None:
                 ox1, oy1, ox2, oy2 = outline_bbox
-                for ref, bbox, _ in entries_sorted:
+                for ref, bbox, *_rest in entries_sorted:
                     x1, y1, x2, y2 = bbox
                     exceeds = {}
                     if x1 < ox1 - 1e-6:

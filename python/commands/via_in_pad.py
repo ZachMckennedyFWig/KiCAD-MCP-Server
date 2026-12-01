@@ -38,6 +38,12 @@ Other-net vias in pads (shorts DRC already reports), touching-only vias (unless
 ``includeTouching``), exposed/thermal pads (unless ``includeExposedPads``), locked vias with
 ``keepLocked`` and ``skipNets`` are skipped with a reason. ``dryRun`` reports the plan and
 changes nothing. Zones are not refilled: refill (refill_zones) and run DRC afterwards.
+
+mode (MCP_UPGRADE_SPEC 3.2, MCP_ISSUES #66 / #73): "reroute" (default) is the above;
+"nudge" moves each via just out of its pad with stubs and checks the whole batch with one
+KiCad DRC (commands.via_nudge); "auto" nudges first and re-routes what the nudge could
+not move. Nudge/auto replies list what stays in a pad under needsPofv with the fab note
+(utils.via_in_pad.fab_option).
 """
 
 from __future__ import annotations
@@ -48,6 +54,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Set
 
+from commands import via_nudge
 from utils import via_in_pad as vip
 from utils.board_items import delete_board_item, detach_board_item
 from utils.rect_params import SPELLINGS, rect_from_mapping
@@ -62,6 +69,7 @@ DEFAULT_MAX_ROUTE_VIAS = 1
 DEFAULT_ROUTE_SECONDS = 15.0
 DEFAULT_TOTAL_SECONDS = 540.0
 DEFAULT_PLANE_DISTANCE_MM = 1.5
+MODES = ("reroute", "nudge", "auto")
 
 
 def _fail(message: str, details: Any = None) -> Dict[str, Any]:
@@ -189,6 +197,10 @@ class ViaInPadCommands:
             )
         if notes:
             out["notes"] = notes
+        option = vip.fab_option(c, scan.get("copperLayers"), hits, limit or 10)
+        if option:
+            # Wishlist "fab-options note": what leaving them costs at the fab.
+            out["fabOption"] = option
         return out
 
     # ------------------------------------------------------------------ fix
@@ -213,6 +225,14 @@ class ViaInPadCommands:
         return out
 
     def _fix(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        mode = params.get("mode", "reroute")
+        if mode not in MODES:
+            raise ValueError(f"mode must be one of {list(MODES)} (got {mode!r})")
+        if mode != "reroute":
+            return self._nudge(params, mode)
+        return self._reroute(params)
+
+    def _reroute(self, params: Dict[str, Any]) -> Dict[str, Any]:
         include_touching = bool(params.get("includeTouching", False))
         keep_locked = bool(params.get("keepLocked", False))
         skip_nets = params.get("skipNets") or []
@@ -233,6 +253,9 @@ class ViaInPadCommands:
 
         scan = self._scan(params)
         groups = vip.by_via(scan["hits"])
+        only = params.get("_onlyVias")
+        if only is not None:
+            groups = {u: rows for u, rows in groups.items() if u in only}
         planes = self._plane_layers()
         results: List[Dict[str, Any]] = []
         unconnected_before = self._board_unconnected()
@@ -276,6 +299,118 @@ class ViaInPadCommands:
                 logger.exception("fix_via_in_pad: via %s failed", uuid)
                 entry.update(status="restored", reason=f"error: {type(exc).__name__}: {exc}")
         return self._reply(results, scan, dry, limit, unconnected_before, t0)
+
+    # ------------------------------------------------------------------ nudge / auto
+
+    def _nudge(self, params: Dict[str, Any], mode: str) -> Dict[str, Any]:
+        from commands.via_nudge import Nudger, _move_row
+
+        via_nudge.nudge_options(params)  # validate before anything is scanned
+        t0 = time.time()
+        dry = bool(params.get("dryRun", False))
+        limit = resolve_limit(params)
+        include_touching = bool(params.get("includeTouching", False))
+        scan = self._scan(params)
+        before = vip.counts(scan["hits"], scan["exposedSkipped"])
+        groups = vip.by_via(scan["hits"])
+        nudger = Nudger(self.board, params)
+        picked, skipped = nudger.select(groups, include_touching)
+        res = nudger.run(picked, dry)
+        moves = res["moves"]
+        out: Dict[str, Any] = {"success": True, "dryRun": dry, "mode": mode}
+        if dry:
+            planned = [_move_row(m) for m in moves]
+            out.update(
+                {
+                    "message": (
+                        f"Would nudge {len(planned)} of {len(groups)} via(s) out of SMD pads "
+                        f"({len(res['noSpot'])} without a legal spot, {len(skipped)} skipped); "
+                        "nothing was changed"
+                    ),
+                    "counts": {
+                        "flagged": len(groups),
+                        "planned": len(planned),
+                        "noSpot": len(res["noSpot"]),
+                        "skipped": len(skipped),
+                    },
+                    "skippedBy": group_counts(skipped, lambda e: str(e["reason"]).split(":")[0]),
+                    **summarize_items(planned, limit, "planned"),
+                    **summarize_items(res["noSpot"], limit, "noSpot"),
+                    **summarize_items(skipped, limit, "skipped"),
+                    "_skipAutoSave": True,
+                    "seconds": round(time.time() - t0, 1),
+                }
+            )
+            return out
+        moved = [_move_row(m) for m in moves if m.get("applied")]
+        sub: Optional[Dict[str, Any]] = None
+        if mode == "auto":
+            done = {m["via"]["uuid"] for m in moves if m.get("applied")}
+            rest = {u for u, _rows in picked if u not in done}
+            if rest:
+                sub = self._reroute(dict(params, mode="reroute", _onlyVias=rest))
+        after_scan = self._scan(params)
+        after = vip.counts(after_scan["hits"], after_scan["exposedSkipped"])
+        left = [
+            vip.item_row(rows[0])
+            for rows in vip.by_via(after_scan["hits"]).values()
+            if vip.via_class(rows)[1]
+            and (include_touching or vip.via_class(rows)[0] == "drillInside")
+        ]
+        changed = bool(moved) or bool(sub and (sub.get("counts") or {}).get("fixed"))
+        counts = {
+            "flagged": len(groups),
+            "nudged": len(moved),
+            "reverted": len(res["reverted"]),
+            "noSpot": len(res["noSpot"]),
+            "skipped": len(skipped),
+        }
+        if sub is not None:
+            counts["rerouted"] = int((sub.get("counts") or {}).get("fixed") or 0)
+        msg = (
+            f"Nudged {len(moved)} of {len(groups)} via(s) out of SMD pads"
+            f" ({len(res['reverted'])} put back by DRC/new opens, {len(res['noSpot'])} without "
+            f"a legal spot, {len(skipped)} skipped)"
+        )
+        if sub is not None:
+            msg += f"; reroute fixed {counts['rerouted']} more"
+        msg += f"; vias in pads {before['flagged']} -> {after['flagged']}"
+        out.update(
+            {
+                "message": msg,
+                "counts": counts,
+                "viaInPad": {"before": before["flagged"], "after": after["flagged"]},
+                "drc": res.get("drc"),
+                "keepRule": res.get("keepRule"),
+                "drcRuns": res.get("drcRuns"),
+                "skippedBy": group_counts(skipped, lambda e: str(e["reason"]).split(":")[0]),
+                "revertedBy": group_counts(
+                    res["reverted"], lambda e: str(e["reason"]).split(":")[0]
+                ),
+                **summarize_items(moved, limit, "nudged"),
+                **summarize_items(res["reverted"], limit, "reverted"),
+                **summarize_items(res["noSpot"], limit, "noSpot"),
+                **summarize_items(skipped, limit, "skipped"),
+            }
+        )
+        if sub is not None:
+            out["reroute"] = {
+                k: sub.get(k) for k in ("counts", "fixedBy", "restored") if sub.get(k) is not None
+            }
+        out["needsPofv"] = {
+            "count": len(left),
+            "byFootprint": group_counts(left, lambda r: r["footprint"] or "?"),
+            **summarize_items(left, limit, "items"),
+        }
+        note = vip.fab_option(len(left))
+        if note:
+            out["needsPofv"]["fabNote"] = note
+        if changed:
+            out["hint"] = "zones were refilled only in the DRC copy: refill_zones before export"
+        else:
+            out["_skipAutoSave"] = True
+        out["seconds"] = round(time.time() - t0, 1)
+        return out
 
     def _board_unconnected(self) -> Optional[int]:
         try:

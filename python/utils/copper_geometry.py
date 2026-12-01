@@ -18,7 +18,6 @@ after writing copper.
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import math
 import os
@@ -286,29 +285,35 @@ class Rules:
                 path = board.GetFileName()
             except Exception:
                 path = None
-        if path:
-            pro = os.path.splitext(path)[0] + ".kicad_pro"
-            try:
-                from utils.project_netclasses import load_project_net_classes
+        pro = os.path.splitext(path)[0] + ".kicad_pro" if path else None
+        # Net -> class the way KiCad resolves it (regex or wildcard patterns, every matching
+        # class merged by priority; pcbnew's own answer when the board carries the project's
+        # classes): utils.netclass_match (MCP_ISSUES #72).
+        from utils.netclass_match import NetclassResolver
 
-                settings = load_project_net_classes(pro)
-            except Exception:
-                settings = None
-            if settings:
-                self.source = os.path.basename(pro)
-                for cls in settings.get("classes", []):
-                    entry = dict(self.default)
-                    for k in entry:
-                        if isinstance(cls.get(k), (int, float)) and cls.get(k) > 0:
-                            entry[k] = float(cls[k])
-                    self.classes[cls.get("name", "")] = entry
-                if "Default" in self.classes:
-                    self.default = self.classes["Default"]
-                self.patterns = list(settings.get("patterns", []))
-                self.assignments = dict(settings.get("assignments", {}))
+        self.resolver = NetclassResolver(board=board, pro_path=pro)
+        if self.resolver.classes:
+            self.source = (
+                self.resolver.source
+                if self.resolver.source != "pcbnew"
+                else (os.path.basename(pro) if pro and os.path.isfile(pro) else "pcbnew")
+            )
+            # Default first: a class that leaves a field unset takes Default's value
+            names = sorted(self.resolver.classes, key=lambda n: n != "Default")
+            for name in names:
+                entry = dict(self.default)
+                for k in entry:
+                    if self.resolver.classes[name].get(k):
+                        entry[k] = float(self.resolver.classes[name][k])
+                self.classes[name] = entry
+                if name == "Default":
+                    self.default = entry
+            self.patterns = list(self.resolver.patterns)
+            self.assignments = dict(self.resolver.assignments)
+        if path:
             # hole rules: the project's design rules are what DRC (kicad-cli) checks;
             # a headless LoadBoard leaves the board's design settings at defaults
-            pro_rules = project_hole_rules(pro)
+            pro_rules = project_hole_rules(pro) if pro else {}
             if "min_hole_clearance" in pro_rules:
                 self.hole_clearance = pro_rules["min_hole_clearance"]
             if "min_hole_to_hole" in pro_rules:
@@ -319,34 +324,34 @@ class Rules:
         self._cache: Dict[str, Dict[str, float]] = {}
 
     def for_net(self, net: str) -> Dict[str, float]:
+        """Effective clearance / track_width / via_diameter / via_drill (mm) of ``net``:
+        every class that claims it, merged in KiCad's priority order, Default underneath."""
         if net in self._cache:
             return self._cache[net]
-        rules = self.default
-        names = self.assignments.get(net) or []
-        if not names:
-            for pattern, cls in self.patterns:
-                if fnmatch.fnmatchcase(net, pattern):
-                    names = [cls]
-                    break
-        for name in names:
-            if name in self.classes:
-                rules = self.classes[name]
-                break
+        names = [n for n in self.resolver.class_names(net) if n in self.classes]
+        if len(names) <= 1:
+            rules = self.classes[names[0]] if names else self.default
+        else:
+            rules = dict(self.default)
+            for name in reversed(names):
+                own = self.resolver.classes.get(name) or {}
+                for k in rules:
+                    if own.get(k):
+                        rules[k] = float(own[k])
         self._cache[net] = rules
         return rules
 
     def class_of(self, net: str) -> str:
-        """Name of the project net class that applies to ``net`` ("Default" if none)."""
-        names = self.assignments.get(net) or []
-        if not names:
-            for pattern, cls in self.patterns:
-                if fnmatch.fnmatchcase(net, pattern):
-                    names = [cls]
-                    break
-        for name in names:
+        """Name of the project net class that applies to ``net`` ("Default" if none); with
+        several (a KiCad composite), the one with the highest priority."""
+        for name in self.resolver.class_names(net):
             if name in self.classes:
                 return name
         return "Default"
+
+    def classes_of(self, net: str) -> List[str]:
+        """Every class that applies to ``net``, in KiCad's priority order (["Default"] if none)."""
+        return [n for n in self.resolver.class_names(net) if n in self.classes] or ["Default"]
 
     def clearance(self, net_a: str, net_b: str) -> float:
         return max(self.for_net(net_a)["clearance"], self.for_net(net_b)["clearance"])
@@ -431,7 +436,11 @@ def drill_shapes(shapes: Iterable[Shape], cu: Sequence[str]) -> List[Shape]:
         if key in seen:
             continue
         seen.add(key)
-        out.append(Shape("circle", (x, y, d / 2), cu, s.net, "drill", s.ref, meta={"drill": d}))
+        meta: Dict[str, Any] = {"drill": d, "of": s.role}
+        for k in ("uuid", "locked"):
+            if k in s.meta:
+                meta[k] = s.meta[k]
+        out.append(Shape("circle", (x, y, d / 2), cu, s.net, "drill", s.ref, meta=meta))
     return out
 
 
@@ -530,9 +539,25 @@ def _pad_layer_shape(pad: Any, lid: int, pcbnew: Any) -> Tuple[str, Tuple[Any, .
     return ("rect", (mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom())))
 
 
+def _item_meta(t: Any) -> Dict[str, Any]:
+    """uuid / locked of a track or via (for rip-up aware callers: the relaxed A* path)."""
+    meta: Dict[str, Any] = {}
+    try:
+        meta["uuid"] = t.m_Uuid.AsString()
+    except Exception:
+        pass
+    try:
+        if t.IsLocked():
+            meta["locked"] = True
+    except Exception:
+        pass
+    return meta
+
+
 def track_shapes(board: Any, t: Any, pcbnew: Any, cu_names: Dict[int, str]) -> List[Shape]:
     net = t.GetNetname() or ""
     cls = t.GetClass()
+    info = _item_meta(t)
     if cls == "PCB_VIA":
         pos = t.GetPosition()
         layers = [name for lid, name in cu_names.items() if t.IsOnLayer(lid)] or list(
@@ -549,7 +574,7 @@ def track_shapes(board: Any, t: Any, pcbnew: Any, cu_names: Dict[int, str]) -> L
                 layers,
                 net,
                 "via",
-                meta={"drill": mm(t.GetDrillValue())},
+                meta=dict(info, drill=mm(t.GetDrillValue())),
             )
         ]
     layer = cu_names.get(t.GetLayer())
@@ -566,7 +591,7 @@ def track_shapes(board: Any, t: Any, pcbnew: Any, cu_names: Dict[int, str]) -> L
     else:
         pts = [(mm(t.GetStart().x), mm(t.GetStart().y)), (mm(t.GetEnd().x), mm(t.GetEnd().y))]
     return [
-        Shape("capsule", (a[0], a[1], b[0], b[1], r), [layer], net, "track")
+        Shape("capsule", (a[0], a[1], b[0], b[1], r), [layer], net, "track", meta=dict(info))
         for a, b in zip(pts, pts[1:])
     ]
 

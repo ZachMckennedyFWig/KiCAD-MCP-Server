@@ -21,6 +21,10 @@ Pillow>=9.0.0
 pymupdf>=1.24
 cairosvg>=2.7.0
 
+# Planar geometry (power checks and corridors, escape planning, overhang and sliver repair).
+# Imported on use: without it only those tools fail, with an install hint.
+shapely>=2.0
+
 # Colored logging
 colorlog>=6.7.0
 

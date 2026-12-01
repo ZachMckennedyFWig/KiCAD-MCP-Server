@@ -18,6 +18,15 @@ model into the footprint files; board mode (``boardPath`` + ``refs``) computes
 the transform for placed footprints and reports it (apply it with
 ``add_component_3d_model``, or attach to the library footprint).
 
+Fit (MCP_ISSUES #53): EasyEDA puts the *centre of the STEP's XY bounding box* at its
+model offset, not the STEP origin; with ``recentre`` (default) the offset is applied to
+that centre (``model_alignment.bbox_centre``), which reproduces the hand-measured offsets
+of nine BC_Player parts to 0.005 mm. EasyEDA's z offset is not a seating height (the slim SATA
+housing floated 2.9 mm, jacks and a QFN-48 sat too low). With ``seat`` (default) the z
+offset is computed from the downloaded STEP (``commands.model_alignment.seat_z``): the
+lowest model point over an SMD pad rests on the board top; without SMD pads under the
+model, the lowest point that is not a pin or peg standing in a drilled hole does.
+
 Rotation convention: KiCad renders a model rotated by ``-rotate.z`` (degrees,
 counter-clockwise seen from the top), so a footprint whose pads are EasyEDA's
 turned counter-clockwise by theta gets ``rotate.z = easyeda_z - theta``.
@@ -34,6 +43,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from utils.board_footprints import iter_footprints, lcsc_of
 
 _VAR = re.compile(r"\$\{([^}]+)\}|\$\(([^)]+)\)")
+_STOCK_MODEL = re.compile(r"\$\{(KICAD\d*_3DMODEL_DIR|KISYS3DMOD)\}")
 _MODEL_EXTS = (".step", ".stp", ".wrl", ".STEP", ".STP", ".WRL", ".stpz", ".wrz")
 
 
@@ -152,6 +162,9 @@ def audit_footprints(
             "footprint": fp.get("libId") or fp.get("name"),
             "models": [],
         }
+        lcsc = lcsc_of(fp)
+        if lcsc:
+            entry["lcsc"] = lcsc
         if not models:
             entry["status"] = "none"
             out.append(entry)
@@ -219,12 +232,22 @@ def check_3d_models(params: Dict[str, Any], loaded_board: Optional[str] = None) 
                     g["unresolvedVariables"] = a["models"][0]["unresolvedVariables"]
             g["count"] += 1
             g["refs"].append(a["ref"])
+            if a.get("lcsc") and not g.get("lcsc"):
+                g["lcsc"] = a["lcsc"]
         out = sorted(groups.values(), key=lambda g: (-g["count"], str(g.get("model", ""))))
         for g in out:
             g["refs"] = g["refs"][:8]
         return out
 
     missing = grouped("missing") + grouped("unresolved")
+    for g in missing:
+        # A stock footprint whose STEP KiCad does not ship: copy it into the project
+        # library with EasyEDA's model (wishlist localize_footprint).
+        lib_id = str(g.get("footprint") or "")
+        if ":" in lib_id and _STOCK_MODEL.search(str(g.get("model") or "")):
+            g["fix"] = {"tool": "localize_footprint", "libId": lib_id}
+            if g.get("lcsc"):
+                g["fix"]["lcsc"] = g["lcsc"]
     none = grouped("none")
     bad = counts.get("missing", 0) + counts.get("unresolved", 0)
     message = (
@@ -246,8 +269,32 @@ def check_3d_models(params: Dict[str, Any], loaded_board: Optional[str] = None) 
     if missing:
         result["hint"] = (
             "A footprint with an LCSC field can get EasyEDA's STEP model with "
-            "attach_lcsc_models; otherwise add one with add_footprint_3d_model / "
+            "attach_lcsc_models; a stock footprint whose model KiCad does not ship can be "
+            "copied into the project library with its EasyEDA model by localize_footprint "
+            "(missing[].fix); otherwise add one with add_footprint_3d_model / "
             "add_component_3d_model."
+        )
+    if params.get("alignment"):
+        from commands.model_alignment import alignment_report, num_param, summarize_alignment
+
+        ok_refs = {a["ref"] for a in audit if a["status"] == "ok"}
+        picked = []
+        for f in fps:
+            if f["ref"] in ok_refs:
+                start, end = f.get("span") or (0, 0)
+                picked.append((f, text[start:end]))
+        rep = alignment_report(
+            picked,
+            str(board.parent),
+            num_param(params, "tolerance", 0.5),
+            num_param(params, "zTolerance", 0.25),
+        )
+        result["alignment"] = summarize_alignment(rep, limit)
+        c = rep["counts"]
+        result["message"] += (
+            f"; alignment: {c['misaligned']} of {c['footprints']} misaligned "
+            f"({c['floats']} floating, {c['sinks']} sunk, {c['outsideCourtyard']} outside "
+            "the courtyard)"
         )
     if str(params.get("detail", "summary")).lower() == "full":
         result["footprints"] = audit
@@ -481,9 +528,11 @@ def attach_lcsc_models(
             for fp in iter_footprints(board.read_text(encoding="utf-8", errors="replace")):
                 if not fp["ref"] or (wanted and fp["ref"] not in wanted):
                     continue
-                if fp["layer"].startswith("B."):
-                    # Stored pads of a flipped footprint are mirrored top/bottom.
-                    fp = dict(fp, pads=[dict(p, y=-p["y"]) for p in fp["pads"]])
+                # Library frame: a flipped footprint's stored pads are mirrored top/bottom,
+                # and a board stores pad angles with the footprint rotation added.
+                from commands.model_alignment import library_frame_pads
+
+                fp = dict(fp, pads=library_frame_pads(fp), layer="F.Cu", at=(0.0, 0.0, 0.0))
                 lcsc = lcsc_map.get(fp["ref"]) or lcsc_of(fp)
                 jobs.append({"key": fp["ref"], "fp": fp, "lcsc": lcsc})
         else:
@@ -513,6 +562,8 @@ def attach_lcsc_models(
                     only_missing,
                     replace_all,
                     bool(params.get("refresh")),
+                    params.get("seat", True) is not False,
+                    params.get("recentre", True) is not False,
                 )
             )
     finally:
@@ -557,7 +608,9 @@ def attach_lcsc_models(
             "(live KiCad), or run attach_lcsc_models on the library footprint."
         )
     out["note"] = (
-        "Placement is computed by matching pads by number; check the result in the 3D viewer."
+        "XY placement is computed by matching pads by number, the z offset from the STEP "
+        "geometry (terminals on the pads; seat.zFrom says which); check_3d_alignment "
+        "checks the placed result."
     )
     return out
 
@@ -575,6 +628,8 @@ def _attach_one(
     only_missing: bool,
     replace_all: bool,
     refresh: bool,
+    seat: bool = True,
+    recentre: bool = True,
 ) -> Dict[str, Any]:
     from commands import easyeda_import as ee
 
@@ -623,7 +678,6 @@ def _attach_one(
             res.update(status="failed", model="failed", error=match.get("error"))
             return res
         smd_only = not any(p["layer"] == "11" and p["plated"] for p in conv.pads)
-        tr = model_transform(conv.model, match, smd_only)
         pkg = ee.sanitize_name(ee.footprint_name(result, lcsc))
         model_file = model_dir / f"{pkg}_{lcsc}.step"
         ref = (
@@ -631,6 +685,14 @@ def _attach_one(
             if project_dir is not None
             else model_file.resolve().as_posix()
         )
+        if not dry:
+            ee.download_step(conv.model["uuid"], model_file, getter, refresh)
+        model = conv.model
+        if recentre:
+            model = _recentred(model, model_file, res)
+        tr = model_transform(model, match, smd_only)
+        if seat:
+            tr = _seated(tr, model_file, fp, res)
         res.update(offset=tr["offset"], rotate=tr["rotate"], model=ref, source=source)
         if warnings:
             res["warnings"] = warnings
@@ -638,7 +700,6 @@ def _attach_one(
             res["status"] = "computed"
             res["model"] = "computed"
             return res
-        ee.download_step(conv.model["uuid"], model_file, getter, refresh)
         if mode == "library":
             new_text = write_model_into_footprint(
                 job["text"], model_block(ref, tr["offset"], tr["rotate"]), replace_all, ref
@@ -658,3 +719,51 @@ def _attach_one(
     except (OSError, KeyError, TypeError, ValueError) as exc:
         res.update(status="failed", model="failed", error=f"{type(exc).__name__}: {exc}")
     return res
+
+
+def _recentred(model: Dict[str, Any], model_file: Path, res: Dict[str, Any]) -> Dict[str, Any]:
+    """EasyEDA's *model* with its XY offset applied to the STEP's bounding-box centre,
+    as EasyEDA places it, instead of the STEP origin (MCP_ISSUES #53: the PJ-320D jack
+    sat 5.5 mm off its pads, the slim SATA 5.4 mm). ``res.recentred`` gives the shift."""
+    from commands.model_alignment import bbox_centre
+    from utils import step_bounds as sb
+
+    if not model_file.is_file():
+        return model
+    try:
+        cx, cy = bbox_centre(str(model_file), model["rotation"])
+    except (sb.StepError, OSError, ValueError):
+        return model
+    ox, oy, oz = model["offset"]
+    if math.hypot(cx, cy) > 1e-3:
+        res["recentred"] = [round(-cx, 4) + 0.0, round(-cy, 4) + 0.0]
+    return dict(model, offset=(ox - cx, oy - cy, oz))
+
+
+def _seated(
+    tr: Dict[str, Tuple[float, float, float]],
+    model_file: Path,
+    fp: Dict[str, Any],
+    res: Dict[str, Any],
+) -> Dict[str, Tuple[float, float, float]]:
+    """*tr* with its z offset from the STEP geometry (``commands.model_alignment``,
+    MCP_ISSUES #53): the model's terminals rest on the pads; pins and pegs in holes go
+    below the board. EasyEDA's own z is kept when the STEP cannot be read (``res.seat``
+    says why)."""
+    from commands.model_alignment import seat_z
+    from utils import step_bounds as sb
+
+    if not model_file.is_file():
+        res["seat"] = {"zFrom": "easyeda", "skipped": "STEP not downloaded (dryRun)"}
+        return tr
+    pads = fp.get("pads") or []
+    try:
+        s = seat_z(
+            str(model_file), tr["offset"][:2], tr["rotate"], sb.holes_of(pads), sb.pad_rects(pads)
+        )
+    except (sb.StepError, OSError, ValueError) as exc:
+        res["seat"] = {"zFrom": "easyeda", "skipped": f"STEP not measured: {exc}"}
+        return tr
+    res["seat"] = dict(s, zFrom="step", easyedaOffsetZ=tr["offset"][2])
+    ox, oy, _oz = tr["offset"]
+    return dict(tr, offset=(ox, oy, s["z"]))

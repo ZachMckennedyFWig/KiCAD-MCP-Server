@@ -95,8 +95,11 @@ class JobCommands:
         if not job_id:
             return {"success": False, "message": "jobId is required"}
         # Options understood by apply steps (autoroute: importAnyway overrides the
-        # importMode=if_better rejection, nothing else).
-        options = {"importAnyway": bool(params.get("importAnyway", False))}
+        # importMode=if_better rejection; run_parallel: label picks the job to apply and
+        # importAnyway overrides the board-changed check).
+        options: Dict[str, Any] = {"importAnyway": bool(params.get("importAnyway", False))}
+        if params.get("label"):
+            options["label"] = str(params.get("label"))
         result = JOBS.apply(str(job_id), options)
         if isinstance(result, dict):
             # An autoroute result's SES debris is merged by the interface afterwards

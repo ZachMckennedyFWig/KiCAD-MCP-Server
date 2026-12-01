@@ -1,4 +1,4 @@
-"""The fast Freerouting build: install/update, command line, collapsed best-of-N, graceful stop,
+"""The fast Freerouting build: install/update, command line, best-of-N threads, graceful stop,
 violation list, region routing helpers."""
 
 import json
@@ -121,12 +121,17 @@ def test_command_for_the_fast_build(tmp_path, monkeypatch):
     assert not any("stop_file" in a for a in legacy)
 
 
-def test_collapse_pass_only_attempts(tmp_path):
+def test_attempts_are_never_collapsed_and_get_their_thread_share(tmp_path, monkeypatch):
+    """MCP_ISSUES #71: N attempts are N real runs, each with cores / N threads."""
+    assert not hasattr(fr, "collapse_pass_only_attempts")
     fast = make_jar(tmp_path / "fast.jar", "2.6.1-fast.1")
-    old = make_jar(tmp_path / "old.jar", "2.6.0")
-    assert fr.collapse_pass_only_attempts(str(old), 4, [50, 60], 20) == (4, 20, None)
-    attempts, passes, note = fr.collapse_pass_only_attempts(str(fast), 3, [50, 90, 60, 99], 20)
-    assert (attempts, passes) == (1, 90) and "deterministic" in note
+    monkeypatch.setattr(fr, "_find_java", lambda required=21: "java")
+    cmd = fr._build_freerouting_cmd(str(fast), "b.dsn", "b.ses", 30, False, threads=4)
+    assert "--router.max_threads=4" in cmd and "--router.optimizer.max_threads=4" in cmd
+    own = fr._build_freerouting_cmd(
+        str(fast), "b.dsn", "b.ses", 30, False, threads=4, router_args=["--router.max_threads=2"]
+    )
+    assert "--router.max_threads=4" not in own and "--router.max_threads=2" in own
 
 
 def test_violation_summary_flips_y(tmp_path):

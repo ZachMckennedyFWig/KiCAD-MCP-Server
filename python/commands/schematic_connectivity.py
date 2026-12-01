@@ -36,6 +36,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import sexpdata
 from sexpdata import Symbol
+from utils.subprocess_flags import windows_no_console_flags
 from utils.summarize import resolve_limit, summarize_items
 
 logger = logging.getLogger("kicad_interface")
@@ -655,7 +656,12 @@ def export_netlist(root_sch: Path, timeout: int = 120) -> Dict[str, Any]:
             str(root_sch),
         ]
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
         if proc.returncode != 0 or not Path(tmp).exists() or Path(tmp).stat().st_size == 0:
             raise RuntimeError(

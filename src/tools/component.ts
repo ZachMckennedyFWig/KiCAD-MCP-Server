@@ -32,7 +32,10 @@ export function registerComponentTools(server: McpServer, callKicadScript: Comma
         .object({
           x: z.number().describe("X coordinate"),
           y: z.number().describe("Y coordinate"),
-          unit: z.enum(["mm", "inch", "mil"]).describe("Unit of measurement"),
+          unit: z
+            .enum(["mm", "inch", "mil"])
+            .optional()
+            .describe("Unit of measurement (default mm)"),
         })
         .describe("Position coordinates and unit"),
       reference: z.string().optional().describe("Optional desired reference (e.g., 'R5')"),
@@ -85,7 +88,10 @@ export function registerComponentTools(server: McpServer, callKicadScript: Comma
         .object({
           x: z.number().describe("X coordinate"),
           y: z.number().describe("Y coordinate"),
-          unit: z.enum(["mm", "inch", "mil"]).describe("Unit of measurement"),
+          unit: z
+            .enum(["mm", "inch", "mil"])
+            .optional()
+            .describe("Unit of measurement (default mm)"),
         })
         .describe("New position coordinates and unit"),
       rotation: z.number().optional().describe("Optional new rotation in degrees"),
@@ -610,7 +616,7 @@ export function registerComponentTools(server: McpServer, callKicadScript: Comma
 
   server.tool(
     "check_placement_clearance",
-    "Classify placement conflicts as body overlap, courtyard overlap, keepout violation, silk/text overlap or pad clearance.",
+    "Classify placement conflicts as body overlap, courtyard overlap, keepout violation, silk/text overlap or pad clearance. Parts on opposite board sides are compared only through their through-hole pins (which go through the board): a THT pin under the other part's courtyard or pads is reported with throughHole: true.",
     {
       refs: z.array(z.string()).optional().describe("Optional component reference filter"),
       margin: z.number().optional().describe("Extra bbox margin in mm for mechanical checks"),
@@ -657,7 +663,10 @@ export function registerComponentTools(server: McpServer, callKicadScript: Comma
         .object({
           x: z.number(),
           y: z.number(),
-          unit: z.enum(["mm", "inch", "mil"]),
+          unit: z
+            .enum(["mm", "inch", "mil"])
+            .optional()
+            .describe("Unit of measurement (default mm)"),
         })
         .describe("Starting position"),
       rows: z.number().describe("Number of rows"),
@@ -751,7 +760,7 @@ export function registerComponentTools(server: McpServer, callKicadScript: Comma
   // ------------------------------------------------------
   server.tool(
     "check_courtyard_overlaps",
-    "Detect courtyard overlaps between footprints and (optionally) flag courtyards that extend past the board outline. Accepts a `positions` dict of hypothetical placements so an AI can validate a proposed move_component / place_component before committing it. Returns overlap pairs with intersection extents (mm) and per-component boundary violations.",
+    "Detect courtyard overlaps between footprints and (optionally) flag courtyards that extend past the board outline. Accepts a `positions` dict of hypothetical placements so an AI can validate a proposed move_component / place_component before committing it. Courtyards are compared on the same board side only; a through-hole part's pins count on both sides (such an overlap carries throughHole: true). Returns overlap pairs with intersection extents (mm) and per-component boundary violations.",
     {
       positions: z
         .record(z.string(), z.array(z.number()).min(2).max(3))

@@ -824,8 +824,11 @@ def render_footprint(
     title: str,
     model_path: Optional[str] = None,
     courtyard_margin: float = 0.25,
+    seated_z: Optional[float] = None,
 ) -> Tuple[str, Dict[str, Any]]:
-    """KiCad 8+ ``.kicad_mod`` text and a summary."""
+    """KiCad 8+ ``.kicad_mod`` text and a summary. *seated_z*: the model z offset measured
+    from the STEP (``commands.model_alignment.seat_z``); without it EasyEDA's own z is
+    used (SMD parts) or 0 (through-hole)."""
     pts = list(conv.bbox_pts)
     if not pts:
         raise EasyEdaError("footprint has no pads or graphics")
@@ -879,7 +882,9 @@ def render_footprint(
     if model_path and conv.model:
         ox, oy, oz = conv.model["offset"]
         rx, ry, rz = conv.model["rotation"]
-        if smd_only:
+        if seated_z is not None:
+            oz = seated_z
+        elif smd_only:
             oz = -oz
         else:
             oz = 0.0
@@ -1129,6 +1134,41 @@ def _rename_pads(
     return {"report": report, "warnings": notes}
 
 
+def _recentre_model(conv: Converter, model_file: Path) -> Optional[List[float]]:
+    """Move ``conv.model``'s offset to the STEP's XY bounding-box centre, where EasyEDA
+    puts it (MCP_ISSUES #53); returns the shift, or None (unchanged)."""
+    from commands.model_alignment import bbox_centre
+    from utils.step_bounds import StepError
+
+    assert conv.model is not None
+    try:
+        cx, cy = bbox_centre(str(model_file), conv.model["rotation"])
+    except (StepError, OSError, ValueError):
+        return None
+    ox, oy, oz = conv.model["offset"]
+    conv.model["offset"] = (ox - cx, oy - cy, oz)
+    if math.hypot(cx, cy) <= 1e-3:
+        return None
+    return [round(-cx, 4) + 0.0, round(-cy, 4) + 0.0]
+
+
+def _seat_model(conv: Converter, model_file: Path) -> Dict[str, Any]:
+    """The STEP-measured z offset for the EasyEDA model on this land pattern (MCP_ISSUES
+    #53): ``{zFrom: "step", z, by, ...}``, or ``{zFrom: "easyeda", skipped}``."""
+    from commands.model_alignment import easyeda_holes_and_pads, seat_z
+    from utils.step_bounds import StepError
+
+    assert conv.model is not None
+    ox, oy, oz = conv.model["offset"]
+    holes, rects = easyeda_holes_and_pads(conv)
+    try:
+        s = seat_z(str(model_file), (ox, oy), conv.model["rotation"], holes, rects)
+    except (StepError, OSError, ValueError) as exc:
+        return {"zFrom": "easyeda", "skipped": f"STEP not measured: {exc}"}
+    smd_only = not any(p["layer"] == "11" and p["plated"] for p in conv.pads)
+    return dict(s, zFrom="step", easyedaOffsetZ=-oz if smd_only else 0.0)
+
+
 def _import_one(
     params: Dict[str, Any],
     fetch: Callable[..., Tuple[Dict[str, Any], str]],
@@ -1162,6 +1202,7 @@ def _import_one(
             }
         model_ref = None
         model_info: Optional[Dict[str, Any]] = None
+        seated_z: Optional[float] = None
         # 3D model status (MCP_ISSUES #52): written / none / failed / notRequested.
         model_status = "notRequested" if conv.model is not None else "none"
         model_error: Optional[str] = None
@@ -1178,6 +1219,14 @@ def _import_one(
                 model_ref = _model_reference(model_file, project_dir)
                 model_info = {"path": str(model_file), "reference": model_ref}
                 model_status = "written"
+                if params.get("recentre", True) is not False:
+                    shift = _recentre_model(conv, model_file)
+                    if shift:
+                        model_info["recentred"] = shift
+                if params.get("seat", True) is not False:
+                    seat = _seat_model(conv, model_file)
+                    model_info["seat"] = seat
+                    seated_z = seat.get("z") if seat.get("zFrom") == "step" else None
         elif params.get("model3d"):
             warnings.append("EasyEDA has no 3D model for this part: the footprint has none")
         title = str((result.get("title") or "")).replace('"', "'")
@@ -1188,6 +1237,7 @@ def _import_one(
             title,
             model_ref,
             float(params.get("courtyardMargin", 0.25) or 0.25),
+            seated_z,
         )
     except EasyEdaError as exc:
         return {"success": False, "message": str(exc)}

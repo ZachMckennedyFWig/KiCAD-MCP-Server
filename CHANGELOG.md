@@ -6,6 +6,274 @@ All notable changes to the KiCAD MCP Server project are documented here.
 
 ### New Tools
 
+- **`route_board` (MCP_UPGRADE_SPEC 3.6 and section 1; lab `tools/finish_chain.sh`,
+  `p4_audit.py`)**, with `budgetGlobal`, `attempts`, `signalLayers`, `finish`, `powerPaths`,
+  `templateSource`, `finishTopK`, `skipGlobal`, `stages`, `keepStates`, `logFile`, `workDir`,
+  `finishBudget`, `hotNets` and `dryRun`. The routing method of the lab as one background job
+  (always async; `notifyFile` works). Stage B runs `autoroute` on the whole board (`attempts` real
+  Freerouting runs side by side, `budgetGlobal` s each, graded by real opens, DRC errors and
+  under-width; `stages.global` adds autoroute options). Stage C finishes the `finishTopK` best
+  attempts in parallel on the worker pool (one hidden backend process per candidate, each on its own
+  copy), and the candidate with the fewest real opens, then DRC errors, under-width mm and vias
+  wins. Each finish stage takes a checkpoint, calls its tool through the dispatcher by name,
+  measures the board once (KiCad DRC with refilled zones; the "after" is the next stage's "before")
+  and is kept or reverted by the keep rule (completion stages need fewer real opens, quality stages
+  no more opens or DRC errors). Stages: `slivers` (`repair_slivers`), `targeted`
+  (`plan_escapes {onlyBare}` when the build has it, then `route_connection` per open net with
+  `keepIf`, then `route_nets` on the rest, cable nets excluded: lab `e6.targeted_finish`),
+  `cableNets` (the same A* on each board's piece of a cable net: lab `e12_cable.py`),
+  `completeOpens` (`complete_opens {rounds: 2, corridor: true}`), `corridors` (the corridor windows
+  for long opens; a no-op when `completeOpens` has `corridor`), `boxedPins`
+  (`resolve_boxed_pins {sourceBoard: templateSource}`), `widen` (`widen_tracks {toClassWidth}`),
+  `viaInPad` (`fix_via_in_pad {mode: 'auto'}`) and `powerFinish` (`power_finish {paths}`, always
+  moved last: spec A9). A stage with nothing to do is skipped, a stage whose tool the build lacks is
+  skipped with a note, and a stage that raises or whose tool fails is reverted and logged while the
+  chain goes on. One JSONL line per stage
+  `{run, candidate, stage, before, after, kept, reason, seconds}` goes to `logFile` (default
+  `<board>.route_board.jsonl`) and `job_status` shows each candidate's stage; `keepStates` saves the
+  board after every kept stage under `<workDir>/states/`. The reply is the 2.8 audit plus the
+  section 8 metrics of the winner (real opens and DRC, vias, track mm, under-width mm and per net,
+  vias in pads, track per layer, hot-loop copper of switch-node nets, current-check flags from
+  `powerFinish`), a compact per-stage `[before, after]` table and one row per candidate. `job_apply`
+  writes the best finished board (snapshot first; refused when the board changed since the start
+  unless `importAnyway`). `job_cancel` stops between stages and keeps the best state so far (a
+  candidate still busy 10 minutes later is killed with its processes); `dryRun` returns the plan
+  with each stage's tool and availability.
+- **`route_audit {nets?, classes?, minLen?, drc?, timeoutSec?, detail?, limit?}`: read-only
+  post-route quality audit (MCP_UPGRADE_SPEC 2.8).** For the board in memory (unsaved edits
+  included): `underWidth` (copper of power net classes narrower than its class width, per net mm
+  and segments; power classes are those wider than Default, impedance classes named like USB90
+  or SATA100 left out, or the `classes` given; segments up to `minLen` mm are pad neck-downs),
+  `viaInPad`, `trackPerLayer` / `trackMm` / `vias`, and `realOpens` from KiCad DRC with refilled
+  zones on a saved copy of the board (unconnected items minus those between two board outlines)
+  with `drcErrors` by type. On the BC_Player v3 lab board it reports 34.0 mm under width, 0 real
+  opens (8 cable gaps), 1069 vias and 11,970 mm of track, the lab's own numbers.
+- **`plan_escapes`: escape planning for fine-pitch ICs, signal and plane pins jointly
+  (MCP_UPGRADE_SPEC 3.4 step 2 and 3.5 part 2; wishlist `plan_escapes` / `reserve_escapes`).**
+  A port of the routability lab's `plan_escapes.py` + `commit_escapes.py`: per used pin of an IC
+  with pad pitch <= `maxPitch` (0.66 mm), candidates straight out of the pad end (0.2-1.6 mm,
+  45-degree jogs, bare or via), a leg along the package edge to a via (also tucked back under
+  the package edge), a stub inward under the body to a via, a link to a same-net pad nearby, or
+  onto the IC's own exposed pad, each checked against other-net pads, the copper (`fixedAll`:
+  every track/via, else locked only), net-class clearance, hole clearance / hole-to-hole, the
+  board edge, and never a via in an SMD pad. Plane-net pins (a zone of the net under the pin on
+  another layer) are escape demands in the same problem (`includePlanePins`), not left to
+  `fanout_to_planes` afterwards. The lab's ring DP picks one exit per pin; then an exact local
+  search (a small CSP, branch and bound) over each unserved pin and its competing neighbours
+  within `jointMm` serves the pins one-at-a-time planning boxes in (lab E15). A bare stub keeps a
+  lane free to continue from. `onlyBare` plans only pins with no copper of their net; `commit`
+  writes the stubs and vias locked; `pins: ["U401.50", ...]` plans a few pins. On a copy of the
+  lab board E14P4C2b_FINAL with the U401.50 box ripped it finds v2's hand answer: TUSB_VBUS out
+  0.075 mm, 45 degrees, along the package edge to a via; +3V3 out and a 45-degree jog to a via
+  at (-1.20, +0.15) from pin 50 (v2: (-1.23, +0.15)); +1V1 a via past the row's end.
+- **`complete_opens`: escape-first completion windows (MCP_UPGRADE_SPEC 3.4; MCP_ISSUES #59).**
+  The lab's E14 rounds as one tool: the real opens (kicad-cli DRC with zones refilled, cable
+  gaps between board outlines left out) are clustered by endpoint (single linkage, `clusterMm`
+  6), and per cluster, one window at a time, with a checkpoint: every unlocked track/via meeting
+  the cluster box + `margin` is ripped (Liang-Barsky, so crossing segments go too; Freerouting
+  never rips copper it did not create), the power corridors in the box are suspended, escapes
+  are planned for the bare pins of fine-pitch ICs there (locked during the window), plane
+  fan-out runs inside the box, `autoroute` routes the ripped nets plus the box's pad nets (F/B,
+  `budget` seconds), an A* polish (`route_connection keepIf fewerUnconnected`) finishes the
+  pads only A* reaches (lab E13), the corridors are rebuilt, and the window is kept only if the
+  real opens fell and the DRC errors did not rise (`utils/keep_rule.py`), else reverted. Long
+  opens (ends more than `clusterMm` apart, or A* "No route found" in an endpoint window) get a
+  corridor window (`corridor`): a relaxed path along the connection (A* with other-net copper as
+  a cost when `route_connection` offers `relaxed`, else the straight or L-shaped path that crosses
+  the least copper), the unlocked copper of the nets it crosses ripped within `corridorMm`
+  (1.25) of it, the stuck net and those nets window-routed, A* polish, keep rule. `attempts`
+  retries a reverted window; `parallel` runs a round's windows on board copies in the worker pool
+  and merges the kept ones in sequence (each measured again); windows are never batched (spec
+  section 7). `async` runs it in a pool worker with the window being worked on in `job_status`;
+  `logFile` writes one JSON line per window; `dryRun` lists the windows.
+- **`resolve_boxed_pins` and `apply_escape_template`: joint escapes for boxed pins
+  (MCP_UPGRADE_SPEC 3.5; MCP_ISSUES #61, #76; wishlist `apply_escape_template`).** Only pins that
+  are really boxed in become jobs: a route out of the pad fails within `radius` but succeeds
+  once the other-net copper there is ignored (a grid search on the pad's layer); other opens go
+  to `complete_opens`' corridor window instead of burning a 900 s window (Phase 4 C2b). Job nets
+  are the open net plus the nets of the IC's pins within `neighbourMm` (ground and locked
+  critical nets left out). With `sourceBoard` the source's copper of the job nets lying wholly
+  within `radius` of the pad is copied (widths, layers, via sizes, mapped through the
+  footprint's placement) and locked, only after every source item's net matches the target pad
+  it touches: a template from a different pinout is skipped with its mismatches listed (#76;
+  V2_ROUTED at P4V3a's U901.28/.30 is refused). Without it the joint planner plans the pin and
+  its neighbours, then plane fan-out, window autoroute, A* per net and the keep rule; if that is
+  not kept, `route_connection {ripupRadius, rerouteWith: "freerouting"}` (#61) under the keep
+  rule. `apply_escape_template` does the checked copy on its own (rip + copy, or `reroute`
+  for the whole job).
+- **`resolve_hotspot`** (wishlist): lists the unlocked other-net copper in a pad's escape cone,
+  checkpoints, rips those nets near the pad, routes the stuck net first and the ripped nets
+  after (A*, plus plane fan-out) in up to `orders` orders, and keeps the best order by the keep
+  rule.
+- **`repair_slivers {maxShortfall: 0.01, margin: 0.005, reroute, maxSeconds, verify, dryRun}`
+  (MCP_ISSUES #74, MCP_UPGRADE_SPEC 3.8 / 5 A7).** Freerouting leaves 0.002-0.003 mm clearance
+  slivers against solder-jumper pads, and keep-if-not-worse finishing never removes them. The tool
+  runs KiCad DRC, takes every clearance error short by less than `maxShortfall` that names an
+  unlocked straight track, and moves the segment away along the separating normal (from the pad's
+  real KiCad polygon) by shortfall + `margin`, dragging the segments joined to its ends; else only
+  the nearer endpoint, else the other; else (`reroute`) rips it and re-routes that connection with
+  A*. Each move is checked with KiCad's own `SHAPE::Collide` and the per-pair clearance; a second
+  DRC puts back fixes whose sliver remains or that a new error names, and the result is kept only
+  if DRC errors dropped and real opens did not rise. Lab boards: V3a (DBG_TX vs JP201.2, 0.1481 mm)
+  and C2b (I2S_LRCK vs JP402.2, 0.1474 mm) both 1 -> 0 DRC errors in about 30 s.
+- **`check_current`: current-capacity check of power paths (MCP_UPGRADE_SPEC 3.3, wishlist
+  "v2 audit").** DRC passes +5V routed at 0.1 mm for 78 mm at 1.5 A; this check catches it. Per
+  path `{net, from, to, amps}` it finds the narrowest copper the current must pass between the
+  source and sink pads, through tracks, filled pours and parallel copper, with the layers joined
+  at vias, plated holes and plane islands (the BC_Player_v2 `tools/current_check.py` bottleneck
+  mode: binary search on r, erode each layer's copper by r, add back pads and vias plus a 0.6 mm
+  spread zone, union-find across vias, bottleneck = 2r), and where it is. It compares it with the
+  IPC-2221 width for the amps (outer/inner, `deltaT` 10 C, `copperOz` outer 1 / inner 0.5), and
+  lists the via group at every layer change with its capacity ("2x = 3.0 A"; parallel groups
+  add up as a max flow). Flags: `narrow` (under width for more than `maxNeckMm`, default 1 mm, so
+  a neck at a fine-pitch pin is reported as `shortNeck`, not flagged), `via`, `noPath`,
+  `badPads`. Paths come from `paths`, a `power_paths.yaml` / `.yml` / `.json` next to the board,
+  or are inferred per board (each part's `power_out` pins feed the other parts' `power_in` pins
+  on the net; pin types from the pads or the schematic; `amps` per net, else `defaultAmps`).
+  The zones of the checked nets are refilled in memory and the old fills put back. Read-only,
+  summary-first (flagged paths first, each with a one-line hint).
+- **`add_parallel_vias`** (wishlist): at each layer change on a current path whose via group
+  carries too little, adds vias of the net class's size (e.g. PWR_HI 0.8/0.4, from the project's
+  net classes, not hard-coded) near the group, with a class-width stub from an existing via on
+  both layers. Each via and stub keeps net-class clearance to other-net copper on every layer
+  and to other power nets' pours, hole-to-hole spacing, edge clearance and via keepouts, and
+  never lands in an SMD pad. When there is no room the reply says so ("needs N more vias, there
+  is room for M; consider re-placing"). `dryRun` plans only.
+- **`power_corridors`** (wishlist): one zone per net and outer layer, the net's routed
+  centrelines buffered to the IPC-2221 width for its current (or `widths`), named
+  `PWR_<net>_<layer>_<i>`, priority above every other zone on the layer (distinct per net),
+  minWidth 0.2, solid pad connection; the fill widens the copper wherever clearance allows.
+  Rebuilding replaces the net's corridors. `remove: true` (with `region`) deletes the corridors
+  touching a window: every rip-and-reroute must remove them first (spec A9: stale corridors made
+  every router fail in that window). For other tools: `suspend_corridors(board, region)` /
+  `rebuild_corridors(board, record)` in `commands/power_finishing.py`.
+- **`power_finish`**: parallel vias, corridors, refill, DRC and current check as one
+  keep-if-not-worse step. DRC runs with kicad-cli (zones refilled) on a staged copy of the
+  in-memory board before and after; the change is kept only if the unconnected items and the
+  DRC errors did not rise, else everything is reverted. A flag that remains is reported as a
+  placement problem with a hint. On the lab's P4V3d_PIPE_FINAL it added the third VBUS_MAIN
+  via the lab left open (3.0 A -> 4.5 A for 3.25 A) with opens and DRC unchanged, in 93 s.
+  Long-running: `async: true`.
+- **`place_power_stage` (MCP upgrade spec 4.1, wishlist `place_power_stage`, routability lab E9).**
+  Parameters: `{ic, refs?, topology?, weights?, termWeights?, region?}`,
+  `{iterations?, restarts?, seed?, maxSeconds?, async?, dryRun?}`. Orders a switching converter's
+  parts around its IC by simulated annealing over the movable parts' positions and rotations, as the
+  lab's `tools/power_stage.py` did for the BQ25890 charger. Objective: per-net minimum spanning
+  trees over the IC's pins and the stage pads, weighted by current (by net role from pin names, else
+  net names: SW 6, PMID or the hot input 5, SYS/VOUT 3, BOOT/REGN 2; `weights` overrides per net or
+  per role), + crossings x 6 (also against the IC's other pins' connections), + each cap's GND
+  return to the IC ground, + a small displacement term, plus the spec's additions: the hot-loop area
+  (buck: input cap -> IC -> GND; boost: output cap; charger: PMID cap), via room beside the caps'
+  GND pads, and the datasheet rules of the TPS61089 audit as soft terms (inductor edge to edge with
+  the SW pins on their side, power caps inside the loop, bootstrap cap beside BOOT/SW,
+  FB/compensation on the quiet side, decaps at their pin, no part in front of another pin's escape).
+  Hard constraint: courtyards clear every other courtyard and footprint keep-out on that side,
+  inside the region and the board outline. `topology` (`boost`/`buck`/`charger`) is inferred when
+  omitted; `refs` defaults to the passives on the IC's switching, power, bootstrap, regulator and
+  feedback nets that the IC owns (support parts of other ICs are skipped, by the
+  `place_supporting_parts` ownership rules). Deterministic for a `seed`; `maxSeconds` (default 60)
+  bounds it and `async: true` runs it as a job (`job_apply` moves the parts). The reply gives
+  before/after terms (crossings, weighted length, hot-loop area, rules), the moves and any remaining
+  courtyard overlaps; nothing moves unless the cost improves. On a copy of the lab's `V2_ROUTED`
+  board with the lab's configuration (U101; L101, C103-C106) it reproduces the lab's starting point
+  exactly (crossings 6, weighted length 177.75 mm) and ends at crossings 0, 158.3 mm in 27 s (lab
+  prototype: 0, 170.5 mm); with the default objective, 6 -> 0 crossings and the PMID hot loop 7.15
+  -> 1.2 mm2 in 10 s. On the TPS61089 boost U103 it finds 10 -> 0 crossings.
+- **`plan_pin_swaps` (spec 4.2, lab E3).** Parameters: `{ref, groups: [{pins?, netPrefix?}]}`,
+  `{apply?, writeBack?, syncBoard?, firmwareMap?: {path, format?}}`. Planar remap of swappable IC
+  outputs (an LED driver's CS/SW lines, GPIO banks, connector pins): a Hungarian assignment (own
+  Kuhn-Munkres, no scipy) on geodesic distances from each pin's escape point to the nearest pad of
+  each net, on a grid around courtyards, the IC itself, keep-outs and the board edge. The reply
+  lists the pins that change net, crossings before/after (within the groups and against the IC's
+  other pins) and the geodesic length. With `apply: true` it swaps the net labels on the IC's pins
+  in the schematic (each pin's own label, on the pin or at the end of its stub, found the way
+  `batch_connect {replace: true}` finds it; only the label texts change), checks the result through
+  KiCad's netlist (kicad-cli), optionally updates the board (`syncBoard: true`) and writes the
+  firmware map (`led_map.h` C header, JSON or CSV: logical index -> physical pin, with the channel
+  number from the pin name). Pins wired straight to another part or sharing a label are reported and
+  nothing is written. On the lab board's U901 (LED_CS + LED_SW, 27 pins) it plans 19 swaps,
+  straight-line crossings 60 -> 37, in 4 s.
+- **`suggest_orientation {ref, rotations?, group?, marginQuarterTurns?}` (spec 4.2 / methodology
+  A4, lab E2b).** Read-only: scores an IC's rotations by wrap travel (the lab's `congestion.py`
+  score; how far each used pin's load lies behind its escape direction, in quarter turns), with
+  fan-out crossings and length, and recommends keeping the current rotation unless another one saves
+  clearly more wrap travel; `applyWith` holds ready `transform_group` params. The LDS
+  escape-feasibility score is deliberately not used (section 7: it picked the wrong rotation). On
+  U901 it ranks the rotations current < +90 < +270 < +180, the order the lab routed them in (8.2 /
+  11.0 / 19.3 / 20.0 opens).
+- `add_mounting_holes {positions, footprint | template | diameter, ...}` (BC_Player wishlist
+  "v2 placement stage", spec section 6; also `refPrefix`, `startNumber`, `rotation`, `side`,
+  `net`, `locked`, `dryRun`): places mounting holes at a list of positions as copies of one
+  template: a library footprint (`MountingHole:MountingHole_3.2mm_M3_Pad_Via`), a footprint
+  already on the board (`template: "H1"`) or a plain NPTH/PTH hole. Every copy gets fresh
+  UUIDs for the footprint and each pad, field, drawing and zone; copies made with
+  `FOOTPRINT(template)` shared one UUID, so DRC named the wrong hole (H26 instead of H21).
+  The reply checks the new UUIDs against the board (`uuidsUnique`). References are numbered
+  from the first free `H<n>`; the copies carry no symbol link, so `sync_schematic_to_board`
+  keeps them as board-only. `dryRun` lists the refs.
+- `run_parallel {boardPath?, jobs, workers?, threadsPerWorker?, keepOutputs?, rankBy?}` with
+  `apply?`, `applyRegion?`, `async?`, `detail?`, `limit?` (upgrade spec 3.7, wishlist "parallel
+  job workers"): a server-side worker pool. A job is
+  `{label, program?, commands?, timeout?, stopOnError?, applyRegion?}`. Each job runs in its
+  own hidden backend process (`python/pool_worker.py`, hosting
+  `KiCADInterface().handle_command()` like the lab's `lab_host.py`) on a private copy of
+  the board and project files (`.kicad_pcb` with unsaved in-memory edits, `.kicad_pro`,
+  `.kicad_dru`, `.kicad_prl`, `.kicad_mcp.json`, lib tables with `${KIPRJMOD}` resolved,
+  schematics), so N experiments cost one run of wall clock: try four orderings of
+  `route_nets`, finish the two best global routes, route completion windows side by side. A
+  job is a Code Mode program (its `result = {...}` becomes the job's metrics, what it prints is
+  returned) and/or a list of commands run one at a time. The reply is one compact row per job
+  (state `succeeded` / `failed` / `crashed` / `timeout` / `cancelled`, metrics, output tail,
+  seconds, error); `rankBy` orders them and names the `best`. `apply` writes a job's board
+  into the open board after a safety snapshot: a label, `'best'`, or a list of labels merged in
+  order; without a region the board file is replaced and reloaded, with the job's (or the
+  call's) `applyRegion` only the routing inside it is merged (`merge_routes`). `async: true`
+  runs it as a background job (`job_status` shows per-worker progress;
+  `job_apply {jobId, label?}` applies, refusing when the board changed since the run started
+  unless `importAnyway`). A crashed or wedged worker is killed together with every process it
+  started (Windows job object / POSIX session) and reported; nothing is left running and no window
+  opens. Pool size defaults to cores / 4 (`KICAD_MCP_POOL_WORKERS`), each worker gets cores /
+  workers threads (`KICAD_MCP_POOL_THREADS`; Freerouting inside a job uses that share).
+  Readonly and manufacturing modes hide it; a job cannot start a nested pool. In Code Mode:
+  `kicad.run_parallel(jobs=[...])`. The Python API (`utils/worker_pool.py`: `WorkerPool`,
+  `PoolJob`, `PoolResult`, `apply_result`, `rank_results`) is there for other tools to reuse.
+- `check_3d_alignment {refs?, tolerance?, zTolerance?}` (MCP_ISSUES #53, wishlist): checks that
+  placed 3D models sit where the part is. For each footprint whose model is a STEP file, the
+  model's bounds are computed in KiCad's own model transform (offset, rotation, scale; checked
+  against `kicad-cli pcb export glb` to 0.05 mm) from the STEP's B-rep vertices and arcs, with
+  no OCCT and no kicad-cli run. A model `floats` / `sinks` when its seat (the lowest point
+  over an SMD pad, else the lowest point that is not a pin or peg standing in a hole) is more
+  than `zTolerance` (0.25 mm) off the board top, with `z.suggestedOffsetZ`; it is
+  `outsideCourtyard` when its XY bounds leave the courtyard by more than `tolerance`
+  (0.5 mm), with the sides and a `centreOffset`. VRML-only and missing models are listed as
+  unchecked. Read-only, summary first. 525 footprints of BC_Player v2 take about 11 s.
+- `localize_footprint {libId, toLibrary, lcsc?, newName?}` (wishlist): copies a stock
+  footprint whose STEP KiCad 10 does not ship into a project library (registered in the
+  project fp-lib-table when new), attaches the LCSC part's EasyEDA model with
+  `attach_lcsc_models` (pad-matched, recentred, seated; the dead stock model reference is
+  replaced), repoints every board footprint using it (lib id and 3D model; the board file is
+  edited and the loaded board reloaded, refused while it has unsaved edits) and the Footprint
+  field of every placed schematic symbol in every sheet (not the `lib_symbols` cache). The
+  LCSC number comes from `lcsc`, a board footprint or a schematic symbol. `dryRun` reports the
+  plan. `check_3d_models` names it in `missing[].fix` for stock footprints.
+- **`set_schematic_paper`: sheet paper size** (upstream mixelpixx #588). New schematics were
+  always A4 and no tool could change it, so a design that outgrew the sheet ran off the page.
+  Sets size (A5-A0, A-E, USLetter, USLegal, USLedger, any case) and orientation on an existing
+  sheet, rewriting only the root `(paper ...)` token (atomic write, the file's newline style
+  kept); an unknown size is an error that lists the valid ones and leaves the file unchanged.
+  `create_project` and `create_schematic` take the same `paper` and `portrait` options, checked
+  before any file is written. The paper sizes now live in one table
+  (`commands/schematic_paper.py`), so `check_schematic_legibility` frames USLetter, USLegal and
+  USLedger sheets at their own size instead of A4. In Code Mode:
+  `kicad.set_schematic_paper(schematicPath=..., paper="A3")`.
+- **`uninstall_gui_driver`: remove the deployed GUI-driver helper** (upstream #412). The mirror
+  of `install_gui_driver`: deletes
+  `<kicad-data>/<ver>/3rdparty/plugins/com_github_rossvonfange_kicad-gui-driver/` for every
+  KiCad version where `install_gui_driver` deployed it (only directories carrying its
+  `HELPER_VERSION` marker; a copy installed through KiCad's plugin manager is reported under
+  `skipped`), clears read-only bits a read-only checkout deployed, and leaves other plugins
+  alone. A helper already loaded in a running KiCad keeps running until restart.
+
 - `restart_worker {reopen?, force?}` (MCP_ISSUES #45, BC_Player wishlist): restarts the Python
   KiCad worker from the TypeScript side, so it works when the worker is wedged on a command,
   broken (corrupted SWIG state) or down after the automatic crash-loop budget ran out. It
@@ -307,6 +575,203 @@ All notable changes to the KiCAD MCP Server project are documented here.
   - Read-only; available in `readonly` mode.
 
 ### New Features
+
+- `complete_opens`: a window that was tried and reverted is retried wider in a later round (the
+  corridor 40 % wider and the box 1 mm further out per retry, reported as `widened`) instead of
+  being replayed unchanged with the same result.
+- **Optional compiled A* (spec item 18 / section 6 "Compiled A*").** The grid search behind
+  `route_connection`, `route_nets`, `route_diff_pair`, `route_bus` and `relaxed_path` runs in a
+  Rust extension (`native/kicad_astar`, PyO3, abi3 for CPython 3.11+) when it is built, and in
+  the pure-Python search otherwise. Both give bit-for-bit the same result (same open-list pop
+  order, same float operations: identical paths, costs and parents), checked on random grids and
+  on the grids of real boards by `tests/test_native_astar.py` / `test_native_astar_real.py`.
+  Build or rebuild after pulling with `npm run build:native` (needs Rust's cargo; installs
+  maturin and the wheel into the venv; `npm run build` never needs Rust). A stale build is
+  ignored, not used; `KICAD_MCP_NATIVE_ASTAR=0` turns it off. Replies report the backend:
+  `route_connection` / `route_nets` carry `engine: "native" | "python"`, and `check_kicad_ui`,
+  `get_backend_info` and `get_backend_state` carry `astarEngine`. The heuristic map is compiled
+  too. Measured on the lab board: `route_nets` over 31 U901 nets 790 s -> 108 s (searches 20x
+  faster), the same reply apart from timings; easy single routes gain little. See
+  docs/NATIVE_ASTAR.md.
+- **`autoroute {keepAttemptBoards: N}` (orchestrated)** returns the routed board copies of the N
+  best graded attempts (`attemptBoards: [{attempt, rank, board, grade}]`, best first), so several
+  global routes can be finished (`route_board` `finishTopK`, spec 3.6).
+- **`utils.keep_rule.measure(open_nets_limit=...)`** lists every net with real opens when asked (0),
+  not only the first 10.
+- **Code Mode keep-if-better helpers (MCP_UPGRADE_SPEC section 1, wishlist
+  `kicad.checkpoint()` / `kicad.revert()`).** `kicad.checkpoint(label)` snapshots the board as it
+  is in memory (plus `.kicad_pro` / `.kicad_dru`) as a `checkpoint` snapshot that
+  `list_snapshots` / `restore_snapshot` also see (about 0.4 s on a 6,500-track board; the newest
+  30 are kept, `KICAD_MCP_CHECKPOINT_KEEP`); `kicad.revert(label)` writes back what differs and
+  reloads the board through the server's own reload path; `kicad.measure()` returns the keep
+  rule's metrics (`realOpens`, `drcErrors` by type, `underWidthMm`, `viaInPad`, `vias`,
+  `trackMm`); `kicad.keep_if_better(fn, kind="completion"|"quality", secondary=None)` runs a step
+  as a transaction and keeps it only by the spec's rule. Documented in `docs/CODE_MODE.md`.
+- **Cable / multi-board nets (MCP_ISSUES #70, wishlist "crossesBoards").** A missing connection
+  whose ends lie in two different Edge.Cuts outlines of a panel is open by design.
+  `route_connection` never picks such a pair when it chooses the next missing connection (it
+  routes each board's own piece and answers `crossesBoards` when only the gap is left);
+  `route_nets` routes a cable net as one tree per board outline and reports the gap as
+  `crossesBoards`; `run_drc` reports `unconnected.crossesBoards` and `realOpens` (= unconnected
+  minus cross-board), `get_drc_violations` flags those items `crossesBoards: true`, and
+  `project_status` says how many unrouted connections cross boards. On a single-outline board
+  the `fabPackage.crossBoardNets` setting `fab_package` already saves names the cable nets for
+  the DRC counts. Shared helpers for the other tools in `python/utils/board_outlines.py`
+  (`cross_board_nets(board) -> {net: [outline ids]}`, `pads_by_outline(board, net)`).
+- **Post-route audits in routing replies (MCP_UPGRADE_SPEC 2.8).** `route_nets` replies carry a
+  compact `audit` of the requested nets (power copper below class width, vias in pads, track
+  per layer, connections still missing within each board); `route_connection` adds `audit` when
+  the routed net has under-width copper or vias in pads (`audit: true` always).
+- `autoroute {ripUpNets, ripUpRegion, keepPlaneFanout}` (upgrade spec 2.11, MCP_ISSUES #59):
+  Freerouting never rips wiring it did not create in its own run, so a completion pass now deletes
+  the copper to re-plan first. The rip happens on the staged board copy (every selector given must
+  match, as in `unroute`), so the board is unchanged unless the result is accepted, and the
+  decision compares with the board as it was before the rip. The plane fan-out of other nets and
+  locked copper stay; power corridor zones (`PWR_*`) touching the region are suspended and rebuilt
+  after the import (spec A9). Reply: `ripUp {removed, keptPlaneFanout, corridorsSuspended}`.
+- `autoroute {repairDrc, repairSeconds}` (spec 2.9, MCP_ISSUES #56): after the import, rip the
+  copper KiCad's DRC flags (`repair_slivers` first when the build has it, then
+  `unroute {fromDrc}`) and re-route those nets with `route_nets` in a worker process, on a copy
+  of the routed board, kept only when real opens and DRC errors do not rise and one of them
+  falls.
+- `autoroute {postImport: ["viaInPadNudge"]}` (spec 2.3, MCP_ISSUES #73): runs
+  `fix_via_in_pad {mode: 'nudge'}` on the routed copy under the same keep rule; skipped with a
+  note on a build whose `fix_via_in_pad` has no nudge mode.
+- Every `autoroute` reply, and `job_apply` of an autoroute job, carries the compact post-route
+  audit (spec 2.8):
+  `audit {underWidth {mm, segments, byNet}, viaInPad {count, first}, trackPerLayer, realOpens, crossesBoards}`.
+- Cable nets (MCP_ISSUES #70, spec 2.7): a net with pads in different Edge.Cuts outlines of a
+  panel is split into one DSN net per board (its wiring and planes follow by position) and the
+  session is renamed back before KiCad imports it, so Freerouting no longer chases the gap
+  between the boards. KiCad's unconnected count is reported with the cable gaps taken out
+  (`realOpens`, `crossesBoards`), and `importMode: if_better` decides on real opens.
+- Region mode (MCP_ISSUES #58): the plane fan-out inside the region is exported fixed; the
+  reply's `region` reports the copper per net inside the region before and after (what was
+  removed versus re-routed) and the opens inside the region; `if_better` refuses a result whose
+  opens inside the region rose.
+- **`route_connection {ripupRadius, rerouteWith: 'freerouting'}` (MCP_ISSUES #61, spec 5).** The A*
+  rip-up ripped 15 nets, re-routed 9 and was reverted every time. With `rerouteWith: 'freerouting'`
+  the whole step is one transaction judged by the keep rule: measure (KiCad DRC with refilled
+  zones, real opens), checkpoint, rip every unlocked other-net track/via within `ripupRadius` of
+  the ends (deleted, so Freerouting may use the room), route the stuck net with A*, re-drop the
+  fan-out vias of the ripped plane nets with `fanout_to_planes`, give the other ripped nets to
+  `autoroute` (`rerouteSeconds`, default 300), measure again and keep only when real opens dropped
+  without new DRC errors, else revert to the checkpoint. Reply
+  `keep: {kept | wouldKeep, before, after, reason}`; `dryRun` always reverts. The bridge timeout
+  covers both budgets plus the two DRC runs.
+- **Relaxed A* path for corridor windows (spec 3.4 "Long opens").**
+  `route_connection {relaxed: true, otherNetCost?}` (Code Mode
+  `kicad.route_connection(relaxed=True)`) and the Python primitive
+  `commands.astar_router.relaxed_path(board, net, frm, to, other_net_cost=20, layers=None, grid_step=0.1, ...)`:
+  A* where other nets' unlocked tracks and vias cost `otherNetCost` x the step instead of blocking
+  (pads, locked copper, holes, keepouts and the edge stay hard). Returns the path and
+  `crossedNets: {net: [uuid, ...]}`, the copper to rip for a corridor window. Never written.
+- **Off-grid escape channels and a multi-resolution grid (MCP_ISSUES #60, spec 5).** When the
+  grid finds no exit from an end pad, escape stubs are snapped to the exact centreline of a
+  DRC-legal channel narrower than the grid (or just beside the pad edge, as U901.28: legal
+  window 95.606-95.621) and joined to the first free grid point beyond it (`channelEscapes`,
+  default true). A fine `gridStep` over a long span or the whole board is searched as fine
+  patches around the ends joined by a coarse grid (`multiRes: 'auto'` when the fine grid would
+  exceed 4M cells; `true` / `false`), instead of "search grid too large (6721 x 9433 x 2)".
+- **Power corridors around rip-ups (spec A9).** The `PWR_*` corridor zones touching a rip window
+  are suspended and rebuilt from the new routes by `route_connection {ripupRadius}` (both
+  re-route modes) and by `route_nets {includeLocked}`; a revert puts the old ones back.
+- **Code Mode keeps long route replies.** Inside `kicad_execute`, the `maxSeconds` of
+  `route_nets` / `route_connection` / `route_diff_pair` is cut to the program's remaining
+  `timeoutSec` (minus 30 s) and the reply says so (`budgetClamped`).
+- **Measured on copies of the lab boards** (900 s window budget, F/B, no hand input):
+  `complete_opens` on P4C2b_PIPE_FINAL closed LED_CS7 (40 mm) with a corridor window, real opens
+  2 -> 1, DRC 1 -> 1, in 49 min (UI_DATA, 74 mm, was reverted twice: the straight-line
+  fallback corridor, without the relaxed A* path, went 1 -> 2). `resolve_boxed_pins` on
+  E14P4C2b_FINAL closed U401.50 (TUSB_VBUS) both with the joint planner and no template (3 -> 2,
+  15 min) and with V2_ROUTED as the template (3 -> 2). On P4V3a_PIPE_FINAL U901.28 stays open:
+  the joint plan (2 -> 2), its via-forced variant (2 -> 5) and the #61 fallback (2 -> 6) were
+  all reverted by the keep rule; V2_ROUTED is refused there as a template (#76).
+- **`widen_tracks {toClassWidth: true}` (MCP_UPGRADE_SPEC 3.1)**, with `revertOnDrc`,
+  `retryFactors: [1.0, 0.75]`, `minLen: 0.6`, `classes` and `drcRounds`. Power-class segments
+  (classes wider than Default, impedance classes left out, or `classes`) longer than `minLen` and
+  below their net-class width go up to it, still clipped by the per-neighbour clearance model and
+  the #44 fine-pitch guard and `keepIf`. One KiCad DRC (staged copy, zones refilled) then reverts
+  every segment named in a new clearance / short / crossing / edge / hole / dangling error or
+  within 1.5 mm of a new open, the reverted ones retry at the next factor (old + f x (class -
+  old)), and the step is kept only if real opens and DRC errors did not rise. Segments are looked
+  up by UUID after every DRC (the lab's stale-handle trap). The reply gives under-width mm before
+  and after, `widenedByFactor` and the reverts with reasons. BC_Player P0N: 199.5 -> 56.9 mm under
+  width in 26 s, DRC 0 -> 0 (24 segments kept narrow by the fine-pitch guard).
+- **`fix_via_in_pad {mode: 'nudge' | 'reroute' | 'auto'}` (MCP_ISSUES #66, #73; MCP_UPGRADE_SPEC
+  3.2).** `nudge` moves each same-net via just out of its SMD pad to the shortest legal spot
+  (clearance on every layer it spans, hole-to-hole, off every SMD pad, via keepouts), with a stub
+  on the pad layer and stubs back to the old spot on the layers where tracks ended there, so the
+  existing routing still lands; pads on B.Cu work too. The via is moved in place (it keeps its
+  UUID). One DRC then puts back each move a new error names or that lies within 1.5 mm of a new
+  open (cable gaps excluded), and a verify DRC keeps the rest only if opens and DRC errors did not
+  rise. `auto` nudges, then re-routes what is left (the old behaviour, still the default
+  `reroute`). High-speed nets are skipped (`skipNetsRegex`, default
+  `^(SATA_|HSE_|TUSB_X|TUSB_D[PM]|USB_|MAIN_D[PM])`; `skipClasses`, default the impedance-named
+  classes), as are pads over `largePadMm` (1.6) and, in these modes, locked vias. What stays is
+  listed under `needsPofv` with a fab note. BC_Player P0N: 175 drill-in-pad vias -> 31 (144 nudged,
+  none put back), DRC and opens unchanged.
+- **Fab-options note (wishlist).** `utils.via_in_pad.fab_option` proposes POFV (via-in-pad filled
+  and capped) for the vias that must stay in pads; `fab_package`'s via-in-pad check and
+  `fix_via_in_pad` nudge/auto replies carry it.
+- **`place_supporting_parts`: the v2 placement rules (spec 4.3, wishlist "v2 placement stage",
+  MCP_ISSUES #65; ported from BC_Player_v2 `tools/place_v2.py`).**
+  - Crossed-link rule: a 2-pad part is turned 180 degrees in its spot when its links to the
+    owner pin and that pin's neighbour (within 1.3 mm on a fine-pitch part, exposed pads
+    excluded) would cross, or are shorter turned round, so `check_decap_orientation` finds no
+    swapped cap by construction (`turned180` in the reply).
+  - Escape lanes (`keepEscapeLanes`, default true; `escapeLaneMm` 1.2, `escapeLanePitchMm`
+    0.65): no part sits in the strip in front of a fine-pitch IC pin unless it carries that
+    pin's net, so a cap can no longer box in a neighbouring pin (C116 in front of VIN pin 9).
+    A part that finds no spot because of a lane fails with `reasonCode: escapeLane`.
+  - Flying / bootstrap caps are searched from the midpoint of their two pins and scored on that
+    pin pair (C116, BOOT-SW, went 5.8 mm away on the far side of U103).
+  - `zones`: an owner's block as several boxes/polygons; `keepouts`: boxes/polygons no part may
+    enter (keep-outs, panel tab spans), plus every board rule area that forbids footprints.
+  - Order: 100 nF-class decaps, flying caps, bulk decaps, crystals, crystal load caps, the rest.
+    A listed part that no rule ties to the IC is anchored to an IC pin on a net it shares, or
+    (`kind: chain`, with `owner`) to a listed crystal or support part it shares a net with and
+    placed after it (a load cap at its crystal, an LED behind its resistor).
+  - The ownership rules (`ownerByNumbering`, `respectCurrentOwner`), `failed` reasons and the
+    audit's `suggestedMoves` are unchanged.
+- `cleanup_dangling {drcDelta: true}` saves, runs KiCad DRC and reports the new and resolved
+  items (`drc.new`); every reply now also carries `clearanceNew`, the tracks the run moved that
+  are now closer to other-net copper than allowed (MCP_ISSUES #64).
+- `attach_lcsc_models` and `import_lcsc_footprint {model3d}` place EasyEDA STEP models like
+  EasyEDA does (MCP_ISSUES #53). EasyEDA puts the centre of the STEP's XY bounding box at its
+  model offset, not the STEP origin; the offset is now applied to that centre (`recentre`,
+  default true), which reproduces the hand-measured offsets of nine BC_Player parts (PJ-320D
+  jack -7.9 mm, slim SATA -8.995 mm, USB-C, JST PH/SH, RK09K, EVQP7C01P ...) to 0.005 mm.
+  The z offset is measured from the STEP too (`seat`, default true): the lowest model point
+  over an SMD pad rests on the board top, pins and pegs in drilled holes go below. The SATA
+  housing that floated 2.9 mm is seated (z -2.68 vs the hand fix -2.78), the jack and the
+  QFN-48 that sat too low are raised (2.55 / 0.86 vs 2.42 / 0.78). The reply carries
+  `seat{z, by, pinsBelow, zFrom}` and `recentred`; EasyEDA's z is kept when the STEP cannot
+  be read.
+- `check_3d_models {alignment: true, tolerance?, zTolerance?}` adds the `check_3d_alignment`
+  summary to the audit (wishlist, MCP_ISSUES #53).
+- `fab_package` rotation corrections per LCSC part (MCP_ISSUES #9).
+  `options.lcscRotationOverrides {LCSC: degrees}` is the project's own table (saved in
+  `<project>.kicad_mcp.json` like `rotationOverrides`, which still wins for a ref). A small
+  built-in table holds the parts checked in JLC's preview on CD_Mainboard (C131941 +180,
+  C205990 / C7519 / C42415655 0 on their footprints, C7420330 / C19077412 +180), applied only
+  on the footprint they were checked on. A diode or polarised capacitor whose cached EasyEDA
+  symbol numbers the cathode / + pin 2 gets a `suggest: 180` hint in `rotationVerify`
+  (`options.easyedaPolarity: 'apply'` applies it; read from the local EasyEDA cache only).
+  Every part the footprint-name table turned is now listed in `rotationVerify` too (three
+  SOT-23-6 parts on one board needed 0, 0 and +180), and each listed part carries
+  `applied{degrees, rule}`.
+- Fab-options note for vias left in SMD pads (wishlist, MCP_ISSUES #48): `via_in_pad` and
+  `fab_package` (`checks.viaInPad.fabOption`, and the warning) list the same-net leftovers and
+  propose JLC's POFV (epoxy filled & capped) with its cost impact for the board's layer count
+  (an extra charge on 4-layer boards, included on 6+, possibly not offered on 1-2 layers),
+  next to `fix_via_in_pad` as the alternative.
+- The board file changed on disk since it was loaded (MCP_ISSUES #5n): the replies of tools
+  that read or write the board (and `kicad_execute`) carry
+  `boardFileChanged{boardPath, loadedMtime, diskMtime}` and a warning naming
+  `discard_or_reload` / `save_board`. One `stat`
+  per call; the file is hashed only when its mtime or size moved, a content-identical touch is
+  absorbed, and a reported change is not hashed again.
 
 - **A worker whose SWIG state is corrupted is restarted automatically** (MCP_ISSUES #45). After
   every command the worker probes the board and the objects it hands back (net list, a
@@ -1040,6 +1505,197 @@ All notable changes to the KiCAD MCP Server project are documented here.
 - A test now fails if TypeScript calls a command Python does not route.
 
 ### Bug Fixes
+
+- **`save_board` over IPC no longer lets the stale SWIG copy overwrite the
+  saved file (#598).** After a plain (not Save As) IPC save, `save_board`
+  recorded the new file's signature without reloading the server's own SWIG
+  copy of the board, which still held the pre-IPC state. The overwrite guard
+  then passed, and the next SWIG-path mutation's auto-save wrote that stale
+  copy over the file KiCad had just saved, dropping the IPC edits. The SWIG
+  copy is now reloaded from the saved file before the signature is recorded,
+  as Save As already did; if it cannot be reloaded it is cleared and the
+  reply carries a warning. `save_project` and `ipc_save_board` did not reset
+  the signature after an IPC save and are unchanged.
+
+- **`route_pad_to_pad` and `get_component_pads` use the live KiCad board in
+  realtime mode (#597).** Neither was IPC-capable, so with IPC live they read
+  the server's own SWIG copy of the board: `get_component_pads` returned pad
+  positions from before a `move_component`, and `route_pad_to_pad` drew its
+  track from those positions on that copy only, where KiCad never showed it,
+  while replying `success: true`. Both now read the pads from the live board
+  over IPC, and `route_pad_to_pad` adds its tracks and via through the IPC
+  `route_trace` and `add_via` handlers, with the same parameters and reply
+  fields as before. A cross-layer route whose via or either track KiCad does
+  not add is now an error that names the missing part (the SWIG version
+  ignored the via result). Without a `width` the IPC route uses `route_trace`'s
+  IPC default of 0.25 mm, not the board's current track width. Over IPC a
+  pad's `netCode` is `null` when KiCad does not send one (KiCad 10 deprecates
+  net codes in its API). With no board open in KiCad, `get_component_pads`
+  answers from the board file, as `get_component_properties` does.
+
+- **`export_gerber` reads the `includeDrillFiles` its JSON-RPC schema
+  declares** (#407). The handler read only `generateDrillFiles`, so a
+  JSON-RPC client could not turn the drill files off. `generateDrillFiles`
+  still wins when both are sent.
+
+- **macOS: KiCad is found when installed as `/Applications/KiCad.app`** (#543).
+  Every lookup hard-coded the DMG layout (`/Applications/KiCad/KiCad.app`),
+  so dragging the app straight into `/Applications` broke `kicad-cli`
+  discovery and hid the stock footprint and symbol libraries. A new
+  `macos_kicad_apps()` helper in `utils/kicad_roots.py` returns the installed
+  bundles — the one holding the running interpreter first, then the DMG
+  layout, `/Applications/KiCad.app` and the `~/Applications` variants — and
+  all the call sites use it. Table URIs pointing into a moved bundle are
+  re-rooted onto the installed one, so the global stock tables keep working
+  after the app moves.
+
+- Schematic field angles that are not a multiple of 90 degrees are rejected (fields are only drawn
+  horizontal or vertical) instead of being stored; the reply is the full JSON object.
+
+- **Orchestrated `autoroute` with `forbidRegionsForNets` raised a NameError** while sorting the
+  regions into hard and soft keepouts (it read an undefined `entry`); it now reads the region's
+  own nets.
+- **A* tools resolve netclass patterns the way KiCad does (MCP_ISSUES #72).** `route_connection`,
+  `route_nets`, `fanout_to_planes`, the escape tools, `drop_plane_vias` and every other user of
+  the copper rules matched `netclass_patterns` with `fnmatch` only, so regex patterns such as
+  `\+3V3` never matched and power nets were routed at the Default width (0.15 mm instead of 0.2
+  / 0.3 mm) with Default vias. One resolver (`python/utils/netclass_match.py`) now asks pcbnew
+  (`NET_SETTINGS.GetEffectiveNetClass`) when the board carries the project's classes and
+  otherwise matches like KiCad 10: an anchored regex (literal braces, the match must start at
+  0) or an anchored wildcard, case-sensitive, every matching class merged by priority. Router
+  vias on power nets now come at the class via size and drill. The diff-pair gap lookup of the
+  impedance tools uses the same resolver.
+- `autoroute {attempts: N}` runs N real Freerouting processes again (MCP_ISSUES #71, spec 2.5).
+  `collapse_pass_only_attempts` merged attempts on the fast build into one run on the
+  assumption that Freerouting is deterministic; runs bounded by time are not. Each attempt now
+  gets the thread budget (cores, or `KICAD_MCP_WORKER_THREADS` in a pool job) divided by the
+  attempts running at once and its own outputs (one shared read-only DSN); without
+  `passes`/`maxPasses` the orchestrated attempts are bounded by the time budget. Orchestrated attempts are each imported into their
+  own board copy and graded by real opens, then DRC errors, then under-width power copper;
+  `attempts[]` lists every score (also for a single attempt; it was `None`) and `job_status`
+  reports each grade as it finishes. Orchestrated runs default to cores / 4 attempts (at most
+  4) for a whole board, cores / 6 (at most 3) for a region or net subset.
+- `autoroute` no longer routes whole power nets at the neck width (MCP_ISSUES #69, spec 2.1):
+  `autorouter.start_necked` defaults to false, and with Freerouting 2.6.1-fast.2 each net class
+  necks to its own width (`neck_width_by_class`: its `neckDown` setting, else half its track
+  width, not below the board minimum) instead of the narrowest width of the design. The
+  `set_neck_down` rules are left out of the `.kicad_dru` copy Freerouting reads, which applied
+  their minimums everywhere (#56). `routerSettings` override every default.
+- No vias in SMD pads from `autoroute` (MCP_ISSUES #73, spec 2.3): the fast build gets
+  `autorouter.via_in_pad=false` and `via_touching_pad=false` (it took them from the board's own
+  vias), and the DSN carries `(control (via_at_smd off))`.
+- `autoroute` keeps tracks off inner plane layers by default (MCP_ISSUES #67, spec 2.2): without
+  `signalLayers`, inner layers whose filled zones cover at least 50 % of the board are left off
+  (`layers.leftOff`; `autoSignalLayers: false` keeps every layer), and a plane layer that still
+  carries track is reported.
+- Hole clearance in Freerouting results (MCP_ISSUES #56, spec 2.9): via padstacks whose ring is
+  too narrow for `min_hole_clearance` at the smallest copper clearance are exported larger by the
+  shortfall and scaled back in the session before the import.
+- Clearance slivers at solder-jumper pads (MCP_ISSUES #74): custom pad polygons are exported
+  5 um larger, covering the chords KiCad's DSN export cuts into their arcs.
+- `autoroute`'s command timeout follows the job budget: orchestrated runs add the default
+  attempts, the grading of each attempt, `repairDrc` and `postImport`; `async` calls return at
+  once.
+- `routerSettings` keys starting with `autorouter.` were not recognised as the caller's own
+  (the `router.` prefix strip also hit `autorouter.`), so `stopWhenUnroutedStallsFor` could
+  override an explicit `autorouter.stagnation_pass_limit`.
+- **`route_nets` / `route_connection` copper that failed KiCad DRC (MCP_ISSUES #57, spec 2.10).**
+  A new via's own drill now keeps `min_hole_clearance` from other-net copper (a 0.5/0.25 via
+  with a 0.12 mm class clearance sat 0.245 mm from tracks against a 0.25 mm rule); the exact
+  check demands 1 um more than every rule; the copper as written is re-checked with the
+  project's `.kicad_dru` clearance rules and the pads' own clearances, and reverted
+  (`route_connection`: `drcCheck`) or rejected per net (`route_nets`) when it fails. The
+  neck-down is the net's own class's (`neckDown` of Default no longer narrows a USB90 net) and
+  applies only within `withinMm` of the net's pads. The `route_nets` bridge timeout adds 180 s
+  for the write, checks and audit after `maxSeconds`.
+- **`route_connection` IndexError (MCP_ISSUES #25).** Copper of the start ending right on the
+  search window's edge put a start anchor on the blocked border ring, and expanding it stepped
+  off the grid (`IndexError: index out of range` on the last layer). Such anchors are now
+  outside the window and the core search skips border starts.
+- **Via-in-pad detector: rounded-rect pads were taken as their bounding rectangle**, so vias beside
+  a rounded corner were reported as touching the pad (60 false positives on one lab board).
+  Rounded-rect, chamfered, custom and trapezoid pads now use KiCad's exact copper polygon, and a
+  via counts as touching only when it overlaps the pad by more than 1 um. This affects
+  `via_in_pad`, `fix_via_in_pad`, the run_drc / fab_package counts and route audits.
+- **`check_current` no longer reports NO PATH when a track crosses a same-net pad without ending
+  on it (MCP_ISSUES #75).** The lab checker joined tracks to pads only at track ends, so
+  CHG_PMID U101.23 -> C103.1 read "NO PATH" on two boards where DRC said connected. The copper is
+  now a union, so any overlap joins.
+- **`add_via` takes `size` / `drill` and defaults to the net class via of its net (MCP_ISSUES
+  #62).** It used the board's current via size, so a PWR_HI net got 0.5/0.25 instead of the
+  class's 0.8/0.4, and code that passed `size` / `drill` failed. The class is resolved through
+  `copper_geometry.Rules` (the project's net classes and patterns); the reply's `sizedBy` says
+  which.
+- **`move_component`, `place_component`, `place_component_array`, `add_mounting_hole`,
+  `add_board_text`, `add_board_outline` and `set_board_size`: `position.unit` / `unit` is
+  optional and defaults to mm (MCP_ISSUES #62).** `move_component(position={x, y})` failed
+  with "'unit' is a required property" although every other tool defaults to mm.
+- **`place_supporting_parts` no longer refuses the whole call when one listed part has no net it
+  can anchor to (MCP_ISSUES #65).** R116-R118 and C118/C119 of a compensation network stopped
+  the converter block; such parts are listed in `skipped` with the reason and the others are
+  placed. A listed part off the `pin` override's net is skipped the same way.
+- **Overlap checks compare courtyards on the same board side only; through-hole pins count on
+  both sides (MCP_ISSUES #63).** Bottom FFC connectors were reported overlapping 27 top-side
+  parts, and `check_placement_clearance` reported body and pad clearance between F.Cu and B.Cu
+  pads. Fixed in `check_courtyard_overlaps` and `check_placement_clearance` (an opposite-side
+  pair is reported only when a through-hole pin meets the other courtyard or pads, with
+  `throughHole: true`), in the collision feedback of `move_components`, and in the placement
+  tools (`resolve_overlaps`, `place_supporting_parts`, `transform_group`), which now treat a
+  through-hole part's pins as obstacles on the other side too.
+- **`check_mechanical` measures an overhang as the depth of the courtyard outside the board
+  polygon (MCP_ISSUES #55).** J401 in a board notch was given 90.955 mm (a bounding-box ray
+  across the board); on BC_Player_v2 it now gets 7.595 mm, J1101 still 3.25 mm. Notches and
+  cutouts count as outside, and each overhang also reports `outsideAreaMm2`.
+  `resolve_overlaps` uses the same measure.
+- **`sync_schematic_to_board {deleteUnusedFootprints: true}` deletes footprints whose symbol was
+  deleted (MCP_ISSUES #54).** A footprint that still carries a symbol path whose symbol no
+  longer exists is deleted, even when its pads just lost their nets in the same sync (20
+  orphans were kept as "no pad with a net") or it is excluded from the BOM. Board-only now
+  means the board-only attribute or no symbol link at all; mounting holes placed on the board
+  (no symbol path) are still never deleted (Part 4 #10).
+- **`cleanup_dangling {replaceCornerVias}` no longer writes joints that short other nets
+  (MCP_ISSUES #64).** Each track the joint moves is checked against other-net copper with the
+  exact clearance model (net-class, `.kicad_dru` and own clearances, holes, board edge; the one
+  `dedupe_tracks` / `widen_tracks` use); when a joint would come closer than allowed and the
+  track was not already that close, the via is kept and listed in `cornerViasKept` (with the
+  copper it would clash with and the shortfall); `keptCornerVias` counts them.
+- **Python helper processes get the server's `sys.path` explicitly (MCP_ISSUES #68).** Hosted
+  under KiCad 10's bundled `python.exe`, which ignores `PYTHONPATH`, `autoroute`'s SES import
+  worker failed with `ModuleNotFoundError: sexpdata` after the whole Freerouting run. Every
+  Python child the server starts (the autoroute export/import worker, the `run_pcbnew_script`
+  child, the isolated zone refill, the Python design-file loader, the `run_parallel` workers)
+  now goes through `utils/py_subprocess.py`: a `-c` bootstrap puts the parent's `sys.path`
+  (with the directory of the pcbnew the server loaded first) in front of the child's own before
+  running the script, instead of relying on `PYTHONPATH` alone. The autoroute worker's first
+  step (DSN export) now imports everything the SES import needs and the job fails at once,
+  before Freerouting starts, with a clear message if the child environment cannot.
+- `run_pcbnew_script`: `board.Remove(item)` in a script no longer breaks the script's later
+  SWIG calls (MCP_ISSUES #31, #5r). The child process now uses the same guard as
+  `kicad_execute` (moved to `utils/swig_remove_guard.py`): `Remove` on any container (board,
+  footprint, group) detaches the item with its ownership left in KiCad; the reply
+  counts them in `removeRedirected` with a warning naming `board.Delete(item)`.
+- **Windows: every `subprocess` call also hides its console window itself** (upstream #577).
+  The worker already patched `subprocess.Popen` process-wide (`utils.hidden_windows`), so the
+  flashes upstream fixed were not seen here; upstream's per-call helper
+  `utils.subprocess_flags.windows_no_console_flags` is now a second layer on every call in
+  `python/`, so code that runs in a process that never installed the patch (a standalone script,
+  a test) starts its children hidden too. The helper follows the fork's rules:
+  `KICAD_MCP_HIDE_CONSOLE_WINDOWS=0` turns it off, and an explicit `CREATE_NEW_CONSOLE` /
+  `DETACHED_PROCESS` request is honoured. `tests/test_subprocess_flags.py` checks every call site
+  (and that no `from subprocess import ...` hides one) on every OS. The Node side keeps
+  `windowsHideOption()`, which already covered every `spawn`/`exec`/`execSync`.
+- **GUI driver: the destructive-label seed list ships with the Python code** (upstream #412). The
+  list was duplicated between `gui_driver.py` and `docs/gui_destructive_seed.txt`; it now lives
+  only in `python/resources/gui_destructive_seed.txt` and is read at runtime (a UTF-8 BOM is
+  ignored). A missing or unreadable file no longer stops the worker at startup: the error is
+  logged and `kicad_gui_tree` replies with a warning that destructive flagging is unavailable.
+- The symbol-library warm-up thread no longer slows down real work: it parses the next library
+  only while no command or async job is running (`utils/foreground.py`). Before, it held the
+  Python GIL for the first minutes of a fresh worker and geometry-heavy tools (completion
+  windows, escape planning, power checks) ran about 50 times slower.
+- `fab_option` in `utils/via_in_pad.py` is one function for both callers: the via-in-pad audit
+  and `fab_package` pass the counts and hits, `fix_via_in_pad` passes the number of vias left in
+  pads; the reply always carries the POFV option, the cost note by layer count and a short note.
 
 - **`board.Remove()` in a `kicad_execute` program no longer breaks the worker for the rest of
   the session** (MCP_ISSUES #45). While a program runs, `Remove` detaches the item with its

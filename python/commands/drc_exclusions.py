@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from utils import mcp_project_settings
+from utils.subprocess_flags import windows_no_console_flags
 from utils.summarize import group_counts, resolve_limit, summarize_items
 
 logger = logging.getLogger("kicad_interface")
@@ -109,7 +110,12 @@ def run_cli_drc(board_file: str, timeout: int = 600) -> Dict[str, Any]:
         cmd = [cli, "pcb", "drc", "--format", "json", "--units", "mm", "--severity-all"]
         cmd += ["--severity-exclusions", "--output", out, board_file]
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
         if not os.path.getsize(out):
             raise RuntimeError(f"kicad-cli DRC failed: {(proc.stderr or proc.stdout)[-500:]}")

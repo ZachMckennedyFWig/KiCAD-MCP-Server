@@ -57,6 +57,8 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from utils.subprocess_flags import windows_no_console_flags
+
 logger = logging.getLogger("kicad_interface")
 
 #: Rotation corrections for packages whose KiCad zero orientation differs from
@@ -87,6 +89,20 @@ DEFAULT_ROTATION_TABLE: List[Tuple[str, float]] = [
     (r"^PowerPAK_SO-8_Single", 270),
 ]
 
+#: Per-LCSC-part corrections verified in JLC's placement preview (MCP_ISSUES #9, the
+#: CD_Mainboard order): the right correction depends on the part, not the footprint name
+#: (three SOT-23-6 parts on one board needed 0, 0 and +180). Each applies only on the
+#: footprint it was checked on (regex on the footprint name); ``options.lcscRotationOverrides``
+#: (the project's own table) and per-ref ``rotationOverrides`` win over it.
+KNOWN_LCSC_ROTATIONS: Dict[str, Tuple[str, float, str]] = {
+    "C7420330": (r"^D_SOD-123", 180, "B5819W: JLC's model puts pin 1 at the anode"),
+    "C19077412": (r"^D_SOD-123", 180, "BZT52C15: JLC's model puts pin 1 at the anode"),
+    "C205990": (r"^SOT-23-6", 0, "TPS22810DBVR: no SOT-23 correction"),
+    "C7519": (r"^SOT-23-6", 0, "USBLC6-2SC6: no SOT-23 correction"),
+    "C131941": (r"^SOT-23-6", 180, "TPS22918DBVR: the SOT-23 +180"),
+    "C42415655": (r"^QFN-80-1EP_10x10mm", 0, "RP2350B: no QFN correction"),
+}
+
 _GERBER_EXT = re.compile(r"\.(g[a-z0-9]{1,3}|gbrjob|drl|gbr)$", re.I)
 #: The files the last run wrote into ``gerbers/`` (removed by the next run, #50).
 GERBER_MANIFEST = ".fab_package_files.json"
@@ -109,7 +125,12 @@ def _refs(raw: Any) -> List[str]:
 def _run(cmd: List[str], timeout: int) -> subprocess.CompletedProcess:
     logger.info("fab_package: " + " ".join(cmd))
     return subprocess.run(
-        cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+        creationflags=windows_no_console_flags(),
     )
 
 
@@ -393,14 +414,31 @@ def build_cpl(
     rules: List[Tuple[re.Pattern, float]],
     overrides: Dict[str, float],
     easyeda: Optional[Dict[str, str]] = None,
+    lcsc_by_ref: Optional[Dict[str, str]] = None,
+    lcsc_overrides: Optional[Dict[str, float]] = None,
+    known: Optional[Dict[str, Tuple[str, float, str]]] = None,
+    polarity: Optional[Dict[str, float]] = None,
 ) -> Tuple[List[List[str]], List[Dict[str, Any]], List[str]]:
     """CPL rows for *placed* refs, the corrections applied, and refs absent from pos.
 
-    *easyeda*: ``{ref: why}`` of footprints that came from EasyEDA/LCSC. Their zero
-    orientation already is JLC's, so the table is not applied (an override still is).
+    The correction of a ref, first that applies (``rule`` in the corrections list):
+
+    1. *overrides* ``{ref: deg}`` (``"override"``);
+    2. *lcsc_overrides* ``{LCSC: deg}``, the project's per-part table, for the ref's LCSC
+       number in *lcsc_by_ref* (``"lcsc C123"``);
+    3. *easyeda*: ``{ref: why}`` of footprints that came from EasyEDA/LCSC. Their zero
+       orientation already is JLC's: no correction;
+    4. *known* ``{LCSC: (footprint regex, deg, note)}`` (``KNOWN_LCSC_ROTATIONS``) when the
+       footprint matches (``"known C123"``);
+    5. *polarity* ``{ref: deg}`` derived from EasyEDA symbol pin names (``"easyeda polarity"``);
+    6. the footprint-name table *rules*.
     """
     wanted = set(placed)
     easyeda = easyeda or {}
+    lcsc_by_ref = lcsc_by_ref or {}
+    lcsc_overrides = {k.upper(): v for k, v in (lcsc_overrides or {}).items()}
+    known = known or {}
+    polarity = polarity or {}
     rows: List[List[str]] = []
     corrections: List[Dict[str, Any]] = []
     seen = set()
@@ -414,10 +452,18 @@ def build_cpl(
         package = row.get("Package", "")
         delta = 0.0
         source = None
+        lcsc = (lcsc_by_ref.get(ref) or "").strip().upper()
+        hit = known.get(lcsc)
         if ref in overrides:
             delta, source = float(overrides[ref]), "override"
+        elif lcsc and lcsc in lcsc_overrides:
+            delta, source = float(lcsc_overrides[lcsc]), f"lcsc {lcsc}"
         elif ref in easyeda:
             delta, source = 0.0, None
+        elif hit and re.search(hit[0], package):
+            delta, source = float(hit[1]), f"known {lcsc}"
+        elif ref in polarity:
+            delta, source = float(polarity[ref]), "easyeda polarity"
         else:
             for rx, deg in rules:
                 if rx.search(package):
@@ -456,15 +502,24 @@ def rotation_verify_list(
     placed: List[str],
     pos_csv: str,
     board_fps: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> List[Dict[str, str]]:
+    corrections: Optional[List[Dict[str, Any]]] = None,
+    suggestions: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
     """Assembled parts whose orientation should be checked in JLC's placement preview.
 
     Every QFN/DFN/SON/BGA/QFP/LGA package, and every polarised two-pin part:
     diodes and LEDs (``D``/``LED`` refs or footprints), polarised capacitors
-    (CP_/tantalum/electrolytic footprints) and marked (non-chip) inductors.
+    (CP_/tantalum/electrolytic footprints) and marked (non-chip) inductors. Also every
+    part the footprint-name table turned (*corrections* whose rule is a table pattern):
+    the right correction depends on the LCSC part (MCP_ISSUES #9: three SOT-23-6 parts
+    on one board needed 0, 0 and +180). A listed part carries the correction applied
+    (``applied``: degrees and rule) and, from *suggestions*, an EasyEDA polarity hint
+    (``suggest``, ``why``).
     """
     wanted = set(placed)
     board_fps = board_fps or {}
+    suggestions = suggestions or {}
+    applied = {c["ref"]: c for c in corrections or []}
     out = []
     for row in csv.DictReader(io.StringIO(pos_csv)):
         ref = row.get("Ref", "")
@@ -485,10 +540,101 @@ def rotation_verify_list(
                 reason = "polarised 2-pin capacitor: check the polarity mark"
             elif prefix == "L" and two_pin and not _CHIP_L.match(package):
                 reason = "marked inductor: check the dot/start mark"
+        corr = applied.get(ref)
+        if reason is None and corr and _is_table_rule(corr.get("rule")):
+            reason = "rotation from the footprint-name table: JLC's model differs per part"
         if reason:
-            out.append({"ref": ref, "package": package, "reason": reason})
+            item: Dict[str, Any] = {"ref": ref, "package": package, "reason": reason}
+            if corr:
+                item["applied"] = {
+                    "degrees": round((corr["jlc"] - corr["kicad"]) % 360, 3),
+                    "rule": corr.get("rule"),
+                }
+            if ref in suggestions:
+                item.update(suggestions[ref])
+            out.append(item)
     out.sort(key=lambda r: _sort_key(r["ref"]))
     return out
+
+
+def _is_table_rule(rule: Any) -> bool:
+    """A correction rule that is a footprint-name pattern (not a per-ref/per-part one)."""
+    return isinstance(rule, str) and not (
+        rule == "override" or rule.startswith(("lcsc ", "known ", "easyeda "))
+    )
+
+
+#: EasyEDA symbol pin names of a diode's cathode / a polarised capacitor's + pin.
+_CATHODE_NAMES = {"K", "C", "KA", "CATHODE", "KATHODE", "-", "NEG"}
+_PLUS_NAMES = {"+", "POS", "PLUS", "A+", "ANODE+"}
+_DIODE_FP = re.compile(r"^(D_|LED|SOD-|SMA|SMB|SMC|DO-2|MiniMELF|MELF)", re.I)
+_POLAR_CAP_FP = re.compile(r"^(CP_|C_Elec|.*Tantal|.*Polar)", re.I)
+
+
+def easyeda_polarity(
+    placed: List[str],
+    pos_csv: str,
+    lcsc_by_ref: Dict[str, str],
+    easyeda: Optional[Dict[str, str]] = None,
+    load: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """``{ref: {suggest: 180, why}}`` for polarised 2-pin parts whose JLC model is likely
+    turned 180 deg against KiCad's footprint (MCP_ISSUES #9/#10).
+
+    KiCad's diode/LED footprints put the cathode on pad 1, its polarised capacitors the
+    + terminal. When the part's EasyEDA symbol (from the local EasyEDA cache only, never
+    the network) numbers that pin 2, JLC's model (EasyEDA's land pattern) has pin 1 at the
+    other end: C7420330 (B5819W) and C19077412 needed +180 in the CD_Mainboard preview.
+    Footprints imported from EasyEDA are skipped (already in JLC orientation).
+    """
+    from commands.easyeda_symbol import symbol_pin_names
+
+    load = load or _cached_easyeda
+    easyeda = easyeda or {}
+    wanted = set(placed)
+    out: Dict[str, Dict[str, Any]] = {}
+    for row in csv.DictReader(io.StringIO(pos_csv)):
+        ref = row.get("Ref", "")
+        lcsc = (lcsc_by_ref.get(ref) or "").strip().upper()
+        if ref not in wanted or ref in easyeda or not lcsc:
+            continue
+        package = row.get("Package", "")
+        if _DIODE_FP.match(package):
+            role, names = "cathode", _CATHODE_NAMES
+        elif _POLAR_CAP_FP.match(package):
+            role, names = "+ pin", _PLUS_NAMES
+        else:
+            continue
+        result = load(lcsc)
+        if not result:
+            continue
+        try:
+            pins = symbol_pin_names(result)
+        except Exception:  # pragma: no cover - a malformed cache entry is skipped
+            continue
+        if len(pins) != 2:
+            continue
+        numbers = [n for n, name in pins.items() if str(name).strip().upper() in names]
+        if numbers == ["2"]:
+            out[ref] = {
+                "suggest": 180.0,
+                "why": (
+                    f"the EasyEDA symbol of {lcsc} numbers the {role} pin 2; KiCad's {package} "
+                    "has it on pad 1, so JLC's model is likely turned 180 deg"
+                ),
+            }
+    return out
+
+
+def _cached_easyeda(lcsc: str) -> Optional[Dict[str, Any]]:
+    """A part's EasyEDA answer from the local cache, or None (no network)."""
+    from commands import easyeda_import as ee
+
+    path = ee.cache_dir() / f"{lcsc}.json"
+    try:
+        return ee.validate_payload(json.loads(path.read_text(encoding="utf-8")), lcsc)
+    except (OSError, ValueError, ee.EasyEdaError):
+        return None
 
 
 def easyeda_refs(board_fps: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
@@ -585,6 +731,8 @@ def accept_violation(
 
 #: Key of the per-project persisted fab settings in ``<project>.kicad_mcp.json``.
 SETTINGS_ROTATION_KEY = "jlcRotationOverrides"
+#: The project's per-LCSC-part rotation table (``options.lcscRotationOverrides``, #9).
+SETTINGS_LCSC_ROTATION_KEY = "jlcLcscRotationOverrides"
 SETTINGS_FAB_KEY = "fabPackage"
 _PERSISTED_FAB_OPTIONS = ("expectedUnconnected", "crossBoardNets", "parityIgnorePrefixes")
 
@@ -629,6 +777,10 @@ def merged_settings(
                     break
                 changed |= overrides.get(str(k)) != val
                 overrides[str(k)] = val
+    lcsc_overrides, lcsc_changed = _merge_degrees(
+        stored.get(SETTINGS_LCSC_ROTATION_KEY), opts.get("lcscRotationOverrides"), errors, True
+    )
+    changed |= lcsc_changed
     fab_stored = (
         stored.get(SETTINGS_FAB_KEY) if isinstance(stored.get(SETTINGS_FAB_KEY), dict) else {}
     )
@@ -642,13 +794,52 @@ def merged_settings(
     if persist and changed and not errors:
         data = mcp_project_settings.load(str(board))
         data[SETTINGS_ROTATION_KEY] = {k: overrides[k] for k in sorted(overrides, key=_sort_key)}
+        if lcsc_overrides or SETTINGS_LCSC_ROTATION_KEY in data:
+            data[SETTINGS_LCSC_ROTATION_KEY] = {
+                k: lcsc_overrides[k] for k in sorted(lcsc_overrides, key=_sort_key)
+            }
         if fab_opts:
             data[SETTINGS_FAB_KEY] = fab_opts
         try:
             written = mcp_project_settings.save(str(board), data)
         except OSError as exc:
             errors.append(f"could not save project settings: {exc}")
+    if lcsc_overrides:
+        fab_opts = dict(fab_opts, lcscRotationOverrides=lcsc_overrides)
     return overrides, fab_opts, written, errors
+
+
+def _merge_degrees(
+    stored: Any, given: Any, errors: List[str], upper: bool = False
+) -> Tuple[Dict[str, float], bool]:
+    """Stored ``{key: degrees}`` merged with *given* (a ``null`` value removes a key);
+    (merged, changed). Keys upper-cased with *upper* (LCSC numbers)."""
+    out: Dict[str, float] = {}
+    if isinstance(stored, dict):
+        for k, v in stored.items():
+            try:
+                out[str(k).upper() if upper else str(k)] = float(v)
+            except (TypeError, ValueError):
+                continue
+    changed = False
+    if given is None:
+        return out, False
+    if not isinstance(given, dict):
+        errors.append("lcscRotationOverrides must be {LCSC: degrees}")
+        return out, False
+    for k, v in given.items():
+        key = str(k).strip().upper() if upper else str(k)
+        if v is None:
+            changed |= out.pop(key, None) is not None
+            continue
+        try:
+            val = float(v)
+        except (TypeError, ValueError):
+            errors.append("lcscRotationOverrides must be {LCSC: degrees}")
+            break
+        changed |= out.get(key) != val
+        out[key] = val
+    return out, changed
 
 
 # --------------------------------------------------------------------------- #
@@ -843,8 +1034,14 @@ def write_assembly_files(
     overrides: Dict[str, float],
     out: Path,
     stem: str,
+    lcsc_overrides: Optional[Dict[str, float]] = None,
+    known: Optional[Dict[str, Tuple[str, float, str]]] = None,
+    polarity_mode: str = "suggest",
 ) -> Dict[str, Any]:
-    """Plan assembly and write the BOM, CPL and hand-solder CSVs; returns plan + warnings."""
+    """Plan assembly and write the BOM, CPL and hand-solder CSVs; returns plan + warnings.
+
+    *lcsc_overrides* / *known* / *polarity_mode* ('suggest' | 'apply' | 'off'): the
+    per-LCSC-part corrections of ``build_cpl`` (MCP_ISSUES #9)."""
     from commands.jlc_sourcing import conflict_message
 
     plan = plan_assembly(parts, hand, excluded)
@@ -854,8 +1051,22 @@ def write_assembly_files(
     write_csv(bom_path, ["Comment", "Designator", "Footprint", "LCSC Part #"], bom_rows(plan))
     files["bom"] = str(bom_path)
     easyeda = easyeda_refs({r: board_fps[r] for r in plan["placed"] if r in board_fps})
+    lcsc_by_ref = {p["ref"]: p["lcsc"] for p in parts if p.get("lcsc")}
+    suggestions: Dict[str, Dict[str, Any]] = {}
+    if polarity_mode != "off":
+        suggestions = easyeda_polarity(plan["placed"], pos_csv, lcsc_by_ref, easyeda)
     cpl_rows, corrections, missing_pos = build_cpl(
-        pos_csv, plan["placed"], rules, overrides, easyeda
+        pos_csv,
+        plan["placed"],
+        rules,
+        overrides,
+        easyeda,
+        lcsc_by_ref=lcsc_by_ref,
+        lcsc_overrides=lcsc_overrides,
+        known=known,
+        polarity=(
+            {r: s["suggest"] for r, s in suggestions.items()} if polarity_mode == "apply" else None
+        ),
     )
     cpl_path = out / f"{stem}_CPL_JLCPCB.csv"
     write_csv(cpl_path, ["Designator", "Mid X", "Mid Y", "Layer", "Rotation"], cpl_rows)
@@ -902,19 +1113,37 @@ def write_assembly_files(
             f"{len(corrections)} CPL rotation(s) were corrected for JLC "
             "(see rotationCorrections); check the placement preview before ordering."
         )
-    verify = rotation_verify_list(plan["placed"], pos_csv, board_fps)
+    verify = rotation_verify_list(
+        plan["placed"],
+        pos_csv,
+        board_fps,
+        corrections,
+        suggestions if polarity_mode == "suggest" else None,
+    )
+    if suggestions and polarity_mode == "suggest":
+        warnings.append(
+            f"{len(suggestions)} polarised part(s) look turned 180 deg in JLC's model by their "
+            "EasyEDA symbol pin numbers (rotationVerify[].suggest): "
+            + ", ".join(sorted(suggestions, key=_sort_key)[:15])
+            + ". options.easyedaPolarity:'apply' applies them, or set "
+            "options.lcscRotationOverrides {LCSC: 180} once checked in the preview."
+        )
     if verify:
         multi = [v["ref"] for v in verify if v["reason"].startswith("multi")]
-        polar = [v["ref"] for v in verify if not v["reason"].startswith("multi")]
+        table = [v["ref"] for v in verify if v["reason"].startswith("rotation from")]
+        polar = [v["ref"] for v in verify if v["ref"] not in set(multi) | set(table)]
         bits = []
         if multi:
             bits.append(f"QFN/DFN/BGA/QFP/LGA: {', '.join(multi[:15])}")
         if polar:
             bits.append(f"polarised 2-pin: {', '.join(polar[:15])}")
+        if table:
+            bits.append(f"turned by the footprint table: {', '.join(table[:15])}")
         warnings.append(
             f"Verify in JLC's placement preview ({len(verify)} part(s), see rotationVerify): "
             + "; ".join(bits)
-            + ". Fix any wrong one with options.rotationOverrides {ref: degrees} (saved for "
+            + ". Fix any wrong one with options.rotationOverrides {ref: degrees} or, for every "
+            "use of a part, options.lcscRotationOverrides {LCSC: degrees} (both saved for "
             "the next run)."
         )
     if easyeda:
@@ -1019,12 +1248,21 @@ def via_in_pad_check(board: Path) -> Dict[str, Any]:
     from utils import via_in_pad
 
     try:
-        res = via_in_pad.summary(via_in_pad.scan_board_file(str(board)))
+        scan = via_in_pad.scan_board_file(str(board))
+        res = via_in_pad.summary(scan)
     except Exception as exc:  # pcbnew unavailable or the board unreadable: report, go on
         return {"error": f"via-in-pad check skipped: {exc}"}
     text = via_in_pad.warning_text(res)
     if text:
         res["warning"] = text
+    # Wishlist "fab-options note": the leftovers and what filling them costs (POFV).
+    option = via_in_pad.fab_option(res, scan.get("copperLayers"), scan.get("hits") or [])
+    if option:
+        res["fabOption"] = option
+        res["warning"] = (text or "") + (
+            f" Fab option for the {option['vias']} same-net leftover(s): {option['option']}. "
+            + option["cost"]
+        )
     return res
 
 
@@ -1076,6 +1314,9 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
     )
     if errors:
         return {"success": False, "message": "; ".join(errors)}
+    polarity_mode = str(opts.get("easyedaPolarity") or "suggest").lower()
+    if polarity_mode not in ("suggest", "apply", "off"):
+        return {"success": False, "message": "easyedaPolarity must be suggest, apply or off"}
     hand = _refs(opts.get("handSolder"))
     excluded = _refs(opts.get("excludeFromAssembly"))
     make_zip = bool(opts.get("zip", True))
@@ -1196,7 +1437,18 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
         else:
             parts = parse_netlist_parts(export_netlist_xml(cli, root_sch, timeout))
             asm = write_assembly_files(
-                parts, pos_csv, board_fps, hand, excluded, rules, overrides, out, stem
+                parts,
+                pos_csv,
+                board_fps,
+                hand,
+                excluded,
+                rules,
+                overrides,
+                out,
+                stem,
+                lcsc_overrides=fab_opts.get("lcscRotationOverrides"),
+                known={} if opts.get("rotationTable") == "none" else KNOWN_LCSC_ROTATIONS,
+                polarity_mode=polarity_mode,
             )
             plan = asm["plan"]
             corrections, missing_pos = asm["corrections"], asm["missingPos"]
@@ -1288,6 +1540,7 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
         "counts": counts,
         "rotationCorrections": corrections,
         "rotationOverrides": overrides,
+        "lcscRotationOverrides": fab_opts.get("lcscRotationOverrides") or {},
         "rotationVerify": asm.get("verify") or [],
         "easyedaFootprints": asm.get("easyeda") or {},
         "fees": fees,
@@ -1398,6 +1651,8 @@ def compact_fab_reply(result: Dict[str, Any], limit: int = 10) -> Dict[str, Any]
     out["rotationVerify"] = verify[:limit]
     if result.get("rotationOverrides"):
         out["rotationOverrides"] = result["rotationOverrides"]
+    if result.get("lcscRotationOverrides"):
+        out["lcscRotationOverrides"] = result["lcscRotationOverrides"]
     if result.get("settings"):
         out["settings"] = {
             k: (v[:limit] if isinstance(v, list) else v) for k, v in result["settings"].items()

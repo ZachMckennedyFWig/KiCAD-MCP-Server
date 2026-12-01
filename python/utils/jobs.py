@@ -64,6 +64,9 @@ import time
 import uuid
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence
 
+from utils.foreground import busy as foreground_busy
+from utils.subprocess_flags import windows_no_console_flags
+
 logger = logging.getLogger("kicad_interface")
 
 JOB_STATES = ("queued", "running", "succeeded", "failed", "cancelled")
@@ -271,7 +274,8 @@ class JobManager:
                 job.last_progress_at = job.started_at
             state, result, error = "succeeded", None, None
             try:
-                result = fn(ctx)
+                with foreground_busy():  # the symbol warm-up yields while a job runs
+                    result = fn(ctx)
                 if job.cancel_event.is_set():
                     state = "cancelled"
                 elif isinstance(result, dict) and result.get("success") is False:
@@ -477,9 +481,6 @@ def run_process(
     Returns ``{"returncode", "reason": "exited"|"timeout"|"stalled"|"cancelled",
     "elapsed", "tail": [last lines]}``.
     """
-    creationflags = 0
-    if os.name == "nt":
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -491,7 +492,7 @@ def run_process(
         encoding="utf-8",
         errors="replace",
         bufsize=1,
-        creationflags=creationflags,
+        creationflags=windows_no_console_flags(),
     )
     ctx.register_process(proc, soft_stop=bool(stop_file))
     tail: Deque[str] = collections.deque(maxlen=60)

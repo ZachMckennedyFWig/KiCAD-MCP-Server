@@ -139,7 +139,7 @@ Each suggestion: rTop, rBottom, ratio, errorPct, rTotal, vout and worst-case vou
     `Fetch an LCSC part's EasyEDA footprint (the land pattern JLCPCB places against) and write it as a KiCad .kicad_mod into a footprint library, registering the library in the project's fp-lib-table if needed.
 Converts rect/oval/round pads, polygon pads (as KiCad custom pads), SMD top/bottom, plated and non-plated holes, slots, pad rotation, silkscreen/fab/document lines, circles, arcs and polygons, and adds a courtyard. EasyEDA's repeated pad numbers ('1' and '1\`') become one KiCad pad number. Optional STEP 3D model. A package whose EasyEDA origin is far from its pads is re-centred on the pad bounding box (pads, graphics and model together; reply.origin says so). Every footprint gets an 'EasyEDA Footprint' property, so fab_package knows it is already in JLC orientation.
 Pad numbers KiCad symbols can map (default renamePads:true): combined USB-C pads such as 'A1B12' become stacked pads A1 + B12 (same geometry); mounting/shell pads (EasyEDA symbol pin 'EH', pad 0, pads above the package's pin count) become 'MP' ('SH' on a USB-C receptacle). symbol:'Lib:Name' renumbers the pads to that KiCad symbol's pins: by unique pin name, else by number, else by position against KiCad's stock footprint of the part (stockFootprint, the symbol's Footprint, or a footprint named after the part number); unmappable pads or an ambiguous fit refuse the import with the proposed mapping (padMap fixes any pad). reply.pads: {method, mapping, mountPads, unmappedPads, pinsWithoutPad, stockFootprint}.
-Every reply says whether a 3D model was written: model 'written' | 'none' (EasyEDA has no model) | 'failed' (+modelError) | 'notRequested'; a list reply counts them in models{}.
+Every reply says whether a 3D model was written: model 'written' | 'none' (EasyEDA has no model) | 'failed' (+modelError) | 'notRequested'; a list reply counts them in models{}. A written model is placed like EasyEDA does (its offset applies to the STEP's XY bounding-box centre; model3d.recentred) and seated on the board from the STEP geometry (model3d.seat{z, by: pads|body, pinsBelow}; MCP_ISSUES #53).
 API answers are cached (cache/easyeda); requests are rate limited to 6 per minute: further requests WAIT for a free slot (up to maxWaitSeconds each) instead of failing. lcsc may be a list: the parts are imported one after another with that pacing and reported per part ({imported, failed, models, results:[{lcsc, success, footprint, model, message}]}). A 403 pauses requests.
 Footprints come from the JLCEDA/EasyEDA official library; the footprint description names that source. Check the result against the datasheet before ordering.`,
     {
@@ -178,6 +178,18 @@ Footprints come from the JLCEDA/EasyEDA official library; the footprint descript
         .describe("Register the library in fp-lib-table (default true when projectPath is given)"),
       scope: z.enum(["project", "global"]).optional().describe("Library table to register in"),
       courtyardMargin: z.number().optional().describe("Courtyard margin in mm (default 0.25)"),
+      seat: z
+        .boolean()
+        .optional()
+        .describe(
+          "Seat the model on the board by its STEP geometry: terminals on the pads, pins/pegs in holes below the board (default true; false keeps EasyEDA's z offset)",
+        ),
+      recentre: z
+        .boolean()
+        .optional()
+        .describe(
+          "Apply EasyEDA's model offset to the STEP's XY bounding-box centre, as EasyEDA does, not to the STEP origin (default true)",
+        ),
       renamePads: z
         .boolean()
         .optional()
@@ -287,7 +299,7 @@ Same cache, 6-per-minute pacing and list form as import_lcsc_footprint ({importe
 
   server.tool(
     "check_3d_models",
-    `Audit the board's 3D models (read-only; reads the saved board, the loaded one by default). Per footprint: no model, a model path that resolves to a file the way KiCad resolves it (KICAD10_3DMODEL_DIR and older KICADn_3DMODEL_DIR/KISYS3DMOD variables -> KiCad's 3dmodels folder, KIPRJMOD, kicad_common.json path variables, environment variables, project-relative paths; a missing .wrl with a .step of the same name counts), or a model file that is missing / uses an undefined variable. Many KiCad 10 stock footprints reference STEP files the stock library does not ship (e.g. Jack_3.5mm_PJ320D_Horizontal, USB_C_Receptacle_HRO_TYPE-C-31-M-12).
+    `Audit the board's 3D models (read-only; reads the saved board, the loaded one by default). missing[].fix names localize_footprint for a stock footprint whose STEP KiCad does not ship. alignment:true also checks each placed STEP model against the board top and the courtyard (as check_3d_alignment; reply.alignment). Per footprint: no model, a model path that resolves to a file the way KiCad resolves it (KICAD10_3DMODEL_DIR and older KICADn_3DMODEL_DIR/KISYS3DMOD variables -> KiCad's 3dmodels folder, KIPRJMOD, kicad_common.json path variables, environment variables, project-relative paths; a missing .wrl with a .step of the same name counts), or a model file that is missing / uses an undefined variable. Many KiCad 10 stock footprints reference STEP files the stock library does not ship (e.g. Jack_3.5mm_PJ320D_Horizontal, USB_C_Receptacle_HRO_TYPE-C-31-M-12).
 Summary first: {counts{footprints, ok, missing, unresolved, none, hidden}, missing:[{footprint, model, expected?, unresolvedVariables?, count, refs}], noModel:[{footprint, count, refs}]} grouped by model/footprint, first limit groups; detail:'full' adds every footprint.`,
     {
       boardPath: z.string().optional().describe(".kicad_pcb (default: the loaded board)"),
@@ -299,6 +311,22 @@ Summary first: {counts{footprints, ok, missing, unresolved, none, hidden}, missi
         .describe("Include board-only footprints (logos, fiducials; default false)"),
       detail: z.enum(["summary", "full"]).optional().describe("full: list every footprint"),
       limit: z.number().int().min(0).optional().describe("Groups listed per section (default 10)"),
+      alignment: z
+        .boolean()
+        .optional()
+        .describe(
+          "Also check placed STEP models: seat vs the board top, XY bounds vs the courtyard (default false)",
+        ),
+      tolerance: z
+        .number()
+        .min(0)
+        .optional()
+        .describe("alignment: XY overhang beyond the courtyard flagged, mm (default 0.5)"),
+      zTolerance: z
+        .number()
+        .min(0)
+        .optional()
+        .describe("alignment: seat above/below the board top flagged, mm (default 0.25)"),
     },
     async (args: Record<string, unknown>) => {
       const result = await callKicadScript("check_3d_models", args);
@@ -309,6 +337,7 @@ Summary first: {counts{footprints, ok, missing, unresolved, none, hidden}, missi
   server.tool(
     "attach_lcsc_models",
     `Attach EasyEDA's STEP model to footprints by their LCSC number. The model is placed by matching the EasyEDA land pattern's pads to the KiCad footprint's pads BY NUMBER (rotation in 90 deg steps + offset; numbers break symmetric outlines such as a 2x8 header that matches itself rotated 180 deg); a fit worse than tolerance, too few common pad numbers or an ambiguous fit is reported, not guessed.
+The model's XY offset is applied to the STEP's bounding-box centre, as EasyEDA does (recentre; MCP_ISSUES #53: jacks/connectors sat 1.5-5.5 mm off), and its z offset seats it on the board from the STEP geometry: the lowest model point over an SMD pad rests on the board top, pins and pegs in holes go below (seat; EasyEDA's own z left the SATA housing floating 2.9 mm). result.seat{z, by, pinsBelow, zFrom}.
 Library mode (footprintPath: a .kicad_mod or a .pretty folder): downloads the STEP into <library>.3dshapes (or modelDir) and writes the model into each footprint file; the LCSC number comes from the footprint's LCSC property, lcsc (one file) or lcsc {footprintName: 'C123'}. Board mode (boardPath + refs): computes offset/rotate for placed footprints and downloads the STEP into <project>/LCSC.3dshapes, without editing the board (apply with add_component_3d_model). onlyMissing (default true) skips footprints whose model already resolves. EasyEDA requests are cached and paced like import_lcsc_footprint. Check the result in the 3D viewer.
 A part EasyEDA has no 3D model for is skipped (model:'none', counted in counts.noModel and named in the message), not failed. A footprint import_lcsc_footprint wrote whose pads were renumbered (MP/SH, stacked A1/B12, symbol pins) is matched by position when its numbers do not match (match.method 'position').
 Returns {counts{footprints, done, skipped, noModel, failed}, results:[{footprint|ref, lcsc, status, model: written|computed|none|failed, match{matched, theta, residual, method?}, offset, rotate, modelFile, error?}]}.`,
@@ -345,6 +374,18 @@ Returns {counts{footprints, done, skipped, noModel, failed}, results:[{footprint
         .number()
         .optional()
         .describe("Largest pad-centre mismatch accepted, mm (default 0.3)"),
+      seat: z
+        .boolean()
+        .optional()
+        .describe(
+          "Seat the model on the board by its STEP geometry: terminals on the pads, pins/pegs in holes below the board (default true; false keeps EasyEDA's z offset)",
+        ),
+      recentre: z
+        .boolean()
+        .optional()
+        .describe(
+          "Apply EasyEDA's model offset to the STEP's XY bounding-box centre, as EasyEDA does, not to the STEP origin (default true)",
+        ),
       dryRun: z.boolean().optional().describe("Compute the placement only: no download, no write"),
       refresh: z.boolean().optional().describe("Ignore the EasyEDA cache and fetch again"),
       maxWaitSeconds: z
@@ -356,6 +397,95 @@ Returns {counts{footprints, done, skipped, noModel, failed}, results:[{footprint
     },
     async (args: Record<string, unknown>) => {
       const result = await callKicadScript("attach_lcsc_models", args);
+      return formatKicadResult(result);
+    },
+  );
+
+  server.tool(
+    "check_3d_alignment",
+    `Check that placed 3D models sit where the part is (read-only; reads the saved board, the loaded one by default; MCP_ISSUES #53). For each footprint whose model is a STEP file, the model's bounds are computed in KiCad's own model transform (offset, rotation, scale; matches kicad-cli's GLB export) from the STEP's B-rep vertices and arcs, and compared with:
+- the board top (z): the seat is the lowest model point over an SMD pad (terminals rest on their pads), else the lowest point that is not a pin or peg standing in a hole. floats / sinks when it is more than zTolerance above / below the board; z.suggestedOffsetZ is the model z offset that seats it;
+- the courtyard (XY): outsideCourtyard{x-,x+,y-,y+} (footprint frame, mm beyond the courtyard) when the model's XY bounds leave it by more than tolerance; centreOffset hints at an XY offset error.
+VRML-only models, missing files and footprints without a model are listed as unchecked. Summary first: {counts{footprints, ok, misaligned, unchecked, floats, sinks, outsideCourtyard}, misaligned:[{ref, footprint, model, issues, z{seat, by, top, pinsBelow?, bodyBelow?, suggestedOffsetZ?}, outsideCourtyard?, centreOffset?}], unchecked:[{ref, reason}]}; detail:'full' adds every footprint.`,
+    {
+      boardPath: z.string().optional().describe(".kicad_pcb (default: the loaded board)"),
+      projectPath: z.string().optional().describe(".kicad_pro or project directory"),
+      refs: z.array(z.string()).optional().describe("Only these references"),
+      tolerance: z
+        .number()
+        .min(0)
+        .optional()
+        .describe("XY overhang beyond the courtyard flagged, mm (default 0.5)"),
+      zTolerance: z
+        .number()
+        .min(0)
+        .optional()
+        .describe("Seat above/below the board top flagged, mm (default 0.25)"),
+      includeBoardOnly: z
+        .boolean()
+        .optional()
+        .describe("Include board-only footprints (default false)"),
+      detail: z.enum(["summary", "full"]).optional().describe("full: every footprint"),
+      limit: z.number().int().min(0).optional().describe("Items listed (default 10)"),
+    },
+    async (args: Record<string, unknown>) => {
+      const result = await callKicadScript("check_3d_alignment", args);
+      return formatKicadResult(result);
+    },
+  );
+
+  server.tool(
+    "localize_footprint",
+    `Copy a stock footprint into a project library and give it the LCSC part's EasyEDA 3D model, then repoint the design to the copy (wishlist; for footprints whose STEP KiCad 10 does not ship, named in check_3d_models missing[].fix). Steps: copy libId's .kicad_mod into toLibrary (a project nickname or .pretty path; registered in the project's fp-lib-table when new), optionally as newName; attach the EasyEDA STEP with attach_lcsc_models (pad-matched, recentred, seated; replaces the stock model reference); set the lib id and 3D model of every board footprint using libId (the board file is edited and the loaded board reloaded from it; refused while the loaded board has unsaved edits); set the Footprint field of every placed schematic symbol naming libId in every sheet. The LCSC number comes from lcsc, else from a board footprint or schematic symbol that uses libId. dryRun reports the plan.
+Returns {footprint, path, lcsc, lcscFrom, model{status, offset, rotate, seat, recentred}, board{footprints, refs, updated}, schematic{files, symbols, refs, updated}, registration?, warnings?}.`,
+    {
+      libId: z
+        .string()
+        .describe(
+          "Stock footprint 'Library:Name', e.g. 'Package_DFN_QFN:QFN-48-1EP_6x6mm_P0.4mm_EP4.6x4.6mm'",
+        ),
+      toLibrary: z
+        .string()
+        .describe(
+          "Project library nickname (from fp-lib-table, or new: <project>/<name>.pretty) or a .pretty path",
+        ),
+      lcsc: z
+        .string()
+        .optional()
+        .describe("LCSC part number for the 3D model (default: from the design)"),
+      newName: z.string().optional().describe("Name of the copy (default: the stock name)"),
+      projectPath: z.string().optional().describe(".kicad_pro or project directory"),
+      boardPath: z
+        .string()
+        .optional()
+        .describe(".kicad_pcb to repoint (default: the project's / loaded board)"),
+      schematicPath: z
+        .string()
+        .optional()
+        .describe(
+          "A sheet of the project (its folder's sheets are repointed; default the project folder)",
+        ),
+      attachModel: z.boolean().optional().describe("Attach the EasyEDA model (default true)"),
+      updateBoard: z.boolean().optional().describe("Repoint the board footprints (default true)"),
+      updateSchematic: z
+        .boolean()
+        .optional()
+        .describe("Repoint the schematic symbols (default true)"),
+      overwrite: z.boolean().optional().describe("Replace an existing copy of the same name"),
+      register: z
+        .boolean()
+        .optional()
+        .describe("Register a new library in the project fp-lib-table (default true)"),
+      dryRun: z.boolean().optional().describe("Report the plan only"),
+      refresh: z.boolean().optional().describe("Ignore the EasyEDA cache and fetch again"),
+      maxWaitSeconds: z
+        .number()
+        .min(0)
+        .optional()
+        .describe("Longest wait for a free EasyEDA request slot, seconds (default 65)"),
+    },
+    async (args: Record<string, unknown>) => {
+      const result = await callKicadScript("localize_footprint", args);
       return formatKicadResult(result);
     },
   );

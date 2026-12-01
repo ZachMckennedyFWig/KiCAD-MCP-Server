@@ -21,11 +21,20 @@ The dispatcher (``utils/call_options.py``) applies the guard to every call, incl
 ones a ``kicad_execute`` program makes; Code Mode handles its own deferred save
 (``commands/code_mode.py``). The TypeScript server adds the two parameters to the same
 tools (``src/stale-board.ts``; tests/test_stale_board_guard.py keeps the lists equal).
+
+The other direction (MCP_ISSUES #5n): when the board *file* changed on disk since it was
+loaded (KiCad saved it, a script rewrote it, git checked out another version), replies of
+the tools that read or write the board say so (``boardFileChanged`` and a warning,
+``add_disk_change_note``); a ``stat`` per call, the file is hashed only when its mtime or
+size moved.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -206,3 +215,179 @@ def check(
         },
         None,
     )
+
+
+# --------------------------------------------------------------------------- #
+# The board file changed on disk since it was loaded (MCP_ISSUES #5n)
+# --------------------------------------------------------------------------- #
+
+#: Tool categories (``schemas/tool_categories.json``) whose tools read or write the board.
+BOARD_CATEGORIES = frozenset(
+    {
+        "board",
+        "component",
+        "drc",
+        "routing",
+        "board_repair",
+        "inspection",
+        "finishing",
+        "autoroute",
+        "routing_workflows",
+        "placement",
+        "panelization",
+        "export",
+    }
+)
+#: Commands that load, save or report the board's file state themselves.
+_NO_DISK_NOTE = frozenset(
+    {
+        "open_project",
+        "create_project",
+        "open_board",
+        "reload_board",
+        "close_project",
+        "save_project",
+        "save_board",
+        "save_as",
+        "discard_or_reload",
+        "is_dirty",
+        "project_status",
+        "kicad_search",
+    }
+)
+#: Board tools filed under other categories (project, footprint).
+_BOARD_TOOLS_ELSEWHERE = frozenset(
+    {
+        "place_component",
+        "move_component",
+        "batch_move_components",
+        "add_net",
+        "route_trace",
+        "get_board_info",
+        "set_board_size",
+        "add_board_outline",
+        "replace_board_outline",
+        "clear_board_outline",
+        "get_component_geometry",
+        "add_component_3d_model",
+    }
+)
+_NOT_BOARD = re.compile(r"(^|_)(sch|schematic|netlist|bom)(_|$)")
+_CATEGORIES_PATH = Path(__file__).resolve().parent.parent / "schemas" / "tool_categories.json"
+_board_tools: Optional[frozenset] = None
+
+
+def _category_board_tools() -> frozenset:
+    global _board_tools
+    if _board_tools is None:
+        names = set()
+        try:
+            data = json.loads(_CATEGORIES_PATH.read_text(encoding="utf-8"))
+            for cat in data.get("categories") or []:
+                if cat.get("name") in BOARD_CATEGORIES:
+                    names.update(str(t) for t in cat.get("tools") or [])
+        except (OSError, ValueError, AttributeError):
+            pass
+        _board_tools = frozenset(names)
+    return _board_tools
+
+
+def is_board_command(command: str, mutating: Any = ()) -> bool:
+    """Does *command* read or write the loaded board (so a changed board file matters)?"""
+    if command in _NO_DISK_NOTE or _NOT_BOARD.search(command):
+        return False
+    return (
+        command in mutating
+        or command in STALE_GUARDED_COMMANDS
+        or command == "kicad_execute"
+        or command in _BOARD_TOOLS_ELSEWHERE
+        or command in _category_board_tools()
+    )
+
+
+def disk_change(iface: Any) -> Optional[Dict[str, Any]]:
+    """``{boardPath, loadedMtime, diskMtime}`` when the loaded board's file changed on disk
+    since it was loaded (or last saved by this server), else None.
+
+    Cheap: one ``stat``. The file is hashed only when its mtime or size differs from the
+    recorded one, and a content-identical touch just refreshes the record (as the
+    auto-save does). A file whose change was already reported is not hashed again.
+    """
+    if getattr(iface, "session_backend", None) == "ipc":
+        return None
+    expected = getattr(iface, "_board_disk_signature", None)
+    if not expected:
+        return None
+    try:
+        path = iface._current_board_path()
+    except Exception:
+        return None
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    sizes = getattr(iface, "_board_disk_size", None)
+    if st.st_mtime_ns == expected[0]:
+        if sizes is None or sizes[0] != expected:
+            iface._board_disk_size = (expected, st.st_size)  # first look since the record
+            return None
+        if sizes[1] == st.st_size:
+            return None
+    seen = getattr(iface, "_board_disk_change_seen", None)
+    key = (path, st.st_mtime_ns, st.st_size)
+    if seen and seen[0] == key:
+        return seen[1]
+    current = iface._disk_signature(path)
+    if current is None:
+        return None
+    if current[1] == expected[1]:
+        iface._board_disk_signature = current  # touched, same content
+        iface._board_disk_size = (current, st.st_size)
+        return None
+    note = {
+        "boardPath": path,
+        "loadedMtime": _stamp(expected[0]),
+        "diskMtime": _stamp(st.st_mtime_ns),
+    }
+    iface._board_disk_change_seen = (key, note)
+    return note
+
+
+def _stamp(mtime_ns: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime_ns / 1e9))
+
+
+def add_disk_change_note(iface: Any, command: str, result: Any) -> None:
+    """Warn in *result* when the loaded board's file changed on disk (#5n): the reply
+    describes (or the command changed) the board in memory, not the file."""
+    if not isinstance(result, dict) or not is_board_command(
+        command, getattr(iface, "_BOARD_MUTATING_COMMANDS", ())
+    ):
+        return
+    if getattr(iface, "_in_code_mode", False):
+        return  # nested kicad_execute call: the program's own reply carries it
+    auto = result.get("autoSave")
+    if isinstance(auto, dict) and auto.get("diskChangedExternally"):
+        return  # the refused auto-save already says so
+    try:
+        note = disk_change(iface)
+    except Exception:  # pragma: no cover - a stat problem never breaks a reply
+        return
+    if note is None:
+        return
+    result["boardFileChanged"] = note
+    text = (
+        f"The board file changed on disk since it was loaded (file {note['diskMtime']}, "
+        f"loaded {note['loadedMtime']}): this command used the board in memory. "
+        "discard_or_reload (or open_project) loads the file; save_board overwrites it "
+        "with the loaded board."
+    )
+    warnings = result.get("warnings")
+    if isinstance(warnings, list):
+        warnings.append(text)
+    elif warnings:
+        result["warnings"] = [warnings, text]
+    else:
+        result["warnings"] = [text]

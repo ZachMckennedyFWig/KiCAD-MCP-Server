@@ -35,6 +35,11 @@
     stopped it short of the target) or ``skipped`` (already wide, blocked, below
     ``minWidth``, locked, an arc, or near a fine-pitch pad: ``nearFinePitch``).
 
+    ``toClassWidth: true`` switches to the class-width mode of ``commands.widen_class``
+    (MCP_UPGRADE_SPEC 3.1): power-class segments up to their net-class width, then a KiCad
+    DRC run that reverts every segment a new error names, a retry at ``retryFactors``, and
+    the quality keep rule. ``nets`` / ``targetWidth`` are optional there.
+
 Both are dry-runnable and summary-first; they write through the interface's auto-save.
 Both take ``keepIf: "noNewUnconnected"`` (the default unless ``dryRun``; ``"none"`` turns
 it off): the width changes are tried, the zones next to them refilled in memory, and the
@@ -48,6 +53,7 @@ import logging
 import math
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from commands import widen_class
 from commands.cleanup_guards import fine_pitch_guard, keep_if_mode, keep_if_no_new_unconnected
 from utils.board_items import delete_board_item
 from utils.clearance_model import ClearanceModel, own_clearance_mm
@@ -316,9 +322,13 @@ class CopperModel:
         own: float,
         skip: Iterable[str] = (),
         reach: float = 1.0,
+        kind: str = "track",
     ) -> Tuple[float, Optional[str]]:
-        """Largest half-width a straight track a-b may have, and what limits it."""
+        """Largest half-width a straight track a-b may have, and what limits it.
+
+        ``kind="via"`` (a = b: the via's centre) applies via clearances and via keepouts."""
         skip = set(skip)
+        keepout_flag = "noVias" if kind == "via" else "noTracks"
         x0, y0 = min(a[0], b[0]) - reach, min(a[1], b[1]) - reach
         x1, y1 = max(a[0], b[0]) + reach, max(a[1], b[1]) + reach
         best, why = math.inf, None
@@ -328,7 +338,7 @@ class CopperModel:
             if layer not in s.layers:
                 continue
             if s.role == "keepout":
-                if s.meta.get("noTracks"):
+                if s.meta.get(keepout_flag):
                     d = s.segment_distance(a, b)
                     if d < best:
                         best, why = d, "keepout"
@@ -338,7 +348,7 @@ class CopperModel:
             elif s.net and s.net == net:
                 continue
             else:
-                need = self.cm.pair(net, "track", s.net, s.role, layer, own, s.meta.get("own", 0.0))
+                need = self.cm.pair(net, kind, s.net, s.role, layer, own, s.meta.get("own", 0.0))
             d = s.segment_distance(a, b) - need
             if d < best:
                 best = d
@@ -780,10 +790,12 @@ def _covers(m: Dict[str, Any], pc: Dict[str, Any], tol: float = DEFAULT_TOL_MM) 
 
 def widen_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     """See the module docstring. Returns the reply; the caller commits / saves."""
+    if params.get("toClassWidth"):
+        return widen_class.widen_to_class(board, params)
     import pcbnew
 
     if not params.get("nets"):
-        raise ValueError("nets is required (names or globs)")
+        raise ValueError("nets is required (names or globs), or toClassWidth: true")
     nets = _net_filter(board, params) or set()
     try:
         target = float(params["targetWidth"])

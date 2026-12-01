@@ -69,6 +69,7 @@ from commands.finishing_geom import (
     walk_ring_evenly,
     zone_copper_layers,
 )
+from commands.track_cleanup import CopperModel
 from utils.board_items import delete_board_item, detach_board_item
 
 logger = logging.getLogger("kicad_interface")
@@ -1045,6 +1046,10 @@ class FinishingCommands:
             if unknown:
                 raise ParamError("Unknown nets", ", ".join(unknown))
 
+        # drcDelta: a DRC baseline before anything changes ({} when none was needed).
+        drc_baseline = None
+        if params.get("drcDelta") and not dry_run:
+            drc_baseline = self._drc_editor()._drc_baseline(params) or {}
         board.BuildConnectivity()
         conn = board.GetConnectivity()
         groups_before = self._pad_groups(board, conn)
@@ -1086,6 +1091,9 @@ class FinishingCommands:
         def detach(item: Any) -> None:
             removed.append(detach_board_item(board, item))
 
+        corner_kept: List[Dict[str, Any]] = []
+        corner_kept_ids: set = set()
+        copper_model: List[Any] = [None]
         stale: List[Dict[str, Any]] = []
         stale_items: List[Any] = []
         if stale_mode != "ignore":
@@ -1162,12 +1170,25 @@ class FinishingCommands:
                     for v in list(board.GetTracks()):
                         if not is_via(v) or not in_scope(v):
                             continue
+                        if v.m_Uuid.AsString() in corner_kept_ids:
+                            continue
                         plan = self._corner_via_plan(board, conn, v)
                         if plan is None:
                             continue
                         layer, snaps = plan
                         c = v.GetPosition()
                         centre = pcbnew.VECTOR2I(int(c.x), int(c.y))
+                        # MCP_ISSUES #64: the joined tracks must clear other-net copper
+                        # (exact checker, per-pair clearances); otherwise the via stays.
+                        if copper_model[0] is None:
+                            copper_model[0] = CopperModel(board, pcbnew)
+                        clash = self._corner_snap_clash(board, copper_model[0], snaps, (c.x, c.y))
+                        if clash is not None:
+                            corner_kept_ids.add(v.m_Uuid.AsString())
+                            corner_kept.append(
+                                describe(v, "keptCornerVia", reason="clearance", **clash)
+                            )
+                            continue
                         for t, at_start in snaps:
                             ref_pt = t.GetStart() if at_start else t.GetEnd()
                             old = pcbnew.VECTOR2I(int(ref_pt.x), int(ref_pt.y))
@@ -1214,6 +1235,7 @@ class FinishingCommands:
                 1 for a in actions if a["action"] == "removed" and a["type"] == "via"
             ),
             "replacedCornerVias": sum(1 for a in actions if a["action"] == "replacedWithJoint"),
+            "keptCornerVias": len(corner_kept),
             "unresolved": unresolved[:limit],
             "connectivity": {
                 "unconnectedBefore": unconnected_before,
@@ -1223,6 +1245,11 @@ class FinishingCommands:
             "actions": actions[:limit],
             "actionsTruncated": len(actions) > limit,
         }
+        if corner_kept:
+            result["cornerViasKept"] = corner_kept[:limit]
+        if not rolled_back:
+            new_clr = self._clearance_new(board, trimmed, copper_model[0])
+            result["clearanceNew"] = {"count": len(new_clr), "items": new_clr[:limit]}
         if stale_mode != "ignore":
             result["staleFanout"] = {
                 "count": len(stale),
@@ -1255,7 +1282,107 @@ class FinishingCommands:
             delete_board_item(board, item)
         if not actions:
             return result
-        return self._persist(result)
+        result = self._persist(result)
+        if drc_baseline is not None:
+            self._drc_after(result, params, drc_baseline)
+        return result
+
+    # ---- MCP_ISSUES #64: corner-via joints must clear other-net copper ----
+
+    @staticmethod
+    def _moved_segment(t: Any, at_start: bool, to: Tuple[float, float]):
+        """(old a, old b, new a, new b) in mm of a track whose start (or end) moves to
+        ``to`` (nm)."""
+        s, e = t.GetStart(), t.GetEnd()
+        a, b = (to_mm(s.x), to_mm(s.y)), (to_mm(e.x), to_mm(e.y))
+        c = (to_mm(to[0]), to_mm(to[1]))
+        return a, b, (c if at_start else a), (b if at_start else c)
+
+    @staticmethod
+    def _new_clash(board: Any, model: Any, t: Any, old_ab, new_ab) -> Optional[Dict[str, Any]]:
+        """A clearance shortfall of track ``t`` at ``new_ab`` against other-net copper that
+        it did not have at ``old_ab`` (``track_cleanup.CopperModel``: net-class,
+        .kicad_dru and own clearances, holes, board edge), or None."""
+        from utils.clearance_model import own_clearance_mm
+
+        layer = layer_name(board, t.GetLayer())
+        net = t.GetNetname()
+        hw = to_mm(t.GetWidth()) / 2
+        own = own_clearance_mm(t, t.GetLayer())
+        skip = [t.m_Uuid.AsString()]
+        now, why = model.max_half_width(new_ab[0], new_ab[1], layer, net, own, skip=skip)
+        if now >= hw - 1e-4:
+            return None
+        before, _ = model.max_half_width(old_ab[0], old_ab[1], layer, net, own, skip=skip)
+        if now >= before - 1e-4:
+            return None  # not new: the track was already this close
+        a, b = new_ab
+        return {
+            "net": net,
+            "layer": layer,
+            "start": [round(a[0], 3), round(a[1], 3)],
+            "end": [round(b[0], 3), round(b[1], 3)],
+            "against": why,
+            "shortfallMm": round(hw - now, 4),
+        }
+
+    def _corner_snap_clash(
+        self, board: Any, model: Any, snaps: List[Tuple[Any, bool]], centre: Tuple[float, float]
+    ) -> Optional[Dict[str, Any]]:
+        """The first new other-net clash a corner-via joint would create, or None."""
+        for t, at_start in snaps:
+            if is_arc(t):
+                continue  # an arc only snaps when it already ends at the centre
+            a0, b0, a1, b1 = self._moved_segment(t, at_start, centre)
+            clash = self._new_clash(board, model, t, (a0, b0), (a1, b1))
+            if clash is not None:
+                clash.pop("net", None)
+                return clash
+        return None
+
+    def _clearance_new(
+        self, board: Any, trimmed: List[Tuple[Any, bool, Any]], model: Any
+    ) -> List[Dict[str, Any]]:
+        """Tracks this run moved whose final geometry is closer to other-net copper than
+        their clearance allows while the original was not: the DRC-new clearance items
+        the cleanup would leave (empty when every joint passed the check)."""
+        if not trimmed:
+            return []
+        if model is None:
+            model = CopperModel(board, pcbnew)
+        out: List[Dict[str, Any]] = []
+        first: Dict[str, Tuple[Any, bool, Any]] = {}
+        for t, at_start, old in trimmed:
+            first.setdefault(t.m_Uuid.AsString(), (t, at_start, old))
+        for t, at_start, old in first.values():
+            if is_arc(t):
+                continue
+            s, e = t.GetStart(), t.GetEnd()
+            new_ab = ((to_mm(s.x), to_mm(s.y)), (to_mm(e.x), to_mm(e.y)))
+            o = (to_mm(old.x), to_mm(old.y))
+            old_ab = (o, new_ab[1]) if at_start else (new_ab[0], o)
+            clash = self._new_clash(board, model, t, old_ab, new_ab)
+            if clash is not None:
+                out.append(clash)
+        return out
+
+    def _drc_editor(self) -> Any:
+        from commands.board_edit import BoardEditCommands
+
+        drc = getattr(getattr(self.interface, "design_rule_commands", None), "run_drc", None)
+        return BoardEditCommands(self.board, run_drc=drc)
+
+    def _drc_after(self, result: Dict[str, Any], params: Dict[str, Any], baseline: Any) -> None:
+        """drcDelta: run KiCad DRC on the saved board and report the new items."""
+        editor = self._drc_editor()
+        if not result.get("saved"):
+            result["drc"] = {"skipped": "the board was not saved, so DRC would check stale copper"}
+            return
+        if not editor.run_drc:
+            result["drc"] = {"skipped": "run_drc is not available"}
+            return
+        drc = editor.run_drc(editor._drc_params(params))
+        result["drc"] = editor._compact_drc(drc, baseline or None)
 
     @staticmethod
     def _undo_cleanup(board: Any, removed: List[Any], trimmed: List[Tuple[Any, bool, Any]]) -> None:

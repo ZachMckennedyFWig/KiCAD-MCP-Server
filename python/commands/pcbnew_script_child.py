@@ -27,6 +27,11 @@ The script runs with these names defined:
 ``refill()``         refill every zone
 ``check(obj, cls)``  raise a clear TypeError when SWIG handed back the wrong type
 
+``board.Remove(item)`` (any container: board, footprint, group) detaches the item but
+leaves it owned by KiCad while the script runs (MCP_ISSUES #31: KiCad's own Remove hands
+it to Python, and the script's later lookups then return bare SwigPyObjects); the result
+counts these in ``removeRedirected``. ``board.Delete(item)`` deletes for good.
+
 Set ``result = ...`` (or ``return ...`` at top level) to return a JSON value.
 """
 
@@ -317,6 +322,16 @@ def main(request_path: str) -> int:
 
     stdout, stderr = io.StringIO(), io.StringIO()
     t1 = time.time()
+    # board.Remove() would hand items to Python and break SWIG typing for the rest of the
+    # script (MCP_ISSUES #31): while the script runs it detaches with ownership left in
+    # KiCad (utils/swig_remove_guard.py, from the server's python/ dir on sys.path).
+    guard = None
+    try:
+        from utils.swig_remove_guard import RemoveGuard
+
+        guard = RemoveGuard().install()
+    except Exception:
+        guard = None
     try:
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             exec(compiled, namespace)
@@ -326,6 +341,11 @@ def main(request_path: str) -> int:
     except BaseException as exc:  # noqa: BLE001 - report everything, incl. SystemExit
         result["error"] = f"{type(exc).__name__}: {exc}"
         result["traceback"] = _truncate(traceback.format_exc())
+    finally:
+        if guard is not None:
+            guard.uninstall()
+            if guard.count:
+                result["removeRedirected"] = guard.count
     result["stdout"] = _truncate(stdout.getvalue())
     result["stderr"] = _truncate(stderr.getvalue())
     result["timing"] = {"loadSec": round(load_s, 3), "runSec": round(time.time() - t1, 3)}

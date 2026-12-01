@@ -358,8 +358,10 @@ def test_place_supporting_parts_serves_vcc_not_strap(pcbnew, tmp_path):
     assert [(p["ref"], p["pin"], p.get("pinName")) for p in res["placed"]] == [("C1", "8", "VCC")]
     over = r["place_supporting_parts"]({"ic": "U1", "refs": ["C1"], "pin": "1", "dryRun": True})
     assert over["success"] and over["placed"][0]["pin"] == "1"
+    # MCP_ISSUES #65: a part that cannot be anchored is skipped, not the whole call.
     bad = r["place_supporting_parts"]({"ic": "U1", "refs": ["C1"], "pin": "4"})
-    assert not bad["success"] and "GND" in bad["message"]
+    assert bad["success"] and not bad["placed"]
+    assert bad["skipped"][0]["ref"] == "C1" and "GND" in bad["skipped"][0]["reason"]
 
 
 def test_place_supporting_parts_list_skips_another_ics_cap(pcbnew, tmp_path):

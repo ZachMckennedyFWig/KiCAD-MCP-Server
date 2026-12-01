@@ -22,6 +22,7 @@ from utils.kicad_dru import (
     resolve_dru_path,
     rule_name_for_layer,
 )
+from utils.subprocess_flags import windows_no_console_flags
 
 logger = logging.getLogger("kicad_interface")
 
@@ -826,6 +827,7 @@ class DesignRuleCommands:
                     text=True,
                     timeout=timeout_sec,
                     stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
 
                 if result.returncode != 0:
@@ -911,6 +913,7 @@ class DesignRuleCommands:
                         capture_output=True,
                         timeout=timeout_sec,
                         stdin=subprocess.DEVNULL,
+                        creationflags=windows_no_console_flags(),
                     )
 
                 normalized = [
@@ -1154,6 +1157,16 @@ class DesignRuleCommands:
             list_pairs = self.SUMMARY_PAIRS if summary_view else 0
         view, _ = check_summary.filter_violations(normalized, check_opts)
         unconnected = [v for v in view if drc_summary.is_unconnected(v)]
+        the_board = self.board if board == "loaded" else board
+        is_cross = self._cross_board_test(the_board)
+        if is_cross is not None:
+            # MCP_ISSUES #70: the cable gaps of a panel are not real opens (whole report)
+            all_unc = [v for v in normalized if drc_summary.is_unconnected(v)]
+            n_cross = sum(1 for v in all_unc if is_cross(v))
+            summary = response.get("summary")
+            if isinstance(summary, dict):
+                summary["realOpens"] = len(all_unc) - n_cross
+                summary["crossesBoards"] = n_cross
         if group:
             ctx = None
             if unconnected:
@@ -1170,12 +1183,16 @@ class DesignRuleCommands:
                 opts["pourBridgeMm"],
                 list_pairs,
                 top_nets=self.SUMMARY_TOP_NETS if summary_view else None,
+                is_cross=is_cross,
             )
             u = response["unconnected"]
             if u["total"]:
+                n_cross = u["crossesBoards"]["count"]
                 response["message"] += (
                     f"; {u['total']} unconnected in view ({u['real']['count']} real, "
-                    f"{u['pourDependent']['count']} pour-dependent)"
+                    f"{u['pourDependent']['count']} pour-dependent"
+                    + (f", {n_cross} between board outlines (by design)" if n_cross else "")
+                    + ")"
                 )
             if ctx is None and unconnected:
                 response["unconnected"]["note"] = (
@@ -1198,6 +1215,9 @@ class DesignRuleCommands:
             "total": legacy.get("total"),
             "by_category": legacy.get("by_category"),
         }
+        for key in ("realOpens", "crossesBoards"):
+            if key in legacy:
+                response["summary"][key] = legacy[key]
         # The delta's lists stay short and compact here; detail "items" lists them all.
         delta = response.get("delta") or {}
         for key in ("new", "resolved"):
@@ -1208,6 +1228,44 @@ class DesignRuleCommands:
                 entries = entries[: self.SUMMARY_DELTA_ITEMS]
                 delta[key + "Truncated"] = True
             delta[key] = [self._compact_delta_entry(v) for v in entries]
+
+    @staticmethod
+    def _cross_board_test(board: Any):
+        """``violation -> bool``: a missing connection between two board outlines (MCP_ISSUES
+        #70; utils.board_outlines), or None when nothing can cross (no board in memory, a
+        single outline and no crossBoardNets setting)."""
+        if board is None:
+            return None
+        try:
+            import pcbnew
+
+            from utils.board_outlines import (
+                OutlineIndex,
+                configured_cross_board_nets,
+                violation_crosses_boards,
+            )
+
+            index = OutlineIndex.for_board(board, pcbnew)
+            configured: List[str] = []
+            if not index.multi:
+                configured, _ = configured_cross_board_nets(board)
+                if not configured:
+                    return None  # one board: nothing crosses
+        except Exception as exc:  # never fail a DRC over this
+            logger.debug(f"cross-board test unavailable: {exc}")
+            return None
+        cache: Dict[int, bool] = {}
+
+        def is_cross(v: Dict[str, Any]) -> bool:
+            key = id(v)
+            if key not in cache:
+                try:
+                    cache[key] = violation_crosses_boards(v, index, board, configured)
+                except Exception:
+                    cache[key] = False
+            return cache[key]
+
+        return is_cross
 
     def _add_via_in_pad(self, response: Dict[str, Any]) -> None:
         """``summary.viaInPad``: vias inside SMD pads of the loaded board (MCP_ISSUES #48).
@@ -1367,6 +1425,7 @@ class DesignRuleCommands:
                     text=True,
                     timeout=30,
                     stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
                 cls._refill_support[kicad_cli] = "--refill-zones" in (h.stdout or "") + (
                     h.stderr or ""
@@ -1504,11 +1563,31 @@ class DesignRuleCommands:
             else:
                 filtered_violations = all_violations
 
-            return {
+            out: Dict[str, Any] = {
                 "success": True,
                 "violations": filtered_violations,
                 "violationsFile": violations_file,  # Include file path for reference
             }
+            # MCP_ISSUES #70 / wishlist: an unconnected item whose ends lie in two board
+            # outlines (a cable net) is flagged crossesBoards and left out of realOpens.
+            is_cross = self._cross_board_test(self.board)
+            unconnected = [
+                v
+                for v in all_violations
+                if v.get("type") == "unconnected_items" or v.get("category") == "unconnected_items"
+            ]
+            if is_cross is not None:
+                n_cross = 0
+                for v in unconnected:
+                    if is_cross(v):
+                        v["crossesBoards"] = True
+                        n_cross += 1
+                out["unconnected"] = {
+                    "total": len(unconnected),
+                    "crossesBoards": n_cross,
+                    "realOpens": len(unconnected) - n_cross,
+                }
+            return out
 
         except Exception as e:
             logger.error(f"Error getting DRC violations: {str(e)}")

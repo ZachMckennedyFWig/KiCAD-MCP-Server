@@ -13,6 +13,7 @@ from commands.board_render import render_board_view, wants_native_render
 from PIL import Image
 from utils.image_output import cap_size, default_canvas, encode_image, reencode_bytes, view_options
 from utils.kicad_cli import kicad_cli_not_found_message, resolve_kicad_cli
+from utils.subprocess_flags import windows_no_console_flags
 
 logger = logging.getLogger("kicad_interface")
 
@@ -60,6 +61,7 @@ def _svg_to_png(svg_path: str, width: int, height: int) -> Optional[bytes]:
             capture_output=True,
             timeout=60,
             stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
         if r.returncode == 0 and os.path.exists(out_path):
             with open(out_path, "rb") as f:
@@ -73,6 +75,7 @@ def _svg_to_png(svg_path: str, width: int, height: int) -> Optional[bytes]:
             capture_output=True,
             timeout=60,
             stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
         if r.returncode == 0 and os.path.exists(out_path):
             with open(out_path, "rb") as f:
@@ -242,7 +245,12 @@ class BoardViewCommands:
 
                 try:
                     result = subprocess.run(
-                        cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        stdin=subprocess.DEVNULL,
+                        creationflags=windows_no_console_flags(),
                     )
                 except subprocess.TimeoutExpired:
                     return {

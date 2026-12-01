@@ -44,6 +44,7 @@ _DESIGN_NAMES = ("fp-lib-table", "sym-lib-table")
 HIERARCHY_WIDE = {
     "apply_property_map",
     "relabel_net",
+    "plan_pin_swaps",
     "annotate_schematic",
     "backannotate_footprints",
     "update_symbol_from_library",

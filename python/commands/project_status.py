@@ -201,11 +201,23 @@ def board_inventory_from_memory(board: Any) -> Dict[str, Any]:
         unrouted = int(conn.GetUnconnectedCount(False))
     except Exception as exc:
         logger.debug(f"project_status: unrouted count unavailable: {exc}")
+    cross = 0
+    if unrouted:
+        # MCP_ISSUES #70: a cable net of a panel keeps one ratsnest gap per extra board
+        try:
+            from utils.board_outlines import cross_board_nets
+
+            cross = sum(
+                max(0, len(ids) - 1) for ids in cross_board_nets(board, configured=False).values()
+            )
+        except Exception as exc:
+            logger.debug(f"project_status: cross-board count unavailable: {exc}")
     return {
         "footprints": len(footprints),
         "refs": refs,
         "boardOnly": board_only,
         "unrouted": unrouted,
+        "crossesBoards": min(cross, unrouted or 0),
         "source": "memory",
     }
 
@@ -332,8 +344,11 @@ def build_project_status(
                     if v.get("category") == "unconnected_items"
                 )
                 last_drc_for_unrouted = n
+        cross = brd_inv.get("crossesBoards") or 0
         if unrouted is not None:
-            unrouted_txt = f"{unrouted} unrouted"
+            unrouted_txt = f"{unrouted} unrouted" + (
+                f" ({cross} between board outlines, by design)" if cross else ""
+            )
         elif last_drc_for_unrouted is not None:
             unrouted_txt = f"{last_drc_for_unrouted} unrouted (as of last DRC)"
         else:
@@ -354,6 +369,8 @@ def build_project_status(
             "boardOnly": len(brd_inv["boardOnly"]),
             "source": brd_inv["source"],
         }
+        if cross:
+            out["board"]["crossesBoards"] = cross
     else:
         lines.append("Board: none found")
 

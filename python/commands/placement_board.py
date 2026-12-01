@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import pcbnew
 from commands import placement_geom as pg
 from utils import poly2d as g
+from utils.board_side import through_pad_boxes
 
 logger = logging.getLogger("kicad_interface")
 
@@ -175,6 +176,14 @@ def part_info(fp: Any, with_shape: bool = True) -> Dict[str, Any]:
             polys = []
         if polys and info["basis"] == "courtyard":
             info["shapes"]["F" if info["side"] == "B" else "B"] = pg.Shape(polys)
+        else:
+            # MCP_ISSUES #63: through-hole pins go through the board, so they are an
+            # obstacle on the other side too (the courtyard itself is not).
+            thru = through_pad_boxes(fp)
+            if thru:
+                info["shapes"]["F" if info["side"] == "B" else "B"] = pg.Shape(
+                    [g.rect_polygon(*b) for b in thru]
+                )
     return info
 
 

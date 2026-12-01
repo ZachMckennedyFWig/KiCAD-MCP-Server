@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.5,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "kicad-astar"
+version = "0.1.0"
+description = "Optional compiled grid A* for the KiCad MCP server"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+[tool.maturin]
+module-name = "kicad_astar"
+features = ["pyo3/extension-module"]

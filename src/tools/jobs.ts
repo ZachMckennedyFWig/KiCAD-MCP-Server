@@ -296,7 +296,7 @@ export function registerJobTools(
 
   server.tool(
     "job_apply",
-    "Write a finished autoroute job's result into the board (replace the .kicad_pcb with the routed and evaluated copy, then reload it). Runs on the main command thread, so it never races another edit. Refuses when the board changed in memory or on disk since the job started, or when the job's importMode=if_better check rejected the result (pass importAnyway:true to override that check only). Background calls (jobId bg-...) need no apply: their changes are already made. Returns {success, boardPath, kicad:{before, after}, decision}.",
+    "Write a finished autoroute job's result into the board (replace the .kicad_pcb with the routed and evaluated copy, then reload it). Runs on the main command thread, so it never races another edit. Refuses when the board changed in memory or on disk since the job started, or when the job's importMode=if_better check rejected the result (pass importAnyway:true to override that check only). For a run_parallel job it writes one job's board (label) into the open board after a snapshot (replace, or merge_routes over the job's applyRegion). For a route_board job it writes the best finished candidate's board after a snapshot (refused if the board changed since the start unless importAnyway). Background calls (jobId bg-...) need no apply: their changes are already made. Returns {success, boardPath, kicad:{before, after}, decision}.",
     {
       jobId: z.string().describe("Job id of a succeeded job"),
       importAnyway: z
@@ -308,6 +308,13 @@ export function registerJobTools(
         .optional()
         .describe(
           "autoroute jobs: merge duplicate/collinear track fragments after writing (default true)",
+        ),
+      label: z
+        .string()
+        .optional()
+        .describe(
+          "run_parallel jobs: the job whose board to apply (default: the run's apply, or the " +
+            "best by rankBy)",
         ),
     },
     async (args: any) => {

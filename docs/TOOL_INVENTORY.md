@@ -5,9 +5,9 @@
      in this file are preserved, so improving the wording here is safe. -->
 
 **Version:** 2.9.0
-**Tools registered on the server:** 347
-**Tools indexed for keyword discovery:** 347 in 30 categories
-**Last updated:** 2026-11-28
+**Tools registered on the server:** 368
+**Tools indexed for keyword discovery:** 368 in 31 categories
+**Last updated:** 2026-12-01
 
 ## How to read this document
 
@@ -53,34 +53,35 @@ _Source: `src/tools/project.ts`_
 
 ---
 
-## Board Management (22 tools)
+## Board Management (23 tools)
 
 _Source: `src/tools/board.ts`_
 
-| Tool                    | Description                                                                                                                         | Discovery |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | --------- |
-| `set_board_size`        | Set PCB dimensions (width, height, unit)                                                                                            | Essential |
-| `set_board_origin`      | Set the auxiliary (drill/place) origin and/or grid origin of a .kicad_pcb.                                                          | `board`   |
-| `get_board_origin`      | Read back the auxiliary (drill/place) origin and grid origin of a .kicad_pcb in mm.                                                 | `board`   |
-| `add_layer`             | Add copper/technical/signal layer                                                                                                   | `board`   |
-| `set_active_layer`      | Change the active working layer                                                                                                     | `board`   |
-| `get_board_info`        | Get board metadata and properties                                                                                                   | Essential |
-| `get_layer_list`        | List all layers on the board                                                                                                        | `board`   |
-| `get_stackup`           | Read the stackup from the saved board file, including a locked thickness.                                                           | `board`   |
-| `set_stackup_layer`     | Set the thickness of one stackup row in the board file, and for a dielectric its material, relative permittivity, and loss tangent. | `board`   |
-| `add_board_outline`     | Add board outline (rectangle, circle, polygon, rounded_rectangle)                                                                   | Essential |
-| `clear_board_outline`   | Delete all Edge.Cuts graphics from the current PCB board.                                                                           | Essential |
-| `replace_board_outline` | Replace the current Edge.Cuts board outline with a rectangle, rounded rectangle, circle or polygon.                                 | Essential |
-| `list_graphics`         | List PCB graphic/drawing items such as gr_line, gr_arc, gr_rect, gr_text and dimensions.                                            | `board`   |
-| `delete_graphic`        | Delete a PCB graphic/drawing item by UUID.                                                                                          | `board`   |
-| `update_graphic`        | Update common properties of a PCB graphic/drawing item by UUID.                                                                     | `board`   |
-| `add_mounting_hole`     | Add mounting hole with optional pad                                                                                                 | `board`   |
-| `add_board_text`        | Add text annotation to board                                                                                                        | `board`   |
-| `add_zone`              | Add copper zone/pour with clearance settings                                                                                        | `board`   |
-| `add_copper_keepout`    | Add a live KiCad rule area that excludes copper zone fill on the selected enabled copper layers.                                    | `board`   |
-| `get_board_extents`     | Get bounding box of board                                                                                                           | `board`   |
-| `get_board_2d_view`     | Render 2D board view (PNG/JPG/SVG)                                                                                                  | `board`   |
-| `import_svg_logo`       | Import SVG file as polygons on silkscreen layer                                                                                     | `board`   |
+| Tool                    | Description                                                                                                                           | Discovery |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `set_board_size`        | Set PCB dimensions (width, height, unit)                                                                                              | Essential |
+| `set_board_origin`      | Set the auxiliary (drill/place) origin and/or grid origin of a .kicad_pcb.                                                            | `board`   |
+| `get_board_origin`      | Read back the auxiliary (drill/place) origin and grid origin of a .kicad_pcb in mm.                                                   | `board`   |
+| `add_layer`             | Add copper/technical/signal layer                                                                                                     | `board`   |
+| `set_active_layer`      | Change the active working layer                                                                                                       | `board`   |
+| `get_board_info`        | Get board metadata and properties                                                                                                     | Essential |
+| `get_layer_list`        | List all layers on the board                                                                                                          | `board`   |
+| `get_stackup`           | Read the stackup from the saved board file, including a locked thickness.                                                             | `board`   |
+| `set_stackup_layer`     | Set the thickness of one stackup row in the board file, and for a dielectric its material, relative permittivity, and loss tangent.   | `board`   |
+| `add_board_outline`     | Add board outline (rectangle, circle, polygon, rounded_rectangle)                                                                     | Essential |
+| `clear_board_outline`   | Delete all Edge.Cuts graphics from the current PCB board.                                                                             | Essential |
+| `replace_board_outline` | Replace the current Edge.Cuts board outline with a rectangle, rounded rectangle, circle or polygon.                                   | Essential |
+| `list_graphics`         | List PCB graphic/drawing items such as gr_line, gr_arc, gr_rect, gr_text and dimensions.                                              | `board`   |
+| `delete_graphic`        | Delete a PCB graphic/drawing item by UUID.                                                                                            | `board`   |
+| `update_graphic`        | Update common properties of a PCB graphic/drawing item by UUID.                                                                       | `board`   |
+| `add_mounting_hole`     | Add mounting hole with optional pad                                                                                                   | `board`   |
+| `add_mounting_holes`    | Place mounting holes at a list of positions as copies of one footprint template, each with fresh UUIDs for the footprint and every... | `board`   |
+| `add_board_text`        | Add text annotation to board                                                                                                          | `board`   |
+| `add_zone`              | Add copper zone/pour with clearance settings                                                                                          | `board`   |
+| `add_copper_keepout`    | Add a live KiCad rule area that excludes copper zone fill on the selected enabled copper layers.                                      | `board`   |
+| `get_board_extents`     | Get bounding box of board                                                                                                             | `board`   |
+| `get_board_2d_view`     | Render 2D board view (PNG/JPG/SVG)                                                                                                    | `board`   |
+| `import_svg_logo`       | Import SVG file as polygons on silkscreen layer                                                                                       | `board`   |
 
 ---
 
@@ -203,7 +204,7 @@ _Source: `src/tools/export.ts`_
 
 ---
 
-## Schematic (51 tools)
+## Schematic (52 tools)
 
 _Source: `src/tools/schematic.ts`_
 
@@ -254,6 +255,7 @@ _Source: `src/tools/schematic.ts`_
 | `get_net_at_point`                    | Get the net name at an XY coordinate                                                                                                                 | `schematic`             |
 | `add_schematic_hierarchical_label`    | Add hierarchical label for multi-sheet connections                                                                                                   | `schematic_hierarchy`   |
 | `list_schematic_texts`                | List all text annotations (with optional filter)                                                                                                     | `schematic`             |
+| `set_schematic_paper`                 | Set a schematic sheet's paper size and orientation (Page Settings in KiCad).                                                                         | `schematic`             |
 | `add_schematic_text`                  | Add free-form text annotation to schematic                                                                                                           | `schematic`             |
 | `list_schematic_rectangles`           | List rectangles drawn on a sheet (corners, stroke, fill, uuid)                                                                                       | `schematic`             |
 | `set_schematic_rectangle`             | Create, edit or delete a rectangle drawn on a sheet                                                                                                  | `schematic`             |
@@ -444,7 +446,7 @@ _Source: `src/tools/freerouting.ts`_
 
 | Tool                | Description                                 | Discovery   |
 | ------------------- | ------------------------------------------- | ----------- |
-| `autoroute`         | 4                                           | `autoroute` |
+| `autoroute`         | 5                                           | `autoroute` |
 | `export_dsn`        | Export Specctra DSN file for manual routing | `autoroute` |
 | `import_ses`        | Import routed SES file back into PCB        | `autoroute` |
 | `check_freerouting` | Check Java and Freerouting JAR availability | `autoroute` |
@@ -553,7 +555,7 @@ _Source: `src/tools/board-query.ts`_
 
 ---
 
-## board-repair.ts (11 tools)
+## board-repair.ts (12 tools)
 
 _Source: `src/tools/board-repair.ts`_
 
@@ -566,6 +568,7 @@ _Source: `src/tools/board-repair.ts`_
 | `merge_routes`            | Copy the routing of a region from a routed copy of this board (e.g.                                                                                   | `board_repair` |
 | `dedupe_tracks`           | Merge the debris a Freerouting import leaves: exact duplicate and overlapping collinear track fragments of one net on one layer (e.g.                 | `board_repair` |
 | `widen_tracks`            | Widen the straight track segments of some nets toward targetWidth wherever clearance allows.                                                          | `board_repair` |
+| `repair_slivers`          | Fix hairline clearance errors a router leaves (MCP_ISSUES #74: e.g.                                                                                   | `board_repair` |
 | `detour_report`           | Read-only: per net, routed copper length (tracks and arcs on every layer) against the minimum spanning tree of its pad centres, worst ratio first,... | `board_repair` |
 | `fix_duplicate_uuids`     | Give a fresh UUID to every item that shares its UUID with another (a footprint cloned with pcbnew FOOTPRINT(src) keeps the source's UUIDs for...      | `board_repair` |
 | `escape_audit`            | Read-only, run before (and between) routing passes: for each power/GND pin of a fine-pitch part, is there still a way out?                            | `board_repair` |
@@ -594,6 +597,20 @@ _Source: `src/tools/code-mode.ts`_
 | --------------- | -------------------------- | ----------- |
 | `kicad_search`  | (no description in source) | `code_mode` |
 | `kicad_execute` | (no description in source) | `code_mode` |
+
+---
+
+## completion.ts (5 tools)
+
+_Source: `src/tools/completion.ts`_
+
+| Tool                    | Description                                                                                                                                           | Discovery           |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `plan_escapes`          | Plan (and commit) escapes for fine-pitch ICs (pad pitch <= maxPitch, e.g.                                                                             | `routing_workflows` |
+| `complete_opens`        | Escape-first completion windows (spec 3.4; Long-running: use async).                                                                                  | `routing_workflows` |
+| `resolve_boxed_pins`    | Joint escapes for boxed pins (spec 3.5; Long-running: use async).                                                                                     | `routing_workflows` |
+| `apply_escape_template` | Copy a proven escape pattern from another layout (spec 3.5, MCP_WISHLIST): for each pin, rips the unlocked copper in the pad box +/-(radius + 0.4)... | `routing_workflows` |
+| `resolve_hotspot`       | Free a boxed pad (MCP_WISHLIST resolve_hotspot): lists the unlocked other-net copper inside the pad's escape cone (120 degrees along its escape...    | `routing_workflows` |
 
 ---
 
@@ -640,7 +657,7 @@ _Source: `src/tools/finishing.ts`_
 
 ---
 
-## gui-driver.ts (11 tools)
+## gui-driver.ts (12 tools)
 
 _Source: `src/tools/gui-driver.ts`_
 
@@ -657,6 +674,7 @@ _Source: `src/tools/gui-driver.ts`_
 | `kicad_gui_tree_atspi`         | Backend B: dump KiCad's accessible widget tree (role + name) from the Linux a11y bus — zero in-KiCad code.                    | `gui-driver` |
 | `kicad_gui_click_atspi`        | Backend B: activate the first accessible node matching `name` (and optional role) via do_action.                              | `gui-driver` |
 | `install_gui_driver`           | Deploy the in-KiCad GUI-driver helper plugin into the user's KiCad plugin tree (opt-in).                                      | `gui-driver` |
+| `uninstall_gui_driver`         | Remove the in-KiCad GUI-driver helper plugin from the user's KiCad plugin tree (the mirror of install_gui_driver).            | `gui-driver` |
 
 ---
 
@@ -673,7 +691,17 @@ _Source: `src/tools/jobs.ts`_
 
 ---
 
-## parts-workflows.ts (8 tools)
+## parallel.ts (1 tools)
+
+_Source: `src/tools/parallel.ts`_
+
+| Tool           | Description                | Discovery |
+| -------------- | -------------------------- | --------- |
+| `run_parallel` | (no description in source) | `jobs`    |
+
+---
+
+## parts-workflows.ts (10 tools)
 
 _Source: `src/tools/parts-workflows.ts`_
 
@@ -685,12 +713,37 @@ _Source: `src/tools/parts-workflows.ts`_
 | `import_lcsc_symbol`    | (no description in source) | `symbol_library` |
 | `check_3d_models`       | (no description in source) | `footprint`      |
 | `attach_lcsc_models`    | (no description in source) | `footprint`      |
+| `check_3d_alignment`    | (no description in source) | `footprint`      |
+| `localize_footprint`    | (no description in source) | `footprint`      |
 | `datasheet_find`        | (no description in source) | `jlcpcb`         |
 | `datasheet_page`        | (no description in source) | `jlcpcb`         |
 
 ---
 
-## routing-workflows.ts (7 tools)
+## power-finishing.ts (4 tools)
+
+_Source: `src/tools/power-finishing.ts`_
+
+| Tool                | Description                                                                                                                                           | Discovery |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `check_current`     | Read-only current-capacity check of power paths.                                                                                                      | `power`   |
+| `add_parallel_vias` | At each layer change on a current path whose via group carries too little (check_current flag 'via'), add vias of the net's class size (net class...  | `power`   |
+| `power_corridors`   | Corridor pours for high-current nets: one zone per net and outer layer, the net's routed centrelines (and vias) buffered to the IPC-2221 width for... | `power`   |
+| `power_finish`      | Power finishing as one keep-if-not-worse step: check_current, add_parallel_vias, power_corridors (replacing old corridors), refill every zone,...     | `power`   |
+
+---
+
+## route-board.ts (1 tools)
+
+_Source: `src/tools/route-board.ts`_
+
+| Tool          | Description                | Discovery   |
+| ------------- | -------------------------- | ----------- |
+| `route_board` | (no description in source) | `autoroute` |
+
+---
+
+## routing-workflows.ts (8 tools)
 
 _Source: `src/tools/routing-workflows.ts`_
 
@@ -702,6 +755,7 @@ _Source: `src/tools/routing-workflows.ts`_
 | `length_match`     | Report the routed length of nets and differential pairs against a target (R5).                                                                         | `routing_workflows` |
 | `tune_length`      | Serpentine (meander) length tuning: replace part of straight track segments of a net with a meander that adds exactly the missing length...            | `routing_workflows` |
 | `route_nets`       | Route a set of nets together with negotiated congestion (PathFinder rip-up and reroute on the A\* grid of route_connection): every net is routed as... | `routing_workflows` |
+| `route_audit`      | Read-only post-route quality audit of the board in memory (unsaved edits included), the numbers a routing step should be judged by besides DRC:...     | `routing_workflows` |
 | `route_diff_pair`  | Route a differential pair as one coupled object between pad pairs (A\*): one centreline is routed with the obstacle inflation widened to the whole...  | `routing_workflows` |
 
 ---
@@ -713,6 +767,18 @@ _Source: `src/tools/schematic-design-file.ts`_
 | Tool                | Description                | Discovery         |
 | ------------------- | -------------------------- | ----------------- |
 | `apply_design_file` | (no description in source) | `schematic_batch` |
+
+---
+
+## stage-placement.ts (3 tools)
+
+_Source: `src/tools/stage-placement.ts`_
+
+| Tool                  | Description                                                                                                                                          | Discovery   |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `place_power_stage`   | Place a switching converter's parts (inductor, input/output/bootstrap/REGN caps, FB parts) around its IC by optimisation (spec 4.1, lab E9:...       | `placement` |
+| `plan_pin_swaps`      | Planar remap of swappable IC pins (spec 4.2, lab E3: U901 LED bus opens 8.2 -> 4.2): an LED driver's CS/SW outputs, a GPIO bank or connector pins... | `placement` |
+| `suggest_orientation` | Read-only: score an IC's rotations by wrap travel (spec 4.2 / methodology A4, lab E2b): for each used signal pin, how far beyond 45 degrees the...   | `placement` |
 
 ---
 
@@ -743,12 +809,12 @@ _Source: `src/tools/worker.ts`_
 | Source file                | Section                                | Tools   |
 | -------------------------- | -------------------------------------- | ------- |
 | `project.ts`               | Project and Board Files                | 13      |
-| `board.ts`                 | Board Management                       | 22      |
+| `board.ts`                 | Board Management                       | 23      |
 | `component.ts`             | Component Management                   | 27      |
 | `routing.ts`               | Routing                                | 20      |
 | `design-rules.ts`          | Design Rules and DRC                   | 9       |
 | `export.ts`                | Export and Fabrication Output          | 27      |
-| `schematic.ts`             | Schematic                              | 51      |
+| `schematic.ts`             | Schematic                              | 52      |
 | `schematic-batch.ts`       | Schematic Batch Operations             | 9       |
 | `schematic-hierarchy.ts`   | Hierarchical Sheets                    | 5       |
 | `variants.ts`              | Assembly Variants                      | 5       |
@@ -769,32 +835,37 @@ _Source: `src/tools/worker.ts`_
 | `board-edit.ts`            | board-edit.ts                          | 14      |
 | `board-placement.ts`       | board-placement.ts                     | 13      |
 | `board-query.ts`           | board-query.ts                         | 4       |
-| `board-repair.ts`          | board-repair.ts                        | 11      |
+| `board-repair.ts`          | board-repair.ts                        | 12      |
 | `board-setup.ts`           | board-setup.ts                         | 4       |
 | `code-mode.ts`             | code-mode.ts                           | 2       |
+| `completion.ts`            | completion.ts                          | 5       |
 | `digikey-api.ts`           | digikey-api.ts                         | 3       |
 | `fab-bom.ts`               | fab-bom.ts                             | 8       |
 | `finishing.ts`             | finishing.ts                           | 5       |
-| `gui-driver.ts`            | gui-driver.ts                          | 11      |
+| `gui-driver.ts`            | gui-driver.ts                          | 12      |
 | `jobs.ts`                  | jobs.ts                                | 4       |
-| `parts-workflows.ts`       | parts-workflows.ts                     | 8       |
-| `routing-workflows.ts`     | routing-workflows.ts                   | 7       |
+| `parallel.ts`              | parallel.ts                            | 1       |
+| `parts-workflows.ts`       | parts-workflows.ts                     | 10      |
+| `power-finishing.ts`       | power-finishing.ts                     | 4       |
+| `route-board.ts`           | route-board.ts                         | 1       |
+| `routing-workflows.ts`     | routing-workflows.ts                   | 8       |
 | `schematic-design-file.ts` | schematic-design-file.ts               | 1       |
+| `stage-placement.ts`       | stage-placement.ts                     | 3       |
 | `toolboxes.ts`             | toolboxes.ts                           | 3       |
 | `worker.ts`                | worker.ts                              | 1       |
-| **Total**                  |                                        | **347** |
+| **Total**                  |                                        | **368** |
 
 ## Summary by discovery category
 
-These are the categories `search_tools` searches. They cover 347 of the 347 registered tools.
+These are the categories `search_tools` searches. They cover 368 of the 368 registered tools.
 
 | Category                   | Tools indexed |
 | -------------------------- | ------------- |
-| `board`                    | 22            |
+| `board`                    | 23            |
 | `component`                | 25            |
 | `export`                   | 28            |
 | `drc`                      | 19            |
-| `schematic`                | 40            |
+| `schematic`                | 41            |
 | `library`                  | 9             |
 | `symbol_library`           | 18            |
 | `symbol_pins`              | 3             |
@@ -802,24 +873,25 @@ These are the categories `search_tools` searches. They cover 347 of the 347 regi
 | `schematic_layout`         | 13            |
 | `schematic_batch`          | 8             |
 | `routing`                  | 21            |
-| `board_repair`             | 11            |
+| `board_repair`             | 12            |
+| `power`                    | 4             |
 | `inspection`               | 4             |
 | `finishing`                | 5             |
-| `autoroute`                | 4             |
-| `routing_workflows`        | 7             |
-| `placement`                | 9             |
+| `autoroute`                | 5             |
+| `routing_workflows`        | 13            |
+| `placement`                | 12            |
 | `panelization`             | 2             |
-| `jobs`                     | 4             |
+| `jobs`                     | 5             |
 | `variants`                 | 5             |
 | `validation`               | 2             |
-| `footprint`                | 8             |
+| `footprint`                | 10            |
 | `import`                   | 2             |
 | `jlcpcb`                   | 13            |
 | `parts-registry`           | 3             |
 | `digikey`                  | 3             |
-| `gui-driver`               | 11            |
+| `gui-driver`               | 12            |
 | `snapshots`                | 5             |
 | `code_mode`                | 2             |
-| **Indexed total**          | **347**       |
+| **Indexed total**          | **368**       |
 | Registered but not indexed | 0             |
-| **Registered total**       | **347**       |
+| **Registered total**       | **368**       |

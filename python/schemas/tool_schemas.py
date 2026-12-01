@@ -42,6 +42,14 @@ PROJECT_TOOLS = [
                     "type": "string",
                     "description": "Optional path to template board file to copy settings from",
                 },
+                "paper": {
+                    "type": "string",
+                    "description": "Schematic paper size (default A4): A5, A4, A3, A2, A1, A0, A, B, C, D, E, USLetter, USLegal, USLedger",
+                },
+                "portrait": {
+                    "type": "boolean",
+                    "description": "Portrait schematic sheet (default: landscape)",
+                },
             },
             "required": ["projectName"],
         },
@@ -1622,12 +1630,12 @@ ROUTING_TOOLS = [
                 "y": {"type": "number", "description": "Y coordinate in millimeters"},
                 "diameter": {
                     "type": "number",
-                    "description": "Via diameter in millimeters",
+                    "description": "Via diameter in millimeters (default: the net class via of the net)",
                     "minimum": 0.1,
                 },
                 "drill": {
                     "type": "number",
-                    "description": "Drill diameter in millimeters",
+                    "description": "Drill diameter in millimeters (default: the net class via drill)",
                     "minimum": 0.1,
                 },
                 "netName": {
@@ -1635,7 +1643,7 @@ ROUTING_TOOLS = [
                     "description": "Net name to assign to this via",
                 },
             },
-            "required": ["x", "y", "diameter", "drill"],
+            "required": ["x", "y"],
         },
     },
     {
@@ -2746,8 +2754,36 @@ SCHEMATIC_TOOLS = [
                     "description": "Path for the new schematic file (.kicad_sch)",
                 },
                 "title": {"type": "string", "description": "Schematic title"},
+                "paper": {
+                    "type": "string",
+                    "description": "Schematic paper size (default A4): A5, A4, A3, A2, A1, A0, A, B, C, D, E, USLetter, USLegal, USLedger",
+                },
+                "portrait": {
+                    "type": "boolean",
+                    "description": "Portrait schematic sheet (default: landscape)",
+                },
             },
             "required": ["filename"],
+        },
+    },
+    {
+        "name": "set_schematic_paper",
+        "title": "Set Schematic Paper Size",
+        "description": "Sets a schematic sheet's paper size and orientation (KiCad Page Settings). New schematics start on A4. Changes no connectivity.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "schematicPath": {"type": "string", "description": "Path to the .kicad_sch file"},
+                "paper": {
+                    "type": "string",
+                    "description": "Paper size, any case: A5, A4, A3, A2, A1, A0, A, B, C, D, E, USLetter, USLegal, USLedger",
+                },
+                "portrait": {
+                    "type": "boolean",
+                    "description": "Portrait orientation (default: landscape)",
+                },
+            },
+            "required": ["schematicPath", "paper"],
         },
     },
     {
@@ -4436,6 +4472,21 @@ GUI_DRIVER_TOOLS = [
             "Opt-in: the connect path no longer installs it as a side effect of a failed connect. "
             "After install, set KICAD_GUI_DRIVER_ENABLE=1 in KiCad's environment and restart "
             "(or Tools > External Plugins > Refresh Plugins) to open the token-gated channel."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "uninstall_gui_driver",
+        "title": "Uninstall the GUI-driver helper",
+        "description": (
+            "Remove the deployed in-KiCad GUI-driver helper plugin from the user's "
+            "KiCad plugin tree (the mirror of install_gui_driver). Deletes the "
+            "3rdparty/plugins/com_github_rossvonfange_kicad-gui-driver directory "
+            "install_gui_driver deployed for every KiCad version found; other "
+            "plugins, and a copy installed through KiCad's plugin manager, are left "
+            "alone. A helper already loaded in a running KiCad keeps "
+            "running until KiCad restarts (or Tools > External Plugins > Refresh "
+            "Plugins). The per-session token file is left in place."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },

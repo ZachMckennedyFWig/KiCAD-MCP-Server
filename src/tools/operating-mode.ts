@@ -118,6 +118,7 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   "decap_coverage",
   "find_free_space",
   "footprint_orientation",
+  "suggest_orientation",
   "list_drc_exclusions",
   "find_panel_tabs",
   // Background jobs and routing reports (never change the design)
@@ -161,12 +162,18 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   "detour_report",
   // Vias inside SMD pads (via_in_pad.py, MCP_ISSUES #48).
   "via_in_pad",
+  // Post-route audit (route_audit_tool.py): DRC runs on a temporary copy.
+  "route_audit",
+  // Current capacity of power paths (power_finishing.py): zones are refilled in memory for
+  // the check and the previous fills put back.
+  "check_current",
   "run_drc",
   // check_standards' addWaiver only appends to the standards profile, never the design.
   "check_standards",
   "list_drc_rules",
   // 3D model audit: reads the saved board and resolves model paths.
   "check_3d_models",
+  "check_3d_alignment",
   // Schematic inspection. run_erc, generate_netlist and the view tools work in
   // temporary directories; validate_* run kicad-cli on a copy.
   // assert_connectivity reads a temp netlist; saveAs only writes its own

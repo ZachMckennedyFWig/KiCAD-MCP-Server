@@ -26,8 +26,12 @@ BOARD_MUTATING = (
 )
 
 
-def routing_workflow_routes(board_provider: Callable[[], Any]) -> Dict[str, Callable]:
-    router = RouterCommands(board_provider=board_provider)
+def routing_workflow_routes(
+    board_provider: Callable[[], Any], iface: Any = None
+) -> Dict[str, Callable]:
+    """``iface`` (the dispatcher) lets route_connection {rerouteWith: 'freerouting'} call
+    checkpoints, fanout_to_planes and autoroute."""
+    router = RouterCommands(board_provider=board_provider, iface=iface)
     fanout = FanoutCommands(board_provider=board_provider)
     jobs = JobCommands()
     tuner = LengthTuner(board_provider=board_provider)

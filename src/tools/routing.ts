@@ -109,16 +109,28 @@ export function registerRoutingTools(server: McpServer, callKicadScript: Functio
   // Add via tool
   server.tool(
     "add_via",
-    "Add a via to the PCB",
+    "Add a through via to the PCB. Its size and drill default to the via of the net's net class " +
+      "(from the project's net classes and patterns), else the board's current via size. " +
+      "Returns {via: {position, size, drill, net, sizedBy}}.",
     {
       position: z
         .object({
           x: z.number(),
           y: z.number(),
-          unit: z.string().optional(),
+          unit: z.string().optional().describe("mm (default), mil or inch"),
         })
         .describe("Via position"),
       net: z.string().describe("Net name"),
+      size: z
+        .number()
+        .positive()
+        .optional()
+        .describe("Via (pad) diameter in mm (default: the net class via diameter)"),
+      drill: z
+        .number()
+        .positive()
+        .optional()
+        .describe("Drill diameter in mm (default: the net class via drill)"),
       viaType: z
         .string()
         .optional()
@@ -746,7 +758,10 @@ export function registerRoutingTools(server: McpServer, callKicadScript: Functio
         .union([z.string(), z.number()])
         .describe("Pad number on the target component (e.g. '15' or 15)"),
       layer: z.string().optional().describe("PCB layer (default: F.Cu)"),
-      width: z.number().optional().describe("Trace width in mm (default: board default)"),
+      width: z
+        .number()
+        .optional()
+        .describe("Trace width in mm (default: board default; 0.25 over IPC)"),
       net: z.string().optional().describe("Net name override (default: auto-detected from pad)"),
     },
     async (args: any) => {

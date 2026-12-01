@@ -168,7 +168,7 @@ export function registerDesignRuleTools(server: McpServer, callKicadScript: Comm
   // ------------------------------------------------------
   server.tool(
     "run_drc",
-    "Run the KiCAD Design Rule Check (DRC) on the saved PCB with kicad-cli, against the project's own .kicad_pro/.kicad_dru (`rules` says which were used). Needs no board in memory: boardPath (or projectPath) names the saved file to check. Warns (duplicateUuids) when items share a UUID, since DRC then names the wrong copy (fix_duplicate_uuids). A zone/pad violation such as starved_thermal is placed at the pad. Includes unconnected items and, on request, schematic-parity issues. Compact by default (detail summary): counts by type/severity, byType {type: {count, severity, message, first:[{at, items}]}}, unconnected {total, byNet, real:{count, byNet}, pourDependent:{count, byNet, reasons}, pairs} and a `delta` (new/resolved) against the previous run on this board. Pour-dependent = a fine-pitch pad of a ground/zone net whose outer-layer pour is missing or unfilled (closes when poured), kept apart from real leftovers. Use `ignore`/`nets`/`refs`/`region` to narrow, detail='full' for everything. The full list is also saved to `violationsFile`. Zones are refilled first by default, as in KiCad's DRC dialog.",
+    "Run the KiCAD Design Rule Check (DRC) on the saved PCB with kicad-cli, against the project's own .kicad_pro/.kicad_dru (`rules` says which were used). Needs no board in memory: boardPath (or projectPath) names the saved file to check. Warns (duplicateUuids) when items share a UUID, since DRC then names the wrong copy (fix_duplicate_uuids). A zone/pad violation such as starved_thermal is placed at the pad. Includes unconnected items and, on request, schematic-parity issues. Compact by default (detail summary): counts by type/severity, byType {type: {count, severity, message, first:[{at, items}]}}, unconnected {total, realOpens, crossesBoards:{count, byNet?}, byNet, real:{count, byNet}, pourDependent:{count, byNet, reasons}, pairs} and a `delta` (new/resolved) against the previous run on this board. crossesBoards = missing connections whose ends lie in two board outlines of a panel (a cable net: open by design), left out of realOpens and of real. Pour-dependent = a fine-pitch pad of a ground/zone net whose outer-layer pour is missing or unfilled (closes when poured), kept apart from real leftovers. Use `ignore`/`nets`/`refs`/`region` to narrow, detail='full' for everything. The full list is also saved to `violationsFile`. Zones are refilled first by default, as in KiCad's DRC dialog.",
     {
       reportPath: z.string().optional().describe("Optional path to save the DRC report"),
       refillZones: z
@@ -454,7 +454,7 @@ One rule is written per pair of classes, plus one per class against all other ne
   // ------------------------------------------------------
   server.tool(
     "get_drc_violations",
-    "Return the list of current DRC violations on the PCB, optionally filtered by severity (error, warning).",
+    "Return the list of current DRC violations on the PCB, optionally filtered by severity (error, warning). Unconnected items whose ends lie in two board outlines of a panel (cable nets) carry crossesBoards: true; unconnected {total, crossesBoards, realOpens} counts them.",
     {
       severity: z
         .enum(["error", "warning", "all"])

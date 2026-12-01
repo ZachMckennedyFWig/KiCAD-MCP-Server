@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from utils import freerouting_install
 from utils.project_netclasses import apply_net_classes_to_board, load_project_net_classes
 from utils.project_settings_guard import preserve_project_settings
+from utils.subprocess_flags import windows_no_console_flags
 
 logger = logging.getLogger("kicad_interface")
 
@@ -84,7 +85,17 @@ def resolve_parallel_attempts(requested: Any = None) -> int:
 
 
 def optimizer_thread_count() -> int:
-    """Freerouting's own default optimizer pool: logical processors minus one."""
+    """Freerouting's own default optimizer pool: logical processors minus one.
+
+    Inside a ``run_parallel`` pool worker, ``KICAD_MCP_WORKER_THREADS`` (the worker's share
+    of the cores) is used instead, so N parallel routes do not each claim every core.
+    """
+    try:
+        share = int(os.environ.get("KICAD_MCP_WORKER_THREADS", ""))
+    except ValueError:
+        share = 0
+    if share > 0:
+        return share
     return max(1, (os.cpu_count() or 2) - 1)
 
 
@@ -811,6 +822,7 @@ def _docker_available() -> bool:
             capture_output=True,
             timeout=10,
             stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
         return proc.returncode == 0
     except Exception:
@@ -826,6 +838,7 @@ def _java_version_ok(java_exe: str, required: int = DEFAULT_REQUIRED_JAVA) -> bo
             text=True,
             timeout=10,
             stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
         output = proc.stderr or proc.stdout
         # Parse version like: openjdk version "17.0.18"
@@ -851,6 +864,26 @@ _KICAD_RULES_IGNORED_RE = re.compile(
 )
 _KICAD_RULES_WARNING_RE = re.compile(r"KiCad design rules: (.+)")
 _KICAD_RULES_WARNINGS_SHOWN = 20
+
+
+def _strip_staged_neck_rules(files: List[str]) -> Tuple[str, List[str]]:
+    """Drop the ``mcp_neckdown_*`` rules from a staged ``.kicad_dru`` copy (the one only
+    Freerouting reads). Returns (its new text, the rules dropped)."""
+    from commands.autoroute_quality import strip_neckdown_rules
+
+    for path in files:
+        if not path.endswith(".kicad_dru"):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", newline="") as fh:
+                text, removed = strip_neckdown_rules(fh.read())
+            if removed:
+                with open(path, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(text)
+            return text, removed
+        except OSError:
+            return "", []
+    return "", []
 
 
 def _stage_kicad_rule_files(board_path: str, staging_dir: str, board_stem: str) -> List[str]:
@@ -1115,7 +1148,8 @@ def extra_router_args(params: Dict[str, Any], board_path: Optional[str]) -> List
     """
     given = set()
     for key in params.get("routerSettings") or {}:
-        given.add(str(key).replace("router.", "", 1))
+        # "autorouter.x" contains "router." too: strip only a leading "router."
+        given.add(str(key)[7:] if str(key).startswith("router.") else str(key))
     args: List[str] = []
     stall = params.get("stopWhenUnroutedStallsFor")
     if stall not in (None, "", 0) and "autorouter.stagnation_pass_limit" not in given:
@@ -1134,6 +1168,58 @@ def extra_router_args(params: Dict[str, Any], board_path: Optional[str]) -> List
         if widths:
             args.append(f"--router.neck_width_um={min(widths) * 1000:.0f}")
     return args
+
+
+def quality_router_args(
+    params: Dict[str, Any], board_path: Optional[str], jar_path: str
+) -> Tuple[List[str], Dict[str, Any], List[str]]:
+    """The routing-quality defaults autoroute passes the fast build (spec 2.1, 2.3).
+
+    ``autorouter.start_necked=false``, ``autorouter.via_in_pad=false`` /
+    ``via_touching_pad=false`` and, from 2.6.1-fast.2, ``neck_width_by_class`` (each class its
+    own neck width; see ``commands.autoroute_quality``). The caller's ``routerSettings`` keys
+    win. Returns (options, ``{setting: value}`` for the reply, notes).
+    """
+    from commands import autoroute_quality as aq
+
+    version = freerouting_install.jar_version(jar_path)
+    given = list((params.get("routerSettings") or {}).keys())
+    notes: List[str] = []
+    neck: Dict[str, int] = {}
+    if board_path:
+        try:
+            from utils.mcp_project_settings import neck_down
+
+            settings = load_project_net_classes(os.path.splitext(board_path)[0] + ".kicad_pro")
+            min_track = None
+            if settings is not None:
+                try:
+                    with open(
+                        os.path.splitext(board_path)[0] + ".kicad_pro", "r", encoding="utf-8"
+                    ) as fh:
+                        rules = json.load(fh).get("board", {}).get("design_settings", {})
+                    min_track = (rules.get("rules") or {}).get("min_track_width")
+                except (OSError, ValueError):
+                    min_track = None
+                neck = aq.neck_widths_by_class(
+                    settings.get("classes") or [], neck_down(board_path), min_track
+                )
+        except Exception as exc:  # a default must never stop the run
+            notes.append(f"per-class neck widths not computed: {exc}")
+    args, applied = aq.router_defaults(version, given, neck)
+    level = aq.fast_level(version)
+    if level and level < 2 and neck and "neck_width_by_class" not in given:
+        notes.append(
+            f"Freerouting {version} has no per-class neck width (neck_width_by_class needs "
+            "2.6.1-fast.2): necking uses one width for every class"
+        )
+    if not level:
+        notes.append(
+            f"Freerouting {version or '(unknown version)'} is not the fast build: the routing "
+            "quality defaults (start_necked off, no vias in SMD pads, per-class neck width) "
+            "were not passed"
+        )
+    return args, applied, notes
 
 
 def nets_in_region(board: Any, polygon_mm: List[Tuple[float, float]], partial: bool) -> List[str]:
@@ -1197,27 +1283,6 @@ def freerouting_violation_summary(result_json: str, limit: int = 10) -> Optional
     }
 
 
-def collapse_pass_only_attempts(
-    jar_path: str, attempts: int, schedule: List[int], passes: int
-) -> Tuple[int, int, Optional[str]]:
-    """With the fast build, best-of-N attempts that differ only in the maximum number of passes
-    are one run: Freerouting is deterministic, a run with a lower pass limit repeats the first
-    passes of a run with a higher one, and the router keeps the best board it has seen. One run
-    with the highest limit gives the best of them, on every core instead of N runs competing for
-    them. Returns (attempts, passes, note)."""
-    if attempts <= 1 or not freerouting_install.is_fast_build(
-        freerouting_install.jar_version(jar_path)
-    ):
-        return attempts, passes, None
-    most = max(int(schedule[i % len(schedule)]) for i in range(attempts)) if schedule else passes
-    note = (
-        f"{attempts} attempts that differ only in max passes were run as one run with {most} "
-        "passes: Freerouting is deterministic and keeps the best board it has seen, so the "
-        "result is the best of those attempts"
-    )
-    return 1, most, note
-
-
 def freerouting_run_env(run_dir: str, name: str = "fr-userdata") -> Dict[str, str]:
     """Environment for one Freerouting process: its own user-data directory.
 
@@ -1244,6 +1309,7 @@ def _build_freerouting_cmd(
     stop_file: Optional[str] = None,
     result_json: Optional[str] = None,
     user_data_dir: Optional[str] = None,
+    threads: Optional[int] = None,
 ) -> List[str]:
     """Build the command to run Freerouting.
 
@@ -1257,13 +1323,17 @@ def _build_freerouting_cmd(
     Freerouting 2.6+ gets the long-form options (``--router.autorouter.max_passes``,
     ``--router.max_threads``), analytics and the API server turned off; older builds the short
     flags (``-mp``, ``-mt``). With the fast build (``-fast`` in its version) the optimizer gives the
-    same result on any thread count, so ``single_thread`` is ignored and every core is used;
+    same result on any thread count, so ``single_thread`` is ignored;
     ``stop_file`` (stop like a timeout, keep the best result) and ``result_json`` (statistics and
     the clearance violation list) are passed. Direct Java runs get ParallelGC, compact object
     headers and the AOT cache (JDK 25+, see ``utils.freerouting_install.jvm_options``).
 
     ``single_thread`` forces one thread on builds other than the fast one: their multi-threaded
     optimiser could produce clearance violations, and best-of-N scores need a valid board.
+
+    ``threads``: the thread count of this run (best-of-N: the thread budget shared out between
+    the attempts running side by side); default :func:`optimizer_thread_count`. A thread count
+    the caller names in ``router_args`` wins.
 
     ``user_data_dir``: in Docker the per-run user-data directory must be passed into the
     container (direct runs set ``FREEROUTING__USER_DATA_PATH`` in the process environment, see
@@ -1286,14 +1356,14 @@ def _build_freerouting_cmd(
         elif not names_threads:
             # Name the count every time: Freerouting otherwise reads the last run's value back
             # from its user settings file.
-            n = optimizer_thread_count()
+            n = threads or optimizer_thread_count()
             extra += [f"--router.max_threads={n}", f"--router.optimizer.max_threads={n}"]
     else:
         extra = ["-mp", str(passes)]
         if single_thread:
             extra += ["-mt", "1"]
         elif not names_threads:
-            n = optimizer_thread_count()
+            n = threads or optimizer_thread_count()
             extra += ["-mt", str(n), f"--router.optimizer.max_threads={n}"]
     if rules_path:
         extra += ["-dr", rules_path]
@@ -1940,19 +2010,19 @@ class FreeroutingCommands:
                 "errorDetails": str(e),
             }
         target_nets = list(params.get("targetNets") or [])
-        pass_schedule = list(params.get("passSchedule") or DEFAULT_PASS_SCHEDULE)
-        if not pass_schedule:
-            pass_schedule = [passes]
 
         # A first run installs the recommended Freerouting build (unless the user manages it).
         if not os.path.isfile(jar_path) and jar_path == DEFAULT_FREEROUTING_JAR:
             freerouting_install.ensure_installed()
-        attempts, collapsed_passes, collapse_note = collapse_pass_only_attempts(
-            jar_path, attempts, pass_schedule, passes
-        )
-        if collapse_note:
-            passes = collapsed_passes
-            pass_schedule = [passes]
+        # Best-of-N runs N real Freerouting processes (#71). The fast build's passes are
+        # deterministic, so its attempts all get maxPasses and differ through their time
+        # limits; older builds cycle the pass schedule (single-threaded, as before).
+        from commands.autoroute_quality import fast_level
+
+        fast = fast_level(freerouting_install.jar_version(jar_path)) > 0
+        pass_schedule = list(params.get("passSchedule") or [])
+        if not pass_schedule:
+            pass_schedule = [passes] if fast else list(DEFAULT_PASS_SCHEDULE)
 
         # Validate Freerouting JAR
         if not os.path.isfile(jar_path):
@@ -2017,8 +2087,6 @@ class FreeroutingCommands:
             if self._nets_left_out is not None and isinstance(staged, dict):
                 staged["netsLeftOut"] = self._nets_left_out
                 staged["netsLeftOutCount"] = len(self._nets_left_out)
-            if collapse_note and isinstance(staged, dict):
-                staged.setdefault("notes", []).append(collapse_note)
             return _mark_dedupe(staged, params)
         finally:
             # Runs on every exit -- success, failure return, or exception --
@@ -2097,6 +2165,7 @@ class FreeroutingCommands:
             return bad(f"importMode must be one of {ap.IMPORT_MODES}")
         try:
             attempts = int(params.get("attempts") or 1)
+            passes_given = (params.get("passes") or params.get("maxPasses")) is not None
             max_passes = int(params.get("passes") or params.get("maxPasses") or 20)
             timeout = float(params.get("timeout") or 300)
             stall = params.get("stallTimeout")
@@ -2152,6 +2221,34 @@ class FreeroutingCommands:
                     "nets that leave it)"
                 )
             nets = in_region
+        rip_nets = params.get("ripUpNets")
+        if rip_nets is not None and (
+            not isinstance(rip_nets, list)
+            or not rip_nets
+            or not all(isinstance(n, str) and n for n in rip_nets)
+        ):
+            return bad("ripUpNets must be a non-empty list of net names or globs")
+        rip_region = None
+        if params.get("ripUpRegion") is not None:
+            try:
+                rip_region = ap.normalize_region(params["ripUpRegion"])
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                return bad(f"ripUpRegion: {exc}")
+        post_import = params.get("postImport") or []
+        if isinstance(post_import, str):
+            post_import = [post_import]
+        if not isinstance(post_import, list) or set(post_import) - set(ap.POST_IMPORT_STEPS):
+            return bad(f"postImport must list steps of {list(ap.POST_IMPORT_STEPS)}")
+        try:
+            repair_seconds = float(params.get("repairSeconds") or 300)
+        except (TypeError, ValueError):
+            return bad("repairSeconds must be a number of seconds")
+        try:
+            keep_boards = int(params.get("keepAttemptBoards") or 0)
+        except (TypeError, ValueError):
+            return bad("keepAttemptBoards must be a non-negative integer")
+        if keep_boards < 0:
+            return bad("keepAttemptBoards must be a non-negative integer")
         signal_layers = list(params.get("signalLayers") or [])
         trace_costs = dict(params.get("layerTraceCosts") or {})
         try:
@@ -2161,20 +2258,45 @@ class FreeroutingCommands:
             )
         except ValueError as exc:
             return bad(f"signalLayers / layerTraceCosts: {exc}")
+        quality_args, quality_applied, quality_notes = quality_router_args(
+            params, board_path, jar_path
+        )
         try:
-            router_args = _router_setting_args(params.get("routerSettings")) + extra_router_args(
-                params, board_path
+            router_args = (
+                _router_setting_args(params.get("routerSettings"))
+                + extra_router_args(params, board_path)
+                + quality_args
             )
         except ValueError as exc:
             return bad(f"routerSettings: {exc}")
-        attempts, collapsed_passes, collapse_note = collapse_pass_only_attempts(
-            jar_path,
-            attempts,
-            list(params.get("passSchedule") or DEFAULT_PASS_SCHEDULE),
-            max_passes,
-        )
-        if collapse_note:
-            max_passes = collapsed_passes
+        # Best-of-N runs N real Freerouting processes side by side, each with its share of
+        # the cores (spec 2.5, #71). Default N: a quarter of the thread budget (at most 4) for
+        # a whole-board run, fewer for a region / net subset.
+        from commands import autoroute_quality as aq
+
+        fast = aq.fast_level(freerouting_install.jar_version(jar_path)) > 0
+        budget = aq.thread_budget()
+        if params.get("attempts") is None:
+            attempts = aq.default_attempts(bool(region or nets), budget)
+        parallel = max(1, min(parallel_attempts, attempts))
+        threads = aq.attempt_threads(budget, parallel) if fast else None
+        schedule = list(params.get("passSchedule") or [])
+        attempt_notes: List[str] = []
+        if not schedule:
+            if (
+                attempts > 1
+                and fast
+                and not passes_given
+                and _router_time_budget(timeout, params.get("jobTimeout"))
+            ):
+                # Passes are deterministic; time-bounded runs are what differ (#71).
+                max_passes = max(max_passes, 1000)
+                attempt_notes.append(
+                    f"{attempts} attempts, each bounded by the time budget (pass limit lifted "
+                    "to 1000): Freerouting's passes are deterministic, the runs differ through "
+                    "their time limits"
+                )
+            schedule = [max_passes] if fast else list(DEFAULT_PASS_SCHEDULE)
         bbox = self.board.GetBoardEdgesBoundingBox()
         board_box = (
             bbox.GetX() / 1e6,
@@ -2214,16 +2336,21 @@ class FreeroutingCommands:
             "evaluate": bool(params.get("evaluate", True)),
             "lockRouted": bool(params.get("lockRouted", False)),
             "kicadRules": params.get("kicadRules", True) is not False,
-            "parallelAttempts": min(parallel_attempts, attempts),
+            "parallelAttempts": parallel,
+            "threadsPerAttempt": threads,
+            "routerDefaults": quality_applied,
+            **({"ripUpNets": rip_nets} if rip_nets else {}),
+            **({"ripUpRegion": "copper touching the region ripped first"} if rip_region else {}),
+            **({"postImport": post_import} if post_import else {}),
+            **({"repairDrc": True} if params.get("repairDrc") else {}),
+            **({"keepAttemptBoards": keep_boards} if keep_boards else {}),
             **(
                 {"region": "routing limited to the region", "regionNets": len(nets or [])}
                 if region
                 else {}
             ),
         }
-        warnings = []
-        if collapse_note:
-            warnings.append(collapse_note)
+        warnings = list(quality_notes)
         if staged["source"] == "disk":
             warnings.append(
                 "The in-memory board could not be serialised; routing used the saved file."
@@ -2245,10 +2372,24 @@ class FreeroutingCommands:
             "copperLayers": copper_layers,
             "forbid": forbid,
             "targetNets": list(params.get("targetNets") or []),
-            "passSchedule": list(params.get("passSchedule") or DEFAULT_PASS_SCHEDULE),
+            "passSchedule": schedule,
             "maxPasses": max_passes,
             "keepArtifacts": bool(params.get("keepArtifacts", False)),
             "warnings": warnings,
+            "notes": attempt_notes,
+            "threadsPerAttempt": threads,
+            # Builds other than the fast one: their multi-threaded optimiser could leave
+            # clearance violations, so best-of-N runs them single-threaded (as before).
+            "singleThread": attempts > 1 and not fast,
+            "ripUpNets": rip_nets,
+            "ripUpRegion": rip_region,
+            "keepPlaneFanout": params.get("keepPlaneFanout", True) is not False,
+            "postImport": post_import,
+            "repairDrc": bool(params.get("repairDrc")),
+            "repairSeconds": repair_seconds,
+            "keepAttemptBoards": keep_boards,
+            "autoSignalLayers": params.get("autoSignalLayers", True) is not False,
+            "viaAtSmd": aq.via_in_pad_allowed(params.get("routerSettings")),
             "options": options,
             **{k: options[k] for k in ("lockExisting", "stripRuleAreas", "attempts")},
             **{k: options[k] for k in ("timeout", "importMode", "evaluate", "lockRouted")},
@@ -2372,10 +2513,59 @@ class FreeroutingCommands:
                 f.write(dsn_text)
             self._nets_left_out = left_out
             logger.info(f"Net selection: {len(left_out)} net(s) left out of the DSN")
+        # The board's custom rules (.kicad_dru) and minimum track width (.kicad_pro) do not
+        # reach the DSN; Freerouting reads the files themselves. kicadRules: false leaves them
+        # out. The copy Freerouting reads has no neck-down rules (they reach it as per-class
+        # neck widths; it applied their minimums everywhere, #56).
+        kicad_rule_files: List[str] = []
+        fr_dru_text, neck_rules = "", []
+        if params.get("kicadRules", True) is not False:
+            kicad_rule_files = _stage_kicad_rule_files(
+                board_path, os.path.dirname(dsn_path), board_stem
+            )
+            fr_dru_text, neck_rules = _strip_staged_neck_rules(kicad_rule_files)
+        # Routing-quality rewrites (spec 2.3, 2.7, 2.9, #74): via_at_smd off, hole clearance,
+        # custom pads, cable nets split per board.
+        from commands import autoroute_quality as aq
+
+        quality: Dict[str, Any] = {}
+        fixups: Dict[str, Any] = {}
+        routing: Dict[str, Any] = {}
+        try:
+            routing = aq.board_routing_info(self.board, board_path)
+            with open(dsn_path, "r", encoding="utf-8", newline="") as fh:
+                dsn_text, quality, fixups = aq.prepare_dsn(
+                    fh.read(),
+                    routing,
+                    via_at_smd_allowed=aq.via_in_pad_allowed(params.get("routerSettings")),
+                    dru_text=fr_dru_text,
+                )
+            with open(dsn_path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(dsn_text)
+        except Exception as e:  # never fail a run over the quality rewrites
+            logger.warning(f"Routing-quality DSN rewrites skipped: {e}")
+            quality = {"error": str(e)}
+        if neck_rules:
+            quality["neckDownRulesNotPassed"] = neck_rules
         restricted_layers: List[str] = []
         rules_path: Optional[str] = None
         signal_layers = list(params.get("signalLayers") or [])
         trace_costs = dict(params.get("layerTraceCosts") or {})
+        layers_report: Dict[str, Any] = {}
+        if not signal_layers and params.get("autoSignalLayers", True) is not False and routing:
+            # 2.2: inner layers mostly covered by pours are planes; keep tracks off them.
+            auto, off = aq.auto_signal_layers(
+                routing.get("copperLayers") or [], routing.get("coverage") or {}
+            )
+            if off:
+                signal_layers = auto
+                layers_report = {
+                    "signalLayers": auto,
+                    "leftOff": off,
+                    "reason": f"inner layers whose pours cover >= "
+                    f"{int(aq.PLANE_COVERAGE * 100)} % of the board (autoSignalLayers: false "
+                    "keeps every layer)",
+                }
         if signal_layers or trace_costs:
             try:
                 # Canonical names (F.Cu) become the board's own names, which the DSN uses.
@@ -2403,22 +2593,23 @@ class FreeroutingCommands:
                 logger.info(f"signalLayers {signal_layers}: nothing to restrict or cost")
         dsn_size = os.path.getsize(dsn_path)
         logger.info(f"DSN exported: {dsn_size} bytes")
-        # The board's custom rules (.kicad_dru) and minimum track width (.kicad_pro) do not
-        # reach the DSN; Freerouting reads the files themselves. kicadRules: false leaves them out.
-        kicad_rule_files: List[str] = []
-        if params.get("kicadRules", True) is not False:
-            kicad_rule_files = _stage_kicad_rule_files(
-                board_path, os.path.dirname(dsn_path), board_stem
-            )
         kicad_rules: Optional[Dict[str, Any]] = None
 
         # Step 2: Run Freerouting (single or multiple attempts)
         mode_label = "docker" if use_docker else "direct"
         job_timeout = _router_time_budget(timeout, params.get("jobTimeout"))
         try:
-            router_args = _router_setting_args(
-                params.get("routerSettings"), single_thread=attempts > 1
-            ) + extra_router_args(params, board_path)
+            fast = aq.fast_level(freerouting_install.jar_version(jar_path)) > 0
+            quality_args, quality_applied, quality_notes = quality_router_args(
+                params, board_path, jar_path
+            )
+            router_args = (
+                _router_setting_args(
+                    params.get("routerSettings"), single_thread=attempts > 1 and not fast
+                )
+                + extra_router_args(params, board_path)
+                + quality_args
+            )
         except ValueError as e:
             return {
                 "success": False,
@@ -2444,6 +2635,8 @@ class FreeroutingCommands:
         # Each attempt writes its own SES, so none can read another's output
         # (#249); results are still processed in attempt order.
         parallel = min(parallel_attempts, attempts)
+        # Each attempt gets its share of the thread budget (cores / N; a pool job's share).
+        threads = aq.attempt_threads(aq.thread_budget(), parallel) if fast else None
 
         def _attempt_ses(idx: int) -> str:
             if attempts == 1:
@@ -2467,13 +2660,14 @@ class FreeroutingCommands:
                     out["ses"],
                     attempt_passes,
                     use_docker,
-                    single_thread=attempts > 1,
+                    single_thread=attempts > 1 and not fast,
                     rules_path=rules_path,
                     design_files=kicad_rule_files,
                     job_timeout=job_timeout,
                     router_args=router_args,
                     result_json=out["resultJson"],
                     user_data_dir=os.path.join(run_dir, f"fr-userdata-{idx + 1}"),
+                    threads=threads,
                 )
                 logger.info(
                     f"Freerouting attempt {idx + 1}/{attempts} "
@@ -2494,6 +2688,7 @@ class FreeroutingCommands:
                     cwd=os.path.dirname(dsn_path),
                     stdin=subprocess.DEVNULL,
                     env=freerouting_run_env(run_dir, f"fr-userdata-{idx + 1}"),
+                    creationflags=windows_no_console_flags(),
                 )
                 out["elapsed"] = round(time.time() - attempt_start, 1)
             except subprocess.TimeoutExpired:
@@ -2582,6 +2777,9 @@ class FreeroutingCommands:
         try:
             with open(ses_path, "r", encoding="utf-8", errors="replace") as fh:
                 routed = _strip_ses_placement(fh.read())
+            from commands.autoroute_quality import fix_ses
+
+            routed, ses_fix = fix_ses(routed, fixups)
             with open(import_copy, "w", encoding="utf-8", newline="") as fh:
                 fh.write(routed)
             # The left-out nets' copper is not in the session; lock it so the import
@@ -2678,14 +2876,28 @@ class FreeroutingCommands:
         }
         if netclass_report.get("warning"):
             export_warnings.append(netclass_report["warning"])
-        if export_warnings:
-            response["warnings"] = export_warnings
         if saved:
             # Saved from the in-memory board: tell the dispatcher so the
             # auto-save guard treats it as ours, not an external edit (#5n).
             response["_boardFileWritten"] = {"mode": "memory", "path": board_path}
+        # Every attempt's score, also for a single attempt (#71: never None).
+        response["attempts"] = attempt_results
+        if threads:
+            response["threadsPerAttempt"] = threads
+        if quality_applied:
+            response["routerDefaults"] = quality_applied
+        if quality:
+            response["dsnQuality"] = quality
+        if layers_report:
+            response["layers"] = layers_report
+        if fixups.get("subnets") and ses_fix:
+            response["cableNetsSplit"] = sorted(set(fixups["subnets"].values()))
+        export_warnings.extend(quality_notes)
+        response["audit"] = self._direct_audit(board_path, routing)
+        export_warnings.extend(response["audit"].pop("_warnings", []))
+        if export_warnings:
+            response["warnings"] = export_warnings
         if attempts > 1:
-            response["attempts"] = attempt_results
             response["best_attempt"] = best_attempt_idx + 1
             response["best_score"] = best_score
             response["best_ses_path"] = (
@@ -2700,6 +2912,37 @@ class FreeroutingCommands:
         if violations:
             response["freeroutingViolations"] = violations
         return response
+
+    def _direct_audit(self, board_path: str, routing: Dict[str, Any]) -> Dict[str, Any]:
+        """The compact post-route audit of the routed board in memory (spec 2.8): under-width
+        power copper, vias in SMD pads, track per layer, and real opens from a kicad-cli DRC of
+        a staged copy (zones refilled, cable gaps left out). Never raises."""
+        from commands import autoroute_quality as aq
+        from utils import route_audit
+
+        out: Dict[str, Any] = {}
+        if type(self.board).__name__ != "BOARD":  # not a pcbnew board (a test double)
+            return out
+        violations = None
+        try:
+            report, info = route_audit.drc_report_for_board(self.board, board_path)
+            if report is not None:
+                violations = route_audit.report_violations(report)
+            elif info.get("error"):
+                out["drcError"] = info["error"]
+        except Exception as e:
+            out["drcError"] = str(e)
+        try:
+            out.update(route_audit.audit(self.board, violations=violations, board_path=board_path))
+        except Exception as e:
+            out["error"] = str(e)
+        if routing:
+            out["_warnings"] = aq.pour_track_warnings(
+                routing.get("coverage") or {},
+                out.get("trackPerLayer") or {},
+                routing.get("copperLayers") or [],
+            )
+        return out
 
     def _collect_attempts(
         self,
@@ -3139,6 +3382,7 @@ class FreeroutingCommands:
                     text=True,
                     timeout=10,
                     stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
                 java_version = (proc.stderr or proc.stdout).strip().split("\n")[0]
                 java_ok = _java_version_ok(java_exe, required)

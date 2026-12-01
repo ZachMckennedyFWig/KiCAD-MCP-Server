@@ -134,6 +134,13 @@ export const LONG_RUNNING_COMMANDS = [
   "digikey_check_library_availability",
   // Several A* routes in one call (routing workflows).
   "route_bus",
+  // Power finishing: shapely geometry per path, in-memory zone refills (power_finishing.py).
+  "check_current",
+  "add_parallel_vias",
+  "power_corridors",
+  // Grid geodesics per swappable pin, a kicad-cli netlist check and an optional
+  // schematic-to-board sync (commands/stage_placement.py).
+  "plan_pin_swaps",
 ] as const;
 
 /** Full-design checks: DRC/ERC and zone refill scale with board/sheet size. */
@@ -151,6 +158,10 @@ export const CHECK_COMMANDS = [
   "set_neck_down",
   // Two kicad-cli DRC runs (find the violation, verify the exclusion key).
   "add_drc_exclusion",
+  // Post-route audit: one kicad-cli DRC (zones refilled) on a copy of the board.
+  "route_audit",
+  // Two kicad-cli DRC runs (keep rule) around parallel vias, corridors and a full refill.
+  "power_finish",
 ] as const;
 
 /** Loading, saving and launching: usually quick, but a big project can exceed 30 s. */
@@ -187,6 +198,7 @@ export const MEDIUM_COMMANDS = [
   "import_lcsc_footprint",
   "import_lcsc_symbol",
   "check_3d_models",
+  "check_3d_alignment",
   "datasheet_find",
   "datasheet_page",
   "assert_connectivity",
@@ -217,6 +229,8 @@ export const MEDIUM_COMMANDS = [
   "panelize",
   "find_panel_tabs",
   "list_drc_exclusions",
+  // Wrap-travel score of an IC's four rotations (commands/stage_placement.py).
+  "suggest_orientation",
 ] as const;
 
 /**
@@ -225,6 +239,32 @@ export const MEDIUM_COMMANDS = [
  * and the board save.
  */
 export const AUTOROUTE_OVERHEAD_MS = 120_000;
+
+/** Options that switch autoroute to the orchestrated pipeline (python/commands/autoroute_pipeline.py). */
+export const AUTOROUTE_ORCHESTRATION_KEYS = [
+  "async",
+  "nets",
+  "lockExisting",
+  "region",
+  "stripRuleAreas",
+  "forbidRegionsForNets",
+  "passes",
+  "stallTimeout",
+  "importMode",
+  "evaluate",
+  "lockRouted",
+  "ripUpNets",
+  "ripUpRegion",
+  "repairDrc",
+  "postImport",
+  "keepAttemptBoards",
+] as const;
+
+/** Upper bound of the orchestrated default attempts (cores / 4, at most 4). */
+export const AUTOROUTE_DEFAULT_ATTEMPTS = 4;
+
+/** Import, zone refill, KiCad DRC and audit of one attempt's board copy. */
+export const AUTOROUTE_GRADE_MS = 300_000;
 
 /**
  * `download_jlcpcb_database` fetches a 230-400 MB catalog and converts it to
@@ -264,8 +304,99 @@ export const ASTAR_DEFAULT_MAX_SECONDS = 60;
 /** Default `maxTotalSeconds` of fix_via_in_pad (python/commands/via_in_pad.py). */
 export const FIX_VIA_IN_PAD_DEFAULT_SECONDS = 540;
 
+/** Budget per kicad-cli DRC run (zones refilled) of the DRC-checked finishing tools. */
+export const DRC_RUN_BUDGET_SECONDS = 300;
+
 /** Default `maxSeconds` of route_nets (python/commands/route_nets.py). */
 export const ROUTE_NETS_DEFAULT_MAX_SECONDS = 120;
+
+/**
+ * After route_nets' search: the exact check of every plan, the write, the re-check of the
+ * written copper on a fresh model of the board, the audit and the save (MCP_ISSUES #57: a
+ * 600 s route_nets lost its reply to a timeout of 600 s + 60 s).
+ */
+export const ROUTE_NETS_APPLY_OVERHEAD_MS = 180_000;
+
+/** Default Freerouting budget of route_connection {rerouteWith: 'freerouting'}. */
+export const REROUTE_DEFAULT_SECONDS = 300;
+
+/**
+ * route_connection {rerouteWith: 'freerouting'} beyond its two budgets: two keep-rule DRC
+ * measures with refilled zones (about 50 s each on a 370-part board), a checkpoint, the
+ * fan-out, DSN export / SES import and a possible revert.
+ */
+export const REROUTE_OVERHEAD_MS = 600_000;
+/** complete_opens / resolve_boxed_pins defaults (python/commands/completion.py). */
+export const COMPLETION_DEFAULT_MAX_SECONDS = 14_400;
+export const COMPLETION_DEFAULT_BUDGET_SECONDS = 900;
+/** One window past maxSeconds: the window autoroute plus two kicad-cli DRC measures. */
+export const COMPLETION_WINDOW_OVERHEAD_MS = 1_800_000;
+
+/**
+ * Bridge timeout of the completion tools: they stop starting windows/jobs after `maxSeconds`,
+ * and the one running then finishes (its autoroute `budget` + measures). With async:true the
+ * call only stages a copy and starts the job.
+ */
+export function completionTimeoutMs(command: string, p: Record<string, unknown>): number {
+  if (p.async === true) return MEDIUM_COMMAND_TIMEOUT_MS;
+  const budget = toPositiveNumber(p.budget) ?? COMPLETION_DEFAULT_BUDGET_SECONDS;
+  if (command === "plan_escapes") return LONG_COMMAND_TIMEOUT_MS;
+  if (command === "apply_escape_template") {
+    if (p.reroute !== true || p.dryRun === true) return MEDIUM_COMMAND_TIMEOUT_MS;
+    return budget * 1000 + COMPLETION_WINDOW_OVERHEAD_MS;
+  }
+  if (command === "resolve_hotspot") {
+    if (p.dryRun === true) return MEDIUM_COMMAND_TIMEOUT_MS;
+    const orders = Math.max(1, Math.floor(toPositiveNumber(p.orders) ?? 3));
+    // per order: a DRC measure and the A* routes of the ripped nets
+    return (orders + 1) * CHECK_COMMAND_TIMEOUT_MS;
+  }
+  if (p.dryRun === true) return CHECK_COMMAND_TIMEOUT_MS;
+  const sec = Math.min(toPositiveNumber(p.maxSeconds) ?? COMPLETION_DEFAULT_MAX_SECONDS, 21_600);
+  return sec * 1000 + budget * 1000 + COMPLETION_WINDOW_OVERHEAD_MS;
+}
+
+/** Default and largest per-job `timeout` of run_parallel (python/utils/worker_pool.py). */
+export const RUN_PARALLEL_DEFAULT_JOB_SECONDS = 1800;
+export const RUN_PARALLEL_MAX_JOB_SECONDS = 21_600;
+
+/** Copying the board for every job, process start-up per wave, the apply and its reload. */
+export const RUN_PARALLEL_OVERHEAD_MS = 120_000;
+
+/**
+ * Bridge timeout of a synchronous run_parallel: the jobs run in waves of `workers`
+ * processes, each wave as long as its slowest job (its `timeout`). With async:true the
+ * call only stages the copies and starts the pool.
+ */
+export function runParallelTimeoutMs(p: Record<string, unknown>): number {
+  if (p.async === true) return MEDIUM_COMMAND_TIMEOUT_MS;
+  const jobs = Array.isArray(p.jobs) ? (p.jobs as Array<Record<string, unknown>>) : [];
+  if (jobs.length === 0) return LONG_COMMAND_TIMEOUT_MS;
+  const seconds = jobs
+    .map((job) =>
+      Math.min(
+        toPositiveNumber(job?.timeout) ?? RUN_PARALLEL_DEFAULT_JOB_SECONDS,
+        RUN_PARALLEL_MAX_JOB_SECONDS,
+      ),
+    )
+    .sort((a, b) => b - a);
+  const workers = Math.max(1, Math.floor(toPositiveNumber(p.workers) ?? jobs.length));
+  // Longest-first waves of `workers` jobs: an upper bound on the pool's wall clock.
+  let total = 0;
+  for (let i = 0; i < seconds.length; i += workers) total += seconds[i];
+  return Math.max(total * 1000 + RUN_PARALLEL_OVERHEAD_MS, LONG_COMMAND_TIMEOUT_MS);
+}
+/**
+ * route_board always runs as a worker job (python/commands/route_board.py): the call only
+ * writes the board to its work folder and starts autoroute's own job (which stages it
+ * again), so the bridge waits for that staging, not for the routing budget (budgetGlobal,
+ * finishBudget), which job_status / notifyFile follow instead.
+ */
+export function routeBoardTimeoutMs(_p: Record<string, unknown>): number {
+  return 2 * MEDIUM_COMMAND_TIMEOUT_MS;
+}
+/** Default `maxSeconds` of place_power_stage (python/commands/stage_placement.py). */
+export const PLACE_POWER_STAGE_DEFAULT_MAX_SECONDS = 60;
 
 type Env = Record<string, string | undefined>;
 
@@ -300,10 +431,25 @@ function policyTimeout(command: string, params: unknown, env: Env): number {
   const p = (params ?? {}) as Record<string, unknown>;
 
   if (command === "autoroute") {
+    if (p.async === true) return MEDIUM_COMMAND_TIMEOUT_MS;
     const perAttemptSec = toPositiveNumber(p.timeout) ?? 300;
-    const attempts = Math.max(1, Math.floor(toPositiveNumber(p.attempts) ?? 1));
-
-    const budgetMs = perAttemptSec * 1000 * attempts + AUTOROUTE_OVERHEAD_MS;
+    const orchestrated = AUTOROUTE_ORCHESTRATION_KEYS.some(
+      (k) => p[k] !== undefined && p[k] !== null,
+    );
+    // Orchestrated runs default to several attempts side by side; each attempt is then
+    // imported and graded (KiCad DRC) on its own copy, and repairDrc / postImport run after.
+    const attempts = Math.max(
+      1,
+      Math.floor(toPositiveNumber(p.attempts) ?? (orchestrated ? AUTOROUTE_DEFAULT_ATTEMPTS : 1)),
+    );
+    let budgetMs = perAttemptSec * 1000 * attempts + AUTOROUTE_OVERHEAD_MS;
+    if (orchestrated) budgetMs += attempts * AUTOROUTE_GRADE_MS;
+    if (p.repairDrc === true) {
+      budgetMs += ((toPositiveNumber(p.repairSeconds) ?? 300) + 900) * 1000;
+    }
+    if (Array.isArray(p.postImport) && p.postImport.length > 0) {
+      budgetMs += p.postImport.length * 900_000;
+    }
     // Never drop below the blanket long-running allowance.
     return Math.max(budgetMs, LONG_COMMAND_TIMEOUT_MS);
   }
@@ -332,7 +478,8 @@ function policyTimeout(command: string, params: unknown, env: Env): number {
   if (
     command === "import_lcsc_footprint" ||
     command === "import_lcsc_symbol" ||
-    command === "attach_lcsc_models"
+    command === "attach_lcsc_models" ||
+    command === "localize_footprint"
   ) {
     let parts = 1;
     if (Array.isArray(p.lcsc)) {
@@ -387,22 +534,76 @@ function policyTimeout(command: string, params: unknown, env: Env): number {
   // running after the caller was answered with a timeout.
   if (command === "route_connection" || command === "route_diff_pair") {
     const sec = Math.min(toPositiveNumber(p.maxSeconds) ?? ASTAR_DEFAULT_MAX_SECONDS, 1500);
+    if (command === "route_connection" && p.rerouteWith === "freerouting" && p.ripupRadius) {
+      const reroute = Math.min(toPositiveNumber(p.rerouteSeconds) ?? REROUTE_DEFAULT_SECONDS, 3600);
+      return Math.max((sec + reroute) * 1000 + REROUTE_OVERHEAD_MS, LONG_COMMAND_TIMEOUT_MS);
+    }
     return Math.max(sec * 1000 + SCRIPT_OVERHEAD_MS, MEDIUM_COMMAND_TIMEOUT_MS);
   }
   if (command === "fix_via_in_pad") {
     // One transaction per via (route searches of up to maxSeconds each), stopped by the
     // Python side after maxTotalSeconds (default 540, max 1800); then the auto-save.
+    // mode nudge/auto adds up to three kicad-cli DRC runs (before, after, verify).
     const sec = Math.min(
       toPositiveNumber(p.maxTotalSeconds) ?? FIX_VIA_IN_PAD_DEFAULT_SECONDS,
       1800,
     );
     const perVia = Math.min(toPositiveNumber(p.maxSeconds) ?? 15, 300);
-    return Math.max((sec + perVia) * 1000 + SCRIPT_OVERHEAD_MS, LONG_COMMAND_TIMEOUT_MS);
+    const mode = typeof p.mode === "string" ? p.mode : "reroute";
+    const reroute = mode === "nudge" ? 0 : sec + perVia;
+    const drc = mode === "reroute" ? 0 : 3 * DRC_RUN_BUDGET_SECONDS;
+    return Math.max((reroute + drc) * 1000 + SCRIPT_OVERHEAD_MS, LONG_COMMAND_TIMEOUT_MS);
+  }
+  if (command === "widen_tracks") {
+    // toClassWidth with revertOnDrc (default): a DRC before, up to drcRounds per retry
+    // factor, and a final one. Never below the long allowance, so it gets `async`.
+    if (p.toClassWidth === true && p.revertOnDrc !== false) {
+      const factors = Array.isArray(p.retryFactors) ? Math.max(1, p.retryFactors.length) : 2;
+      const rounds = Math.min(Math.floor(toPositiveNumber(p.drcRounds) ?? 2), 6);
+      const runs = 2 + factors * rounds;
+      return Math.max(
+        runs * DRC_RUN_BUDGET_SECONDS * 1000 + SCRIPT_OVERHEAD_MS,
+        LONG_COMMAND_TIMEOUT_MS,
+      );
+    }
+    return LONG_COMMAND_TIMEOUT_MS;
+  }
+  if (command === "repair_slivers") {
+    // Up to three kicad-cli DRC runs plus an A* re-route per sliver (maxSeconds, default 20).
+    const perSliver = Math.min(toPositiveNumber(p.maxSeconds) ?? 20, 300);
+    return Math.max(
+      (3 * DRC_RUN_BUDGET_SECONDS + 5 * perSliver) * 1000 + SCRIPT_OVERHEAD_MS,
+      LONG_COMMAND_TIMEOUT_MS,
+    );
+  }
+  if (command === "run_parallel") {
+    return runParallelTimeoutMs(p);
+  }
+  if (command === "route_board") {
+    return routeBoardTimeoutMs(p);
+  }
+  if (command === "place_power_stage") {
+    // Simulated annealing stopped by the Python side at maxSeconds (cap 1800 s);
+    // async:true returns a jobId at once.
+    const sec = Math.min(
+      toPositiveNumber(p.maxSeconds) ?? PLACE_POWER_STAGE_DEFAULT_MAX_SECONDS,
+      1800,
+    );
+    return Math.max(sec * 1000 + SCRIPT_OVERHEAD_MS, MEDIUM_COMMAND_TIMEOUT_MS);
+  }
+  if (
+    command === "plan_escapes" ||
+    command === "complete_opens" ||
+    command === "resolve_boxed_pins" ||
+    command === "apply_escape_template" ||
+    command === "resolve_hotspot"
+  ) {
+    return completionTimeoutMs(command, p);
   }
   if (command === "route_nets") {
     // async:true returns a jobId at once; the synchronous search stops at maxSeconds.
     const sec = Math.min(toPositiveNumber(p.maxSeconds) ?? ROUTE_NETS_DEFAULT_MAX_SECONDS, 1500);
-    return Math.max(sec * 1000 + SCRIPT_OVERHEAD_MS, MEDIUM_COMMAND_TIMEOUT_MS);
+    return Math.max(sec * 1000 + ROUTE_NETS_APPLY_OVERHEAD_MS, MEDIUM_COMMAND_TIMEOUT_MS);
   }
 
   // Board edits with `drcDelta` save and run a full DRC (two when the last

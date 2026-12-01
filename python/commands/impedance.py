@@ -510,15 +510,12 @@ def net_class_diff_pair_gap(board: Any, net_name: str, net: Any = None) -> Optio
     if not settings:
         return None
     classes = {cls.get("name"): cls for cls in settings.get("classes", [])}
-    names: List[str] = list(settings.get("assignments", {}).get(net_name, []))
-    if not names:
-        from fnmatch import fnmatchcase
+    from utils.netclass_match import NetclassResolver
 
-        for pattern, class_name in settings.get("patterns", []):
-            if fnmatchcase(net_name, pattern):
-                names.append(class_name)
-                break
-    names.append("Default")
+    # KiCad's matching (regex or wildcard patterns, every matching class by priority, #72)
+    names: List[str] = NetclassResolver(settings=settings).class_names(net_name)
+    if "Default" not in names:
+        names.append("Default")
     for name in names:
         gap = _positive_mm((classes.get(name) or {}).get("diff_pair_gap"))
         if gap is not None:

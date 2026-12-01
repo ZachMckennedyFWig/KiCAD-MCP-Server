@@ -28,6 +28,7 @@ KiCAD MCP Server -- AI-assisted PCB design via Model Context Protocol
 | [Routing Tools Reference](ROUTING_TOOLS_REFERENCE.md)                   | Routing tools -- traces, arcs, vias, differential pairs    |
 | [Footprint and Symbol Creator Guide](FOOTPRINT_SYMBOL_CREATOR_GUIDE.md) | 8 tools for creating custom footprints and symbols         |
 | [Freerouting Guide](FREEROUTING_GUIDE.md)                               | 4 autorouter tools -- setup, usage, Docker support         |
+| [Native A\*](NATIVE_ASTAR.md)                                           | Optional compiled A\* search: build, check, benchmarks     |
 | [SVG Import Guide](SVG_IMPORT_GUIDE.md)                                 | Import SVG logos onto PCB layers                           |
 | [Datasheet Tools Guide](DATASHEET_TOOLS_GUIDE.md)                       | Datasheet enrichment via LCSC                              |
 

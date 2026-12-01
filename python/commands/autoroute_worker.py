@@ -5,10 +5,16 @@ and must not call pcbnew there: SWIG/pcbnew is not thread-safe and the main
 command loop keeps using its board. All pcbnew work on board *copies* is done
 by this script in a separate Python process instead::
 
+    python autoroute_worker.py check --report info.json
     python autoroute_worker.py export --board staged.kicad_pcb --dsn out.dsn --report info.json
     python autoroute_worker.py import --board staged.kicad_pcb --ses in.ses --out routed.kicad_pcb
                                      --report report.json [--import-nets nets.json]
                                      [--lock-all-existing] [--lock-routed]
+                                     [--corridors record.json]
+    python autoroute_worker.py ripup --board staged.kicad_pcb --out ripped.kicad_pcb
+                                     --spec spec.json --report report.json
+    python autoroute_worker.py audit --board routed.kicad_pcb --report report.json
+                                     [--region region.json]
 
 Each subcommand writes a JSON report and exits 0 on success, 2 on a handled
 failure (the report then has ``"ok": false`` and ``"error"``).
@@ -81,7 +87,35 @@ def _rule_areas(board: Any, pcbnew: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def preflight() -> Optional[str]:
+    """Import everything the later steps (SES import) need; the error text, or None.
+
+    Run by ``export``, the first step, so a child environment that cannot import the
+    server's packages (MCP_ISSUES #68: KiCad's python.exe ignores PYTHONPATH) fails in
+    seconds, before Freerouting runs, instead of at the SES import hours later.
+    """
+    import importlib
+
+    try:
+        # commands.freerouting brings sexpdata and the server's helpers
+        for name in ("pcbnew", "commands.freerouting"):
+            importlib.import_module(name)
+    except BaseException as exc:  # ImportError, or a DLL load failure
+        return f"{type(exc).__name__}: {exc} (python {sys.executable})"
+    return None
+
+
+def cmd_check(args: argparse.Namespace) -> Dict[str, Any]:
+    error = preflight()
+    if error:
+        return {"ok": False, "error": error, "environmentError": True}
+    return {"ok": True, "python": sys.executable}
+
+
 def cmd_export(args: argparse.Namespace) -> Dict[str, Any]:
+    error = preflight()
+    if error:
+        return {"ok": False, "error": error, "environmentError": True}
     import pcbnew
 
     board = pcbnew.LoadBoard(args.board)
@@ -116,9 +150,182 @@ def cmd_export(args: argparse.Namespace) -> Dict[str, Any]:
         "vias": sum(1 for t in tracks if t.GetClass() == "PCB_VIA"),
         "lockedItems": sum(1 for t in tracks if t.IsLocked()),
     }
+    try:
+        from commands.autoroute_quality import board_routing_info
+
+        info["routing"] = board_routing_info(board, args.board)
+    except Exception as exc:  # the rewrites that need it are skipped, the export stands
+        info["routing"] = {"error": f"{type(exc).__name__}: {exc}"}
+    if getattr(args, "region", None):
+        info["regionCopper"] = region_copper(board, _read_json(args.region))
     if warning:
         info["warning"] = warning
     return info
+
+
+def _read_json(path: str) -> Any:
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _clip(a: Any, b: Any, box: Any) -> Optional[float]:
+    """Length (mm) of segment a-b inside the box (x1, y1, x2, y2), None when it misses the box
+    (Liang-Barsky clipping; a zero-length segment inside gives 0.0)."""
+    x1, y1, x2, y2 = box
+    t0, t1 = 0.0, 1.0
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    for p, q in ((-dx, a[0] - x1), (dx, x2 - a[0]), (-dy, a[1] - y1), (dy, y2 - a[1])):
+        if p == 0:
+            if q < 0:
+                return None
+            continue
+        r = q / p
+        if p < 0:
+            t0 = max(t0, r)
+        else:
+            t1 = min(t1, r)
+        if t0 > t1:
+            return None
+    return (t1 - t0) * (dx * dx + dy * dy) ** 0.5
+
+
+def _bbox(poly: Any) -> Any:
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _ends(t: Any) -> Any:
+    if t.GetClass() == "PCB_VIA":
+        p = t.GetPosition()
+        return (_mm(p.x), _mm(p.y)), (_mm(p.x), _mm(p.y))
+    a, b = t.GetStart(), t.GetEnd()
+    return (_mm(a.x), _mm(a.y)), (_mm(b.x), _mm(b.y))
+
+
+def region_copper(board: Any, region: Any) -> Dict[str, Any]:
+    """Track mm (clipped to the region's bounding box) and vias inside it, per net."""
+    box = _bbox(region)
+    by_net: Dict[str, Dict[str, float]] = {}
+    for t in board.GetTracks():
+        a, b = _ends(t)
+        net = t.GetNetname()
+        length = _clip(a, b, box)
+        if length is None:
+            continue
+        row = by_net.setdefault(net, {"mm": 0.0, "vias": 0})
+        if t.GetClass() == "PCB_VIA":
+            row["vias"] += 1
+        else:
+            row["mm"] += length
+    return {n: {"mm": round(v["mm"], 2), "vias": int(v["vias"])} for n, v in by_net.items()}
+
+
+def cmd_ripup(args: argparse.Namespace) -> Dict[str, Any]:
+    """Delete the unlocked copper ``autoroute`` is to re-plan (ripUpNets / ripUpRegion, #59).
+
+    Freerouting never rips wiring it did not create in its run, so a completion pass deletes
+    first. Selection as ``unroute``: every selector given must match (nets, and/or tracks/vias
+    touching the region's bounding box). The plane fan-out (vias of nets that have a zone, and
+    their stubs of at most 2 mm) of nets not named in ``nets`` is kept. The power corridor zones
+    (``PWR_*``) touching the region (or of the ripped nets) are removed first and recorded, so
+    the import step can rebuild them (spec A9).
+    """
+    import pcbnew
+
+    from commands.autoroute_quality import FANOUT_STUB_MM
+    from utils.board_items import delete_board_item
+    from utils.standards_profile import net_matches_any
+
+    spec = _read_json(args.spec)
+    nets = [str(n) for n in spec.get("nets") or []]
+    region = spec.get("region")
+    box = _bbox(region) if region else None
+    keep_fanout = spec.get("keepPlaneFanout", True) is not False
+    board = pcbnew.LoadBoard(args.board)
+    before = region_copper(board, region) if region else None
+    plane = set()
+    for z in board.Zones():
+        if not z.GetIsRuleArea() and z.GetNetname():
+            plane.add(z.GetNetname())
+    corridors: Dict[str, Any] = {"removed": []}
+    if spec.get("suspendCorridors", True) is not False:
+        try:
+            from commands.power_finishing import suspend_corridors
+
+            corridors = suspend_corridors(board, box, nets or None)
+            corridors.pop("_detached", None)
+        except Exception as exc:
+            corridors = {"removed": [], "error": f"{type(exc).__name__}: {exc}"}
+    chosen, kept_fanout, kept_locked = [], 0, 0
+    for t in board.GetTracks():
+        net = t.GetNetname()
+        if nets and not net_matches_any(net, nets):
+            continue
+        a, b = _ends(t)
+        is_via = t.GetClass() == "PCB_VIA"
+        if box is not None and _clip(a, b, box) is None:
+            continue
+        if t.IsLocked():
+            kept_locked += 1
+            continue
+        if keep_fanout and net in plane and net not in nets:
+            length = 0.0 if is_via else ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
+            if is_via or length <= FANOUT_STUB_MM:
+                kept_fanout += 1
+                continue
+        chosen.append(t)
+    by_net: Dict[str, int] = {}
+    removed_mm, removed_vias = 0.0, 0
+    for t in chosen:
+        by_net[t.GetNetname()] = by_net.get(t.GetNetname(), 0) + 1
+        if t.GetClass() == "PCB_VIA":
+            removed_vias += 1
+        else:
+            removed_mm += _mm(t.GetLength())
+    ripped_nets = sorted(by_net)
+    for t in chosen:
+        delete_board_item(board, t)
+    chosen.clear()
+    if not pcbnew.SaveBoard(args.out, board, True):
+        return {"ok": False, "error": f"SaveBoard({args.out}) failed"}
+    ordered = sorted(by_net.items(), key=lambda kv: (-kv[1], kv[0]))
+    out: Dict[str, Any] = {
+        "ok": True,
+        "removed": {
+            "items": sum(by_net.values()),
+            "trackMm": round(removed_mm, 1),
+            "vias": removed_vias,
+            "nets": len(ripped_nets),
+            "byNet": dict(ordered[:15]),
+        },
+        "rippedNets": ripped_nets,
+        "keptPlaneFanout": kept_fanout,
+        "keptLocked": kept_locked,
+        "corridors": corridors,
+    }
+    if before is not None:
+        out["regionCopper"] = before
+    return out
+
+
+def cmd_audit(args: argparse.Namespace) -> Dict[str, Any]:
+    """Post-route audit of a board copy (spec 2.8): under-width power copper, vias in pads,
+    track per layer; with ``--region`` the copper inside the region per net."""
+    import pcbnew
+
+    from utils import route_audit
+
+    board = pcbnew.LoadBoard(args.board)
+    _apply_project_classes(board, args.board)
+    out: Dict[str, Any] = {"ok": True}
+    try:
+        out["audit"] = route_audit.audit(board, limit=5)
+    except Exception as exc:
+        out["audit"] = {"error": f"{type(exc).__name__}: {exc}"}
+    if args.region:
+        out["regionCopper"] = region_copper(board, _read_json(args.region))
+    return out
 
 
 def cmd_import(args: argparse.Namespace) -> Dict[str, Any]:
@@ -174,6 +381,17 @@ def cmd_import(args: argparse.Namespace) -> Dict[str, Any]:
             else:
                 added_tracks += 1
 
+    corridors_rebuilt = None
+    if args.corridors:
+        record = _read_json(args.corridors)
+        if record.get("removed"):
+            try:
+                from commands.power_finishing import rebuild_corridors
+
+                corridors_rebuilt = rebuild_corridors(board, record, refill=False)
+            except Exception as exc:
+                corridors_rebuilt = {"error": f"{type(exc).__name__}: {exc}"}
+
     t0 = time.time()
     fill_error = None
     try:
@@ -203,6 +421,10 @@ def cmd_import(args: argparse.Namespace) -> Dict[str, Any]:
     }
     if fill_error:
         report["zoneFillError"] = fill_error
+    if corridors_rebuilt is not None:
+        report["corridorsRebuilt"] = {
+            k: v for k, v in corridors_rebuilt.items() if not str(k).startswith("_")
+        }
     return report
 
 
@@ -225,6 +447,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("export")
     p.add_argument("--board", required=True)
     p.add_argument("--dsn", required=True)
+    p.add_argument("--region")
     p.add_argument("--report", required=True)
     p = sub.add_parser("import")
     p.add_argument("--board", required=True)
@@ -234,12 +457,31 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--import-nets", dest="import_nets")
     p.add_argument("--lock-all-existing", dest="lock_all_existing", action="store_true")
     p.add_argument("--lock-routed", dest="lock_routed", action="store_true")
+    p.add_argument("--corridors")
+    p = sub.add_parser("ripup")
+    p.add_argument("--board", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--spec", required=True)
+    p.add_argument("--report", required=True)
+    p = sub.add_parser("audit")
+    p.add_argument("--board", required=True)
+    p.add_argument("--region")
+    p.add_argument("--report", required=True)
     p = sub.add_parser("unconnected")
     p.add_argument("--board", required=True)
     p.add_argument("--report", required=True)
+    p = sub.add_parser("check")
+    p.add_argument("--report", required=True)
     args = parser.parse_args(argv)
 
-    handler = {"export": cmd_export, "import": cmd_import, "unconnected": cmd_unconnected}[args.cmd]
+    handler = {
+        "export": cmd_export,
+        "import": cmd_import,
+        "unconnected": cmd_unconnected,
+        "check": cmd_check,
+        "ripup": cmd_ripup,
+        "audit": cmd_audit,
+    }[args.cmd]
     try:
         report = handler(args)
     except Exception as exc:

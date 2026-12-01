@@ -42,9 +42,10 @@ mode (``KICAD_MCP_OPERATING_MODE``).
 the item's ownership to Python; once the program drops its reference Python frees an
 object KiCad still points at, and from then on pcbnew hands back bare ``SwigPyObject``s
 for the rest of the process. While a program runs, ``Remove`` is replaced on the class
-(:class:`_RemoveGuard`) by a detach that leaves ownership in C++ (``RemoveNative``), so
-a program that removes items, re-adds them or drops them never corrupts the worker; the
-reply says how many items went through it and points at ``kicad.remove_items``. Commands
+(``utils.swig_remove_guard.RemoveGuard``) by a detach that leaves ownership in C++
+(``RemoveNative``), so a program that removes items, re-adds them or drops them never
+corrupts the worker; the reply says how many items went through it and points at
+``kicad.remove_items``. Commands
 the program calls run with KiCad's own ``Remove``. A nested command whose reply shows a
 bare proxy stops the program (:class:`WorkerBroken`): the worker is restarted after the
 reply (``utils/worker_health.py``).
@@ -74,6 +75,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from utils.stale_board import ALLOW_STALE_PARAM, SAVE_FIRST_PARAM, STALE_GUARDED_COMMANDS
+from utils.swig_remove_guard import RemoveGuard
 
 logger = logging.getLogger("kicad_interface")
 
@@ -86,6 +88,7 @@ MAX_TIMEOUT_SEC = 1800
 DEFAULT_MAX_RESULT_CHARS = 6000
 DEFAULT_MAX_IMAGES = 4
 DEFAULT_SEARCH_LIMIT = 8
+DEFAULT_KEEP_TIMEOUT_SEC = 600  # kicad.keep_if_better's DRC measures
 DEFAULT_FULL_LIMIT = 3
 # Lines of user code between two clock checks in the timeout tracer.
 _TRACE_CHECK_EVERY = 1000
@@ -172,6 +175,17 @@ _FLUSH_BEFORE_PREFIXES = (
 )
 # Commands that write the board themselves; a pending deferred save is then done.
 _SAVING_COMMANDS = {"save_board", "save_project"}
+
+# Operations with their own time budget (param, default seconds): inside a program the budget
+# is cut to what is left of timeoutSec minus BUDGET_RESERVE_SEC, so the reply (written
+# copper, its checks and audit) comes back before the program's own deadline and the bridge
+# timeout (MCP_ISSUES #57: a 600 s route_nets lost its reply to the 600 s command timeout).
+BUDGETED_COMMANDS: Dict[str, Tuple[str, float]] = {
+    "route_nets": ("maxSeconds", 120.0),
+    "route_connection": ("maxSeconds", 60.0),
+    "route_diff_pair": ("maxSeconds", 60.0),
+}
+BUDGET_RESERVE_SEC = 30.0
 _BOARD_PATH_PARAMS = ("boardPath", "pcbPath")
 
 
@@ -395,9 +409,10 @@ kicad_execute runs a Python program in the KiCad worker:
   kicad.wait(jobId) waits for a background job; kicad.search("query") finds operations.
 Delete with kicad.remove_items(uuids), not board.Remove (#45); stuck worker: restart_worker.
 Keyword-named params take a trailing underscore (from_). Board edits are saved once at the end
-(save=false keeps them in memory) and before DRC/exports/renders/reloads. With save=false, DRC,
-kicad-cli exports, fab_package and autoroute refuse to run on the stale file: pass saveFirst=True
-(save now) or allowStale=True (use the saved file anyway)."""
+(save=false keeps them in memory) and before DRC/exports/renders/reloads; with save=false, tools
+reading the board file refuse unless saveFirst=True or allowStale=True.
+Keep-if-better: kicad.checkpoint(), kicad.revert(), kicad.measure(),
+kicad.keep_if_better(fn, kind="completion"|"quality")."""
 
 
 class Catalog:
@@ -580,58 +595,8 @@ class WorkerBroken(BaseException):
     in a damaged process; the worker is restarted after the reply."""
 
 
-class _RemoveGuard:
-    """While a program runs, ``BOARD_ITEM_CONTAINER.Remove`` detaches without handing
-    the item to Python (see the module docstring, MCP_ISSUES #45).
-
-    KiCad's own ``Remove`` is ``RemoveNative(item)`` followed by ``item.thisown = 1``; the
-    replacement calls only ``RemoveNative``, so the C++ object stays owned by KiCad (a
-    detached item that is never re-added is leaked, never freed under KiCad's feet).
-    ``board.Add(item)`` still re-adds it. ``pause()`` restores KiCad's behaviour for the
-    commands a program calls (their own transactions detach and re-add on purpose).
-    """
-
-    def __init__(self) -> None:
-        self.cls: Any = None
-        self.original: Any = None
-        self.paused_depth = 0
-        self.count = 0
-
-    def install(self) -> "_RemoveGuard":
-        pcbnew_module = sys.modules.get("pcbnew")
-        cls = getattr(pcbnew_module, "BOARD_ITEM_CONTAINER", None) if pcbnew_module else None
-        if self.cls is not None or not isinstance(cls, type) or "Remove" not in vars(cls):
-            return self  # the pcbnew stub, or a build without the Python-level wrapper
-        original = vars(cls)["Remove"]
-        guard = self
-
-        def Remove(container: Any, item: Any, *args: Any) -> Any:  # noqa: N802 - pcbnew name
-            native = getattr(container, "RemoveNative", None)
-            if guard.paused_depth or not callable(native):
-                return original(container, item, *args)
-            guard.count += 1
-            return native(item, *args)
-
-        Remove.__doc__ = (
-            "Detach item from this container; ownership stays in KiCad (kicad_execute: "
-            "KiCad's Remove hands the item to Python and corrupts the worker, #45). "
-            "Delete items with kicad.remove_items(uuids=[...])."
-        )
-        self.cls = cls
-        self.original = original
-        cls.Remove = Remove
-        return self
-
-    def uninstall(self) -> None:
-        if self.cls is not None:
-            self.cls.Remove = self.original
-            self.cls = None
-
-    def pause(self) -> None:
-        self.paused_depth += 1
-
-    def resume(self) -> None:
-        self.paused_depth = max(0, self.paused_depth - 1)
+# The guard lives in utils/swig_remove_guard.py (shared with the run_pcbnew_script child).
+_RemoveGuard = RemoveGuard
 
 
 class KicadImage:
@@ -743,7 +708,18 @@ class _Output:
 class KicadNamespace:
     """The ``kicad`` object: kicad.<command>(**params) plus call/search/wait/show/help."""
 
-    _RESERVED = ("call", "search", "wait", "show", "help", "commands")
+    _RESERVED = (
+        "call",
+        "search",
+        "wait",
+        "show",
+        "help",
+        "commands",
+        "checkpoint",
+        "revert",
+        "measure",
+        "keep_if_better",
+    )
 
     def __init__(self, run: "_Run") -> None:
         object.__setattr__(self, "_run", run)
@@ -817,6 +793,46 @@ class KicadNamespace:
         run: _Run = object.__getattribute__(self, "_run")
         return run.show(image)
 
+    def checkpoint(self, label: Optional[str] = None) -> Dict[str, Any]:
+        """Snapshot the board as it is in memory (plus .kicad_pro/.kicad_dru) as a
+        ``checkpoint`` snapshot; returns {id, label, files, seconds}."""
+        run: _Run = object.__getattribute__(self, "_run")
+        return run.checkpoint(label)
+
+    def revert(self, label: Optional[str] = None) -> Dict[str, Any]:
+        """Put the board (memory and file) back to a checkpoint: a label or snapshot id,
+        default the last kicad.checkpoint() of this program."""
+        run: _Run = object.__getattribute__(self, "_run")
+        return run.revert(label)
+
+    def measure(
+        self,
+        nets: Optional[List[str]] = None,
+        drc: bool = True,
+        timeoutSec: float = 600,  # noqa: N803
+    ) -> Dict[str, Any]:
+        """Keep-rule metrics of the in-memory board: realOpens (KiCad DRC with refilled zones on
+        a saved copy, cross-board gaps left out), drcErrors by type, drcErrorCount, plus
+        underWidthMm, viaInPad, vias, trackMm (utils.keep_rule.measure)."""
+        run: _Run = object.__getattribute__(self, "_run")
+        return run.measure(nets, drc, float(timeoutSec))
+
+    def keep_if_better(
+        self,
+        fn: Callable[[], Any],
+        kind: str = "completion",
+        secondary: Any = None,
+        label: Optional[str] = None,
+        before: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """checkpoint -> fn() -> measure -> keep, or revert when the keep rule says the board
+        is not better. kind "completion": fewer real opens and no more DRC errors; "quality":
+        no more of either (with secondary, e.g. "underWidthMm", that metric must improve).
+        Returns {kept, reason, delta, before, after, checkpoint, value}; pass the last
+        after as before= to skip a measure."""
+        run: _Run = object.__getattribute__(self, "_run")
+        return run.keep_if_better(fn, kind, secondary, label, before)
+
 
 def _number(value: Any, default: float, cast: Callable[[Any], Any]) -> Any:
     try:
@@ -865,6 +881,7 @@ class _Run:
         self.namespace: Dict[str, Any] = {}
         self.real_save: Callable[[], Dict[str, Any]] = self.iface._auto_save_board
         self.remove_guard = _RemoveGuard()
+        self.checkpoints: List[str] = []  # ids taken by kicad.checkpoint() in this program
 
     # -- deadline ---------------------------------------------------------- #
 
@@ -1108,6 +1125,7 @@ class _Run:
                 return {**exc.result, "errorDetails": exc.message}
         elif self.needs_flush(name, args):
             self.flush(name)
+        clamped = self.clamp_budget(name, args)
         board_before = getattr(self.iface, "board", None)
 
         previous = sys.gettrace()
@@ -1123,6 +1141,8 @@ class _Run:
         self.by_command[name] += 1
         if not isinstance(result, dict):
             result = {"success": True, "value": result}
+        if clamped:
+            result["budgetClamped"] = clamped
         ok = result.get("success", True) is not False
         if not ok:
             self.failed += 1
@@ -1150,6 +1170,25 @@ class _Run:
                 message += f" ({str(details).strip().splitlines()[0][:300]})"
             raise KicadToolError(name, message, result)
         return result
+
+    def clamp_budget(self, name: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Cut a budgeted operation's time limit to the program's remaining time (minus
+        BUDGET_RESERVE_SEC); returns {param, asked, used} when it was cut. Async calls
+        return at once and are left alone."""
+        spec = BUDGETED_COMMANDS.get(name)
+        if spec is None or args.get("async"):
+            return None
+        key, default = spec
+        try:
+            asked = float(args.get(key, default))
+        except (TypeError, ValueError):
+            return None
+        left = self.deadline - time.monotonic() - BUDGET_RESERVE_SEC
+        if asked <= left:
+            return None
+        used = max(5.0, round(left, 1))
+        args[key] = used
+        return {"param": key, "asked": asked, "used": used, "why": "kicad_execute timeoutSec"}
 
     def broken_reason(self, result: Dict[str, Any]) -> Optional[str]:
         """Why the worker can no longer be used, if a command just showed it."""
@@ -1182,6 +1221,114 @@ class _Run:
         finally:
             sys.settrace(previous)
         return self.call("job_status", {"jobId": job_id}, check=False)
+
+    # -- checkpoints and the keep rule (spec section 1) --------------------- #
+
+    def _untraced(self, fn: Callable[[], Any]) -> Any:
+        previous = sys.gettrace()
+        sys.settrace(None)
+        self.remove_guard.pause()
+        try:
+            return fn()
+        finally:
+            self.remove_guard.resume()
+            sys.settrace(previous)
+
+    def checkpoint(self, label: Optional[str]) -> Dict[str, Any]:
+        self.check_deadline()
+        from commands.checkpoints import create_checkpoint
+
+        try:
+            res = self._untraced(lambda: create_checkpoint(self.iface, label))
+        except (ValueError, LookupError, RuntimeError, OSError) as exc:
+            raise KicadToolError("checkpoint", str(exc))
+        self.checkpoints.append(res["id"])
+        return res
+
+    def revert(self, label: Optional[str]) -> Dict[str, Any]:
+        self.check_deadline()
+        from commands.checkpoints import revert_checkpoint
+
+        key = label or (self.checkpoints[-1] if self.checkpoints else None)
+        if not key:
+            raise KicadToolError(
+                "revert",
+                "no checkpoint taken in this program: call kicad.checkpoint() first, or pass "
+                "the label/id of a snapshot",
+            )
+        try:
+            res = self._untraced(lambda: revert_checkpoint(self.iface, key))
+        except (ValueError, LookupError, RuntimeError, OSError) as exc:
+            raise KicadToolError("revert", str(exc))
+        # The board was reloaded from the restored file: memory and disk agree.
+        self.namespace["board"] = getattr(self.iface, "board", None)
+        self.pending = False
+        self.saved = True
+        self.take_baseline()
+        if not self.save_enabled:
+            note = "revert wrote the checkpoint to the board file (that is how it reloads)"
+            if note not in self.warnings:
+                self.warnings.append(note)
+        return res
+
+    def measure(self, nets: Optional[List[str]], drc: bool, timeout: float) -> Dict[str, Any]:
+        self.check_deadline()
+        from utils.keep_rule import measure
+
+        board = getattr(self.iface, "board", None)
+        if board is None:
+            raise KicadToolError("measure", "no board is loaded (open a project first)")
+        path = self.iface._current_board_path()
+        remaining = max(10.0, self.deadline - time.monotonic())
+        return self._untraced(
+            lambda: measure(board, path, nets, min(timeout, remaining), bool(drc))
+        )
+
+    def keep_if_better(
+        self,
+        fn: Callable[[], Any],
+        kind: str,
+        secondary: Any,
+        label: Optional[str],
+        before: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        from utils.keep_rule import KINDS, verdict
+
+        if kind not in KINDS:
+            raise KicadToolError("keep_if_better", 'kind must be "completion" or "quality"')
+        if not callable(fn):
+            raise KicadToolError("keep_if_better", "fn must be a callable (e.g. a lambda)")
+        if before is None:
+            before = self.measure(None, True, DEFAULT_KEEP_TIMEOUT_SEC)
+        cp = self.checkpoint(label or f"keep-{kind}")
+        try:
+            value = fn()
+        except Exception as exc:
+            self.revert(cp["id"])
+            return {
+                "kept": False,
+                "reason": f"the step raised {type(exc).__name__}: {exc}",
+                "before": before,
+                "after": None,
+                "checkpoint": cp["id"],
+            }
+        after = self.measure(None, True, DEFAULT_KEEP_TIMEOUT_SEC)
+        try:
+            v = verdict(after, before, kind, secondary)
+        except ValueError as exc:
+            self.revert(cp["id"])
+            raise KicadToolError("keep_if_better", str(exc))
+        if not v["kept"]:
+            self.revert(cp["id"])
+        return {
+            "kept": v["kept"],
+            "reason": v["reason"],
+            "delta": v["delta"],
+            "before": before,
+            "after": after,
+            "checkpoint": cp["id"],
+            "value": value,
+        }
 
     # -- images ------------------------------------------------------------ #
 
@@ -1386,6 +1533,8 @@ class CodeModeCommands:
         error: Optional[BaseException] = None
 
         self._active = run
+        # Nested commands skip the board-file-changed note (#5n); this reply carries it.
+        self.iface._in_code_mode = True
         had_instance_saver = "_auto_save_board" in vars(self.iface)
         previous_saver = vars(self.iface).get("_auto_save_board")
         snapshot_patch = _SnapshotDedup.install(self.iface)
@@ -1451,6 +1600,7 @@ class CodeModeCommands:
                     pass
             snapshot_patch.uninstall()
             self._active = None
+            self.iface._in_code_mode = False
 
         try:
             return self._reply(run, value, has_value, error, code_lines)
@@ -1496,12 +1646,7 @@ class CodeModeCommands:
         if run.images:
             reply["images"] = [{"data": i.data, "mimeType": i.mime} for i in run.images]
         if run.remove_guard.count:
-            run.warnings.append(
-                f"board.Remove() detached {run.remove_guard.count} item(s) with their "
-                "ownership left in KiCad: KiCad's own Remove hands the item to Python, which "
-                "frees it and corrupts the worker (MCP_ISSUES #45). Delete items with "
-                "kicad.remove_items(uuids=[...]) instead."
-            )
+            run.warnings.append(run.remove_guard.warning())
         if run.images_dropped:
             run.warnings.append(
                 f"{run.images_dropped} image(s) not returned (maxImages={run.max_images})"

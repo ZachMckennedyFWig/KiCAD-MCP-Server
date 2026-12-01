@@ -1044,6 +1044,181 @@ def decap_coverage(
     return rows
 
 
+# --------------------------------------------------------------------------- #
+# Support-part placement rules (spec 4.3, MCP_ISSUES #65; BC_Player_v2 place_v2.py)
+# --------------------------------------------------------------------------- #
+
+EXPOSED_PAD_MM = 1.2  # a pad wider and taller than this is an exposed / thermal pad
+_CAP_UNITS = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "\u00b5": 1e-6, "m": 1e-3, "f": 1.0}
+
+
+def capacitance_f(value: str) -> Optional[float]:
+    """``100n`` / ``0.1uF`` / ``4u7`` / ``22pF`` -> farads (None when unreadable)."""
+    v = re.split(r"[\s/_,]", (value or "").strip().lower())[0].replace("f", "")
+    m = re.match(r"^(\d+(?:\.\d+)?)([pnu\u00b5m]?)(\d*)$", v)
+    if not m:
+        return None
+    num = m.group(1) + ("." + m.group(3) if m.group(3) else "")
+    try:
+        return float(num) * (_CAP_UNITS.get(m.group(2), 1.0) if m.group(2) else 1.0)
+    except ValueError:
+        return None
+
+
+def support_order_class(part: Dict[str, Any], kind: str) -> int:
+    """Placement order of a support part (lower first), after BC_Player_v2 place_v2.py:
+    0 small decaps (<= 220 nF, one pad on ground), 1 flying / bootstrap caps (part of
+    the hot loop, before the bulk caps take their spot), 2 other decaps, 3 crystals /
+    resonators, 4 crystal load caps (pF caps), 5 other caps, 6 the rest.
+    A part whose owner is another support part goes after that part (see
+    ``order_support_parts``)."""
+    ref = part.get("ref", "")
+    prefix = ref_prefix(ref)
+    value = str(part.get("value") or "")
+    cap = capacitance_f(value) if prefix == "C" else None
+    if kind == "decoupling":
+        return 0 if cap is not None and cap <= 220e-9 else 2
+    if kind == "flying":
+        return 1
+    if prefix in ("Y", "X", "XTAL") or re.search(r"\d\s*[kM]Hz", value, re.I):
+        return 3
+    if prefix == "C":
+        return 4 if cap is not None and cap <= 100e-12 else 5
+    return 6
+
+
+def order_support_parts(
+    refs: Sequence[str], keys: Dict[str, Tuple], owners: Dict[str, str]
+) -> List[str]:
+    """``refs`` sorted by ``keys`` with every part after its support-part owner
+    (``owners``: ref -> owner ref; owners outside ``refs`` are ignored)."""
+    pending = sorted(refs, key=lambda r: keys[r])
+    inside = set(refs)
+    done: set = set()
+    out: List[str] = []
+    while pending:
+        ready = [r for r in pending if owners.get(r) not in inside or owners.get(r) in done]
+        if not ready:  # an ownership cycle: keep the sort order
+            ready = pending[:1]
+        for r in ready:
+            pending.remove(r)
+            out.append(r)
+            done.add(r)
+    return out
+
+
+def links_cross(segs: Sequence[Tuple[Point, Point]]) -> bool:
+    """Two pad -> pin links that cross each other (a "swapped" 2-pad part)."""
+    if len(segs) != 2:
+        return False
+    (a, b), (c, d) = segs
+
+    def ccw(p: Point, q: Point, r: Point) -> float:
+        return (r[1] - p[1]) * (q[0] - p[0]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    return ccw(a, b, c) * ccw(a, b, d) < 0 and ccw(c, d, a) * ccw(c, d, b) < 0
+
+
+def links_length(segs: Sequence[Tuple[Point, Point]]) -> float:
+    return sum(_dist(a, b) for a, b in segs)
+
+
+def _is_exposed(pad: Dict[str, Any], centre: Point) -> bool:
+    if pad.get("w", 0.0) > EXPOSED_PAD_MM and pad.get("h", 0.0) > EXPOSED_PAD_MM:
+        return True
+    b = pad.get("bbox")
+    return bool(b) and b[0] <= centre[0] <= b[2] and b[1] <= centre[1] <= b[3]
+
+
+def rim_pads(part: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The part's numbered pads without its exposed / thermal pads."""
+    centre = (part["x"], part["y"])
+    return [p for p in part["pads"] if p.get("num") and not _is_exposed(p, centre)]
+
+
+def pad_pitch(part: Dict[str, Any]) -> float:
+    """Smallest centre distance between two rim pads (inf for fewer than two)."""
+    pts = [(p["x"], p["y"]) for p in rim_pads(part)]
+    best = math.inf
+    for i, a in enumerate(pts):
+        for b in pts[i + 1 :]:
+            d = _dist(a, b)
+            if 1e-6 < d < best:
+                best = d
+    return best
+
+
+def neighbour_pins(
+    owner: Dict[str, Any], at: Point, reach: Optional[float] = None
+) -> Dict[str, List[Point]]:
+    """Rim pins of ``owner`` near the pin at ``at``, by net: within 1.3 mm on a part with
+    more than 8 pads (fine pitch), else 3 mm (``reach`` overrides)."""
+    if reach is None:
+        reach = 1.3 if len(owner["pads"]) > 8 else 3.0
+    out: Dict[str, List[Point]] = {}
+    for p in rim_pads(owner):
+        if is_connected_net(p["net"]) and _dist((p["x"], p["y"]), at) <= reach + 1e-9:
+            out.setdefault(p["net"], []).append((p["x"], p["y"]))
+    return out
+
+
+def escape_lanes(
+    parts: Sequence[Dict[str, Any]],
+    lane_mm: float = 1.2,
+    pitch_max: float = 0.65,
+    min_pads: int = 8,
+    skip: Iterable[str] = (),
+) -> List[Dict[str, Any]]:
+    """A strip ``lane_mm`` deep in front of every rim pin of each fine-pitch part (pin
+    pitch <= ``pitch_max``, at least ``min_pads`` pads), pointing away from the part's
+    centre: ``[{ref, pin, net, side, box}]``. Only a part with a pad on the pin's net
+    may sit in it (a decap in front of its own supply pin); anything else would box the
+    pin in (MCP_ISSUES #65: C116 in front of VIN pin 9)."""
+    skip = set(skip)
+    out: List[Dict[str, Any]] = []
+    for part in parts:
+        if part["ref"] in skip or len(part["pads"]) < min_pads:
+            continue
+        if pad_pitch(part) > pitch_max + 1e-6:
+            continue
+        cx, cy = part["x"], part["y"]
+        for p in rim_pads(part):
+            net = p["net"]
+            if not is_connected_net(net):
+                continue
+            x0, y0, x1, y1 = p["bbox"]
+            dx, dy = (x0 + x1) / 2 - cx, (y0 + y1) / 2 - cy
+            if abs(dx) >= abs(dy):
+                box = (x1, y0 - 0.05, x1 + lane_mm, y1 + 0.05) if dx > 0 else (
+                    x0 - lane_mm, y0 - 0.05, x0, y1 + 0.05)  # fmt: skip
+            else:
+                box = (x0 - 0.05, y1, x1 + 0.05, y1 + lane_mm) if dy > 0 else (
+                    x0 - 0.05, y0 - lane_mm, x1 + 0.05, y0)  # fmt: skip
+            out.append(
+                {"ref": part["ref"], "pin": p["num"], "net": net, "side": part["side"],
+                 "box": box}
+            )  # fmt: skip
+    return out
+
+
+class LaneIndex:
+    """Escape lanes of one board side; ``blocking(shape, nets)`` lists the lanes a
+    courtyard would enter that belong to pins on none of ``nets``."""
+
+    def __init__(self, lanes: Sequence[Dict[str, Any]]):
+        self.lanes = list(lanes)
+        self.index = SpatialIndex(cell=2.0)
+        for k, lane in enumerate(self.lanes):
+            self.index.add(k, Shape.rect(*lane["box"]))
+
+    def __len__(self) -> int:
+        return len(self.lanes)
+
+    def blocking(self, shape: Shape, nets: Iterable[str]) -> List[Dict[str, Any]]:
+        nets = set(nets)
+        return [self.lanes[k] for k in self.index.hits(shape) if self.lanes[k]["net"] not in nets]
+
+
 def _natural_key(s: str) -> List[Any]:
     return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s or "")]
 
@@ -1145,6 +1320,51 @@ def edge_distance_toward(
     if not inside and behind:
         return max(behind)
     return None
+
+
+def board_region(outlines: Sequence[Sequence[Point]], holes: Sequence[Sequence[Point]] = ()) -> Any:
+    """The board as one shapely geometry (outer contours minus holes), or None when
+    shapely is unavailable or there is no outline."""
+    try:
+        from shapely.geometry import Polygon  # type: ignore[import-untyped]
+        from shapely.ops import unary_union  # type: ignore[import-untyped]
+    except Exception:  # pragma: no cover - shapely is a server dependency
+        return None
+    polys = [Polygon(o).buffer(0) for o in outlines if len(o) >= 3]
+    if not polys:
+        return None
+    region = unary_union(polys)
+    cut = [Polygon(h).buffer(0) for h in holes if len(h) >= 3]
+    if cut:
+        region = region.difference(unary_union(cut))
+    return region
+
+
+def outside_region(shape: Shape, region: Any, sample: float = 0.25) -> Tuple[float, float]:
+    """How much of ``shape`` lies outside the board ``region`` (``board_region``):
+    ``(depth, area)`` -- the farthest point of the outside part from the board and its
+    area (MCP_ISSUES #55: a part in a board notch overhangs by the notch depth, not by
+    the distance its bounding box reaches across the board)."""
+    from shapely.geometry import Point as SPoint  # type: ignore[import-untyped]
+    from shapely.geometry import Polygon  # type: ignore[import-untyped]
+    from shapely.ops import unary_union  # type: ignore[import-untyped]
+
+    mine = unary_union([Polygon(p).buffer(0) for p in shape.polys if len(p) >= 3])
+    out = mine.difference(region)
+    if out.is_empty or out.area < 1e-6:
+        return 0.0, 0.0
+    depth = 0.0
+    geoms = getattr(out, "geoms", [out])
+    for geo in geoms:
+        if geo.geom_type != "Polygon":
+            continue
+        ring = list(geo.exterior.coords)
+        pts: List[Point] = []
+        for a, b in zip(ring, ring[1:]):
+            pts += g.sample_segment(a, b, sample)
+        for pt in pts:
+            depth = max(depth, region.distance(SPoint(pt)))
+    return depth, out.area
 
 
 # --------------------------------------------------------------------------- #

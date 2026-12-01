@@ -38,7 +38,7 @@ Add a rectangular board outline.
 Add mounting holes at each corner, 3mm from the edges, 3mm diameter.
 ```
 
-**Tools used:** `set_board_size`, `add_board_outline`, `add_mounting_hole`
+**Tools used:** `set_board_size`, `add_board_outline`, `add_mounting_holes` (all corners in one call, copies of one footprint with fresh UUIDs) or `add_mounting_hole`
 
 ---
 
@@ -117,6 +117,28 @@ Align all resistors horizontally.
 ```
 
 **Tools:** `move_component`, `align_components`
+
+### Place for Routability (before routing)
+
+```
+Place U201's decaps and support parts next to their pins.
+Order the charger U101's inductor and caps around it (place_power_stage, dry run first).
+Remap U901's LED_CS / LED_SW outputs to a planar order and write it back to the schematic.
+Check whether U901's rotation is worth changing.
+```
+
+1. `place_supporting_parts` puts decaps and other support parts at the pin they serve.
+2. `place_power_stage {ic}` orders a converter's parts by optimisation: crossing-free fan-out,
+   short current-weighted connections, a small hot loop, datasheet rules as soft terms. Use
+   `dryRun` to see the before/after terms; `async: true` + `job_apply` for a long search.
+3. `plan_pin_swaps {ref, groups, apply: true, firmwareMap}` remaps swappable outputs (LED
+   driver channels, GPIO banks) by geodesic Hungarian assignment, swaps the labels in the
+   schematic, checks them through KiCad's netlist and writes the firmware map; then
+   `sync_schematic_to_board` (or `syncBoard: true`).
+4. `suggest_orientation {ref}` scores an IC's rotations by wrap travel and recommends keeping
+   the current one unless another clearly wins.
+
+**Tools:** `place_supporting_parts`, `place_power_stage`, `plan_pin_swaps`, `suggest_orientation`
 
 ### Route Traces
 

@@ -342,7 +342,13 @@ class ClearanceModel:
         return cls(rules, parse_clearance_rules(dru_text))
 
     def item(self, net: str, kind: str, layer: Optional[str]) -> Item:
-        classes = [self.rules.class_of(net)] if net else ["Default"]
+        if not net:
+            classes = ["Default"]
+        elif hasattr(self.rules, "classes_of"):
+            # every class KiCad merges into the net's composite (A.hasNetclass semantics)
+            classes = list(self.rules.classes_of(net))
+        else:
+            classes = [self.rules.class_of(net)]
         if "Default" not in classes:
             classes.append("Default")
         return {

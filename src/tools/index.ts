@@ -21,6 +21,8 @@ export { registerFootprintTools } from "./footprint.js";
 export { registerSymbolCreatorTools } from "./symbol-creator.js";
 export { registerFreeroutingTools } from "./freerouting.js";
 export { registerFinishingTools } from "./finishing.js";
+export { registerPowerFinishingTools } from "./power-finishing.js";
+export { registerCompletionTools } from "./completion.js";
 export { registerRoutingWorkflowTools } from "./routing-workflows.js";
 export { registerJobTools } from "./jobs.js";
 export { registerPartsRegistryTools } from "./parts-registry.js";

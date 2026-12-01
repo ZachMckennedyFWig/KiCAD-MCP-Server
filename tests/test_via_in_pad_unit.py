@@ -229,6 +229,10 @@ def test_audit_reply_is_summary_first(cmds):
     assert res["itemsCount"] == 6 and len(res["items"]) == 2 and res["itemsTruncated"]
     assert res["byFootprint"] == {"R_0603": 6}
     assert "another net's pad" in res["message"]
+    # Wishlist fab-options note: the same-net leftovers and POFV with its cost.
+    option = res["fabOption"]
+    assert option["vias"] == 5 and len(option["leftovers"]) == 2
+    assert option["leftoversCount"] == 5 and "POFV" in option["option"]
     bad = cmds.via_in_pad({"region": {"x1": 0, "y1": 0}})
     assert bad["success"] is False and "region" in bad["errorDetails"]
 

@@ -8,7 +8,9 @@ mechanical parts, cross-board connector nets), ``check_3d_models`` and
 ``at`` (x, y, rot), ``attrs`` (the ``attr`` tokens: smd, through_hole,
 board_only, exclude_from_pos_files, exclude_from_bom, dnp, ...), ``properties``,
 ``descr``, ``tags``, ``models`` ([{path, offset, scale, rotate, hidden}]) and
-``pads`` ([{number, type, x, y, net}], footprint-local coordinates, y down).
+``pads`` ([{number, type, shape, x, y, net, angle?, drill?, size?}], footprint-local
+coordinates, y down, in a .kicad_mod; a board stores pad ``at`` relative to the footprint
+position but with the absolute angle).
 """
 
 from __future__ import annotations
@@ -30,6 +32,8 @@ _DNP = re.compile(r"\(dnp(?:\s+yes)?\s*\)")
 _DESCR = re.compile(r"\(descr\s+" + _Q)
 _TAGS = re.compile(r"\(tags\s+" + _Q)
 _PAD = re.compile(r"\(pad\s+(?:" + _Q + r"|([^\s()]+))\s+(\w+)\s+(\w+)")
+_DRILL = re.compile(r"\(drill\s+(?:oval\s+)?(-?[\d.eE+-]+)(?:\s+(-?[\d.eE+-]+))?")
+_SIZE = re.compile(r"\(size\s+(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)")
 _NET = re.compile(r"\(net\s+(?:\d+\s+)?" + _Q)
 _MODEL = re.compile(r"\(model\s+(?:" + _Q + r"|([^\s()]+))")
 _XYZ = r"\(xyz\s+(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)\s*\)"
@@ -113,16 +117,23 @@ def parse_footprint(block: str) -> Dict[str, Any]:
                 continue
             at = _AT.search(child)
             net = _NET.search(child)
-            fp["pads"].append(
-                {
-                    "number": unescape_sexpr_string(m.group(1) or m.group(2) or ""),
-                    "type": m.group(3),
-                    "shape": m.group(4),
-                    "x": float(at.group(1)) if at else 0.0,
-                    "y": float(at.group(2)) if at else 0.0,
-                    "net": unescape_sexpr_string(net.group(1)) if net else "",
-                }
-            )
+            pad: Dict[str, Any] = {
+                "number": unescape_sexpr_string(m.group(1) or m.group(2) or ""),
+                "type": m.group(3),
+                "shape": m.group(4),
+                "x": float(at.group(1)) if at else 0.0,
+                "y": float(at.group(2)) if at else 0.0,
+                "net": unescape_sexpr_string(net.group(1)) if net else "",
+            }
+            if at and at.group(3):
+                pad["angle"] = float(at.group(3))
+            drill = _DRILL.search(child)
+            if drill:
+                pad["drill"] = tuple(float(v) for v in drill.groups() if v is not None)
+            size = _SIZE.search(child)
+            if size:
+                pad["size"] = (float(size.group(1)), float(size.group(2)))
+            fp["pads"].append(pad)
         elif kind == "model":
             m = _MODEL.match(child)
             if not m:

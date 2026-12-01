@@ -5,6 +5,8 @@ import {
   LONG_COMMAND_TIMEOUT_MS,
   LONG_RUNNING_COMMANDS,
   AUTOROUTE_OVERHEAD_MS,
+  AUTOROUTE_GRADE_MS,
+  AUTOROUTE_DEFAULT_ATTEMPTS,
   JLCPCB_DOWNLOAD_TIMEOUT_MS,
   CHECK_COMMANDS,
   CHECK_COMMAND_TIMEOUT_MS,
@@ -16,6 +18,12 @@ import {
   computeTimeoutGrace,
   defaultTimeout,
   parseToolTimeoutOverrides,
+  RUN_PARALLEL_OVERHEAD_MS,
+  DRC_RUN_BUDGET_SECONDS,
+  ROUTE_NETS_APPLY_OVERHEAD_MS,
+  REROUTE_DEFAULT_SECONDS,
+  REROUTE_OVERHEAD_MS,
+  COMPLETION_WINDOW_OVERHEAD_MS,
 } from "../src/command-timeout.js";
 
 describe("computeCommandTimeout", () => {
@@ -98,6 +106,27 @@ describe("computeCommandTimeout", () => {
     it("tolerates a missing params object", () => {
       expect(computeCommandTimeout("autoroute")).toBe(LONG_COMMAND_TIMEOUT_MS);
     });
+
+    it("follows the orchestrated job budget: default attempts, grading, repairDrc", () => {
+      const base = 900 * 1000 * AUTOROUTE_DEFAULT_ATTEMPTS + AUTOROUTE_OVERHEAD_MS;
+      expect(computeCommandTimeout("autoroute", { timeout: 900, importMode: "always" })).toBe(
+        base + AUTOROUTE_DEFAULT_ATTEMPTS * AUTOROUTE_GRADE_MS,
+      );
+      expect(
+        computeCommandTimeout("autoroute", {
+          timeout: 900,
+          attempts: 2,
+          repairDrc: true,
+          repairSeconds: 100,
+        }),
+      ).toBe(900 * 1000 * 2 + AUTOROUTE_OVERHEAD_MS + 2 * AUTOROUTE_GRADE_MS + 1_000_000);
+    });
+
+    it("returns quickly for async runs (the job has its own budget)", () => {
+      expect(computeCommandTimeout("autoroute", { async: true, timeout: 7200 })).toBe(
+        MEDIUM_COMMAND_TIMEOUT_MS,
+      );
+    });
   });
 });
 
@@ -163,10 +192,104 @@ describe("per-tool timeouts (MCP_ISSUES #4 / #5m)", () => {
     expect(computeCommandTimeout("route_diff_pair", { maxSeconds: 5 }, env)).toBe(
       MEDIUM_COMMAND_TIMEOUT_MS,
     );
-    expect(computeCommandTimeout("route_nets", {}, env)).toBe(120 * 1000 + SCRIPT_OVERHEAD_MS);
+    // route_nets: the search, then the checks of the written copper, audit and save
+    expect(computeCommandTimeout("route_nets", {}, env)).toBe(
+      120 * 1000 + ROUTE_NETS_APPLY_OVERHEAD_MS,
+    );
     // Python clamps maxSeconds to 1500 s, and so does the bridge.
     expect(computeCommandTimeout("route_nets", { maxSeconds: 99999 }, env)).toBe(
-      1500 * 1000 + SCRIPT_OVERHEAD_MS,
+      1500 * 1000 + ROUTE_NETS_APPLY_OVERHEAD_MS,
+    );
+    // MCP_ISSUES #57: a 600 s route_nets keeps its reply (more than 600 s + 60 s)
+    expect(computeCommandTimeout("route_nets", { maxSeconds: 600 }, env)).toBeGreaterThan(
+      (600 + 120) * 1000,
+    );
+  });
+
+  it("gives route_connection {rerouteWith: 'freerouting'} both budgets plus two DRC runs", () => {
+    expect(
+      computeCommandTimeout(
+        "route_connection",
+        { ripupRadius: 2, rerouteWith: "freerouting", maxSeconds: 60, rerouteSeconds: 900 },
+        env,
+      ),
+    ).toBe((60 + 900) * 1000 + REROUTE_OVERHEAD_MS);
+    expect(
+      computeCommandTimeout(
+        "route_connection",
+        { ripupRadius: 2, rerouteWith: "freerouting" },
+        env,
+      ),
+    ).toBe(
+      Math.max(
+        (60 + REROUTE_DEFAULT_SECONDS) * 1000 + REROUTE_OVERHEAD_MS,
+        LONG_COMMAND_TIMEOUT_MS,
+      ),
+    );
+    // without ripupRadius the option does nothing: the plain A* budget
+    expect(computeCommandTimeout("route_connection", { rerouteWith: "freerouting" }, env)).toBe(
+      MEDIUM_COMMAND_TIMEOUT_MS,
+    );
+  });
+
+  it("gives a synchronous run_parallel its job timeouts in waves of workers", () => {
+    // No jobs: still long-running (so the bridge offers notifyFile with its own async).
+    expect(computeCommandTimeout("run_parallel", {}, env)).toBe(LONG_COMMAND_TIMEOUT_MS);
+    // async:true only stages the copies and starts the pool.
+    expect(computeCommandTimeout("run_parallel", { async: true, jobs: [{}] }, env)).toBe(
+      MEDIUM_COMMAND_TIMEOUT_MS,
+    );
+    // 3 jobs (default 1800 s) on 3 workers: one wave.
+    expect(computeCommandTimeout("run_parallel", { jobs: [{}, {}, {}] }, env)).toBe(
+      1800 * 1000 + RUN_PARALLEL_OVERHEAD_MS,
+    );
+    // 4 jobs on 2 workers, longest first: waves of (3000, 2000) and (1000, 600).
+    const jobs = [{ timeout: 600 }, { timeout: 3000 }, { timeout: 1000 }, { timeout: 2000 }];
+    expect(computeCommandTimeout("run_parallel", { jobs, workers: 2 }, env)).toBe(
+      (3000 + 1000) * 1000 + RUN_PARALLEL_OVERHEAD_MS,
+    );
+    // Python clamps a job timeout to 6 h.
+    expect(computeCommandTimeout("run_parallel", { jobs: [{ timeout: 1e9 }] }, env)).toBe(
+      21_600 * 1000 + RUN_PARALLEL_OVERHEAD_MS,
+    );
+  });
+
+  it("gives the completion tools maxSeconds plus one window (spec 3.4/3.5)", () => {
+    // complete_opens / resolve_boxed_pins: default maxSeconds 14400 + budget 900 + overhead.
+    for (const cmd of ["complete_opens", "resolve_boxed_pins"]) {
+      expect(computeCommandTimeout(cmd, {}, env)).toBe(
+        (14_400 + 900) * 1000 + COMPLETION_WINDOW_OVERHEAD_MS,
+      );
+      expect(computeCommandTimeout(cmd, { maxSeconds: 600, budget: 300 }, env)).toBe(
+        (600 + 300) * 1000 + COMPLETION_WINDOW_OVERHEAD_MS,
+      );
+      expect(computeCommandTimeout(cmd, { async: true }, env)).toBe(MEDIUM_COMMAND_TIMEOUT_MS);
+      expect(computeCommandTimeout(cmd, { dryRun: true }, env)).toBe(CHECK_COMMAND_TIMEOUT_MS);
+    }
+    expect(computeCommandTimeout("plan_escapes", {}, env)).toBe(LONG_COMMAND_TIMEOUT_MS);
+    expect(computeCommandTimeout("apply_escape_template", {}, env)).toBe(
+      MEDIUM_COMMAND_TIMEOUT_MS,
+    );
+    expect(computeCommandTimeout("apply_escape_template", { reroute: true }, env)).toBe(
+      900 * 1000 + COMPLETION_WINDOW_OVERHEAD_MS,
+    );
+    expect(computeCommandTimeout("resolve_hotspot", { orders: 2 }, env)).toBe(
+      3 * CHECK_COMMAND_TIMEOUT_MS,
+    );
+  });
+
+  it("waits only for route_board's staging: it always runs as a worker job", () => {
+    expect(computeCommandTimeout("route_board", {}, env)).toBe(2 * MEDIUM_COMMAND_TIMEOUT_MS);
+    // the routing budgets are the job's, not the bridge's
+    expect(
+      computeCommandTimeout("route_board", { budgetGlobal: 7200, finishBudget: 14400 }, env),
+    ).toBe(2 * MEDIUM_COMMAND_TIMEOUT_MS);
+    // keepAttemptBoards alone makes autoroute orchestrated (graded attempts)
+    expect(computeCommandTimeout("autoroute", { keepAttemptBoards: 2, attempts: 2 }, env)).toBe(
+      Math.max(
+        2 * 300 * 1000 + AUTOROUTE_OVERHEAD_MS + 2 * AUTOROUTE_GRADE_MS,
+        LONG_COMMAND_TIMEOUT_MS,
+      ),
     );
   });
 
@@ -182,6 +305,28 @@ describe("per-tool timeouts (MCP_ISSUES #4 / #5m)", () => {
       LONG_COMMAND_TIMEOUT_MS,
     );
     expect(computeCommandTimeout("via_in_pad", {}, env)).toBe(MEDIUM_COMMAND_TIMEOUT_MS);
+  });
+
+  it("budgets the DRC runs of the DRC-checked finishing tools (spec 3.1, 3.2, 3.8)", () => {
+    const drc = DRC_RUN_BUDGET_SECONDS * 1000;
+    // nudge: no per-via route searches, three DRC runs.
+    expect(computeCommandTimeout("fix_via_in_pad", { mode: "nudge" }, env)).toBe(
+      Math.max(3 * drc + SCRIPT_OVERHEAD_MS, LONG_COMMAND_TIMEOUT_MS),
+    );
+    expect(computeCommandTimeout("fix_via_in_pad", { mode: "auto" }, env)).toBe(
+      (540 + 15) * 1000 + 3 * drc + SCRIPT_OVERHEAD_MS,
+    );
+    // widen_tracks is always long enough for `async`; class mode: 2 + factors x rounds DRCs.
+    expect(computeCommandTimeout("widen_tracks", {}, env)).toBe(LONG_COMMAND_TIMEOUT_MS);
+    expect(computeCommandTimeout("widen_tracks", { toClassWidth: true }, env)).toBe(
+      6 * drc + SCRIPT_OVERHEAD_MS,
+    );
+    expect(
+      computeCommandTimeout("widen_tracks", { toClassWidth: true, revertOnDrc: false }, env),
+    ).toBe(LONG_COMMAND_TIMEOUT_MS);
+    expect(computeCommandTimeout("repair_slivers", {}, env)).toBe(
+      (3 * DRC_RUN_BUDGET_SECONDS + 5 * 20) * 1000 + SCRIPT_OVERHEAD_MS,
+    );
   });
 
   it("extends GUI waits by their own seconds parameters", () => {

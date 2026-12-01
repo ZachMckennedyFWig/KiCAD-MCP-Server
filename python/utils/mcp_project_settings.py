@@ -9,6 +9,9 @@ pcbnew rewrites). Keys in use:
   ``router.neck_width_um``; the A* router: near pads).
 - ``drcExclusions``: ``[{"type": ..., "refs": [...], "reason": ...}]``, accepted DRC findings.
 - ``mechanical``: placement constraints (intentional overhangs, edge distances).
+- ``fabPackage``: ``fab_package`` options saved for later runs; its ``crossBoardNets`` (net
+  names/globs or connector ref groups) also names the cable nets of a panel for the routing
+  tools and DRC summaries (``utils.board_outlines``).
 - ``netTags``: ``{"<net or net class>": ["switching" | "keepShort", ...]}``, read by the A* router's
   length sanity check.
 
@@ -81,3 +84,11 @@ def net_tags(any_project_file: str) -> Dict[str, list]:
         for k, v in value.items()
         if v
     }
+
+
+def cross_board_nets(any_project_file: str) -> list:
+    """The ``crossBoardNets`` items ``fab_package`` saved (``fabPackage.crossBoardNets``): net
+    names/globs or connector ref groups such as ``["J701", "J801"]``."""
+    fab = load(any_project_file).get("fabPackage")
+    value = fab.get("crossBoardNets") if isinstance(fab, dict) else None
+    return list(value) if isinstance(value, list) else []

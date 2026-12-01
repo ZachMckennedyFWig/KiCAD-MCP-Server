@@ -35,6 +35,7 @@ export const toolCategories: ToolCategory[] = [
       "get_stackup",
       "set_stackup_layer",
       "add_mounting_hole",
+      "add_mounting_holes",
       "add_board_text",
       "list_graphics",
       "delete_graphic",
@@ -192,6 +193,7 @@ export const toolCategories: ToolCategory[] = [
       "relabel_net",
       "list_schematic_rectangles",
       "set_schematic_rectangle",
+      "set_schematic_paper",
     ],
   },
   {
@@ -323,13 +325,14 @@ export const toolCategories: ToolCategory[] = [
   {
     name: "board_repair",
     description:
-      "Copper repair after routing: plane vias for leftover plane-net gaps, merging close same-net vias, merging a routed board copy back by region (UUIDs kept), merging duplicate/collinear track fragments, widening tracks where clearance allows, fresh UUIDs for items sharing one, pin escape audit, decoupling-cap orientation check, routed-length detour report, and finding / moving vias that sit in SMD pads",
+      "Copper repair after routing: plane vias for leftover plane-net gaps, merging close same-net vias, merging a routed board copy back by region (UUIDs kept), merging duplicate/collinear track fragments, widening tracks where clearance allows (or to class width, DRC-checked), repairing router clearance slivers, fresh UUIDs for items sharing one, pin escape audit, decoupling-cap orientation check, routed-length detour report, and finding / moving vias that sit in SMD pads",
     tools: [
       "drop_plane_vias",
       "merge_close_vias",
       "merge_routes",
       "dedupe_tracks",
       "widen_tracks",
+      "repair_slivers",
       "fix_duplicate_uuids",
       "escape_audit",
       "check_decap_orientation",
@@ -337,6 +340,12 @@ export const toolCategories: ToolCategory[] = [
       "via_in_pad",
       "fix_via_in_pad",
     ],
+  },
+  {
+    name: "power",
+    description:
+      "Power finishing: current-capacity check of power paths (bottleneck width, IPC-2221 width, via capacity at each layer change), parallel vias where a layer change carries too little, corridor pours that widen power routes, and the whole sequence as one keep-if-not-worse step",
+    tools: ["check_current", "add_parallel_vias", "power_corridors", "power_finish"],
   },
   {
     name: "inspection",
@@ -359,12 +368,12 @@ export const toolCategories: ToolCategory[] = [
   {
     name: "autoroute",
     description: "Freerouting autorouter: automatic PCB routing via Specctra DSN/SES",
-    tools: ["autoroute", "export_dsn", "import_ses", "check_freerouting"],
+    tools: ["autoroute", "route_board", "export_dsn", "import_ses", "check_freerouting"],
   },
   {
     name: "routing_workflows",
     description:
-      "Routing workflows: plane fan-out (stub + via per plane pad), grid A* single-connection and bus router, length report, serpentine length tuning",
+      "Routing workflows: plane fan-out (stub + via per plane pad), grid A* single-connection and bus router, length report, serpentine length tuning, post-route audit; finishing the last opens keep-if-better: escape planning for fine-pitch ICs (signal and plane pins jointly), escape-first completion windows and corridor windows for long opens, boxed-pin jobs (escape template or joint planner), hotspot rip-and-reorder",
     tools: [
       "fanout_to_planes",
       "route_connection",
@@ -373,12 +382,18 @@ export const toolCategories: ToolCategory[] = [
       "tune_length",
       "route_nets",
       "route_diff_pair",
+      "route_audit",
+      "plan_escapes",
+      "complete_opens",
+      "resolve_boxed_pins",
+      "apply_escape_template",
+      "resolve_hotspot",
     ],
   },
   {
     name: "placement",
     description:
-      "Placement workflows: group transforms that carry their copper, supporting-part placement around ICs, overlap resolution, support-part proximity audit, per-pin decap coverage, free-space query, connector orientation, mechanical edge/overhang checks, restoring a region from a reference board copy",
+      "Placement workflows: group transforms that carry their copper, supporting-part placement around ICs, power-stage placement by optimisation, planar pin swaps written back to the schematic, IC rotation by wrap travel, overlap resolution, support-part proximity audit, per-pin decap coverage, free-space query, connector orientation, mechanical edge/overhang checks, restoring a region from a reference board copy",
     tools: [
       "transform_group",
       "place_supporting_parts",
@@ -389,6 +404,9 @@ export const toolCategories: ToolCategory[] = [
       "footprint_orientation",
       "check_mechanical",
       "restore_region",
+      "place_power_stage",
+      "plan_pin_swaps",
+      "suggest_orientation",
     ],
   },
   {
@@ -400,8 +418,8 @@ export const toolCategories: ToolCategory[] = [
   {
     name: "jobs",
     description:
-      "Background jobs for long tools (autoroute async, ...): status with progress/log tail/stall flag, list, cancel, apply the result",
-    tools: ["job_status", "job_list", "job_cancel", "job_apply"],
+      "Background jobs for long tools (autoroute async, ...): status with progress/log tail/stall flag, list, cancel, apply the result; run_parallel worker pool (jobs on private board copies side by side, keep the best)",
+    tools: ["job_status", "job_list", "job_cancel", "job_apply", "run_parallel"],
   },
   {
     name: "variants",
@@ -424,7 +442,7 @@ export const toolCategories: ToolCategory[] = [
   {
     name: "footprint",
     description:
-      "Footprint creation and 3D models: create a footprint, edit its pads, copy a 3D model into the project, attach 3D models to footprint files or to placed footprints, audit which 3D models are missing, attach EasyEDA STEP models by LCSC number",
+      "Footprint creation and 3D models: create a footprint, edit its pads, copy a 3D model into the project, attach 3D models to footprint files or to placed footprints, audit which 3D models are missing or misaligned (floating, sunk, outside the courtyard), attach EasyEDA STEP models by LCSC number (pad-matched and seated), copy a stock footprint into the project library with its EasyEDA model",
     tools: [
       "create_footprint",
       "edit_footprint_pad",
@@ -433,7 +451,9 @@ export const toolCategories: ToolCategory[] = [
       "add_component_3d_model",
       "import_lcsc_footprint",
       "check_3d_models",
+      "check_3d_alignment",
       "attach_lcsc_models",
+      "localize_footprint",
     ],
   },
   {
@@ -481,9 +501,10 @@ export const toolCategories: ToolCategory[] = [
   {
     name: "gui-driver",
     description:
-      "GUI-driver: drive KiCad's live GUI (menus, toolbars, dialogs, plugins) over a token-gated localhost helper. Opt-in — deploy with install_gui_driver and enable via KICAD_GUI_DRIVER_ENABLE. Destructive items are advisory-flagged, not gated.",
+      "GUI-driver: drive KiCad's live GUI (menus, toolbars, dialogs, plugins) over a token-gated localhost helper. Opt-in — deploy with install_gui_driver (remove with uninstall_gui_driver) and enable via KICAD_GUI_DRIVER_ENABLE. Destructive items are advisory-flagged, not gated.",
     tools: [
       "install_gui_driver",
+      "uninstall_gui_driver",
       "kicad_gui_tree",
       "kicad_gui_click",
       "kicad_run_action_plugin",

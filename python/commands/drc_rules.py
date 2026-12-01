@@ -42,6 +42,7 @@ from utils.kicad_dru import (
     remove_rule_spans,
     write_dru_atomic,
 )
+from utils.subprocess_flags import windows_no_console_flags
 
 logger = logging.getLogger("kicad_interface")
 
@@ -437,6 +438,7 @@ class DrcRuleCommands:
                         stderr=subprocess.PIPE,
                         stdin=subprocess.DEVNULL,
                         text=True,
+                        creationflags=windows_no_console_flags(),
                     ),
                     out_json,
                 )

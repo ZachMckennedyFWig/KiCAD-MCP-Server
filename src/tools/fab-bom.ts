@@ -171,7 +171,7 @@ Returns {reference?, filters:{subcategory, package, library, parametricClass}, c
   server.tool(
     "fab_package",
     `One-call JLCPCB fabrication package (MCP_ISSUES F3). Writes into outputDir: gerbers/ (all copper, mask, paste, silk, Edge.Cuts, job file, Excellon PTH/NPTH + Gerber X2 drill maps) and <board>_gerbers_JLCPCB.zip (only this run's plot files: files earlier runs wrote into gerbers/ are replaced, any other file there is named in a warning and never zipped or counted); <board>_BOM_JLCPCB.csv (Comment, Designator, Footprint, LCSC Part #; one row per LCSC number, with a warning when one number appears under several values/footprints); <board>_CPL_JLCPCB.csv (Designator, Mid X, Mid Y, Layer, Rotation, from kicad-cli pos, mm) with the JLC rotation-correction table applied (SOT-23 +180, QFN/SOIC/TSSOP +270, ...; configurable, every correction is listed; footprints imported from EasyEDA/LCSC are already in JLC orientation and get no table correction); <board>_HAND_SOLDER_parts.csv (every handSolder ref: not assembled, still listed with LCSC; DNP ones marked DNP; unknown refs warned about); <board>-pos.csv; <board>_fab_report.json.
-Warnings list every QFN/DFN/BGA/QFP/LGA and polarised 2-pin part (diodes, LEDs, polarised caps, marked inductors) to verify in JLC's placement preview (rotationVerify), and parts Economic PCBA refuses (SMD aluminium electrolytics, THT; parts on both sides). rotationOverrides, expectedUnconnected, crossBoardNets and parityIgnorePrefixes are saved in <project>.kicad_mcp.json and reused on later runs (persist:false to not save).
+Warnings list every QFN/DFN/BGA/QFP/LGA and polarised 2-pin part (diodes, LEDs, polarised caps, marked inductors) to verify in JLC's placement preview (rotationVerify), and parts Economic PCBA refuses (SMD aluminium electrolytics, THT; parts on both sides). Parts the footprint-name table turned are listed there too (the right correction depends on the LCSC part, MCP_ISSUES #9), each with applied{degrees, rule}. Rotation per part, first that applies: rotationOverrides {ref}, lcscRotationOverrides {LCSC} (the project's table), EasyEDA footprints (none), a small built-in table of parts checked in JLC's preview (rule 'known C...'), easyedaPolarity:'apply' (a diode/polarised cap whose cached EasyEDA symbol numbers the cathode/+ pin 2: +180; by default only suggested in rotationVerify[].suggest), the footprint-name table. rotationOverrides, lcscRotationOverrides, expectedUnconnected, crossBoardNets and parityIgnorePrefixes are saved in <project>.kicad_mcp.json and reused on later runs (persist:false to not save). Vias left in SMD pads get a fab-option note (checks.viaInPad.fabOption: JLC POFV, filled & capped, with its cost impact for the layer count).
 Also runs the fee/stock report (jlc_bom_report), DRC (project rules, schematic parity, saved zone fills) and ERC, re-checks stored assert_connectivity sets and schematic/board parity. Unconnected items on cross-board nets and parity findings on mechanical footprints (exclude_from_bom + exclude_from_pos_files, or parityIgnorePrefixes) are reported as accepted, not blockers. Counts vias inside SMD pads (counts.viaInPad, checks.viaInPad; a warning, not a blocker; exposed/thermal pads exempt). An explicit boardPath is always the board packaged (e.g. a panel), even with projectPath; the message names it. Reads the SAVED board and schematic; never modifies the design. Takes up to a few minutes on large boards.
 Returns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerberFiles, bom, cpl, handSolder, pos, report}, counts{bomLines, assembledParts, cplRows, handSolderLines, gerberFiles, drillFiles, viaInPad, missingLcsc, lcscConflicts, standardOnlyLines, rotationVerify, easyedaFootprints}, rotationCorrections[{ref, package, kicad, jlc, rule}] (first limit), rotationVerify[{ref, package, reason}], rotationOverrides, settings, fees{totals, byStatus, lines}, checks{drc{..., accepted, crossBoardNets}, erc, connectivity, parity{..., ignoredMechanical}, viaInPad{flagged, drillInside, touching, sameNet, otherNet}}, assembly (counts)}; detail:'full' for the whole report.`,
     {
@@ -201,6 +201,18 @@ Returns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerbe
             .describe(
               "Per-ref rotation correction in degrees, e.g. {U7: 0, D3: 180} (replaces the table for that ref). Merged into the overrides saved in <project>.kicad_mcp.json and reused on later runs; null removes a saved one",
             ),
+          lcscRotationOverrides: z
+            .record(z.string(), z.number().nullable())
+            .optional()
+            .describe(
+              "Per-LCSC-part rotation correction in degrees, e.g. {C7420330: 180}, for every ref with that LCSC number (a ref override wins). The project's own table: saved in <project>.kicad_mcp.json; null removes an entry",
+            ),
+          easyedaPolarity: z
+            .enum(["suggest", "apply", "off"])
+            .optional()
+            .describe(
+              "Diodes/LEDs/polarised caps whose cached EasyEDA symbol numbers the cathode/+ pin 2 (JLC's model likely turned 180): suggest (default, rotationVerify[].suggest), apply (+180 in the CPL) or off",
+            ),
           expectedUnconnected: z
             .array(z.union([z.string(), z.array(z.string())]))
             .optional()
@@ -223,7 +235,7 @@ Returns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerbe
             .boolean()
             .optional()
             .describe(
-              "Save rotationOverrides / expectedUnconnected / crossBoardNets / parityIgnorePrefixes into <project>.kicad_mcp.json (default true)",
+              "Save rotationOverrides / lcscRotationOverrides / expectedUnconnected / crossBoardNets / parityIgnorePrefixes into <project>.kicad_mcp.json (default true)",
             ),
           rotationTable: z
             .union([
@@ -231,7 +243,9 @@ Returns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerbe
               z.array(z.object({ pattern: z.string(), degrees: z.number() })),
             ])
             .optional()
-            .describe("Footprint-name regex -> degrees; 'default' (built-in table) or 'none'"),
+            .describe(
+              "Footprint-name regex -> degrees; 'default' (built-in table) or 'none' (also turns off the built-in per-LCSC table)",
+            ),
           zip: z.boolean().optional().describe("Zip the Gerber/drill files (default true)"),
           runChecks: z
             .boolean()
@@ -343,6 +357,7 @@ Returns {a, b, files[], board:{footprints, tracks, vias, zones}, schematic:{symb
     "run_pcbnew_script",
     `EXECUTES ARBITRARY PYTHON CODE with the server's permissions (MCP_ISSUES I3 escape hatch). The code runs in a separate KiCad-Python subprocess against a fresh load of the board from disk (not the server's in-memory board), with a hard timeout.
 Predefined: board (pcbnew.BOARD), pcbnew, args (your 'args' object), mm(v)/to_mm(v) unit helpers, footprint(ref), fpid_of(fp) ('Lib:Name', safe when GetFPID is broken), load_footprint('Lib:Name') / place_footprint(spec, ref, x_mm, y_mm, rot, layer) (list specs in preloadFootprints so they load before the board: KiCad 10 SWIG trap), zone_layers(zone), add_zone(net, layer, [[x,y],...] mm, priority, clearance, min_width, name), refill(), check(obj, cls). Set 'result = ...' or 'return ...' at top level to return JSON.
+board.Remove(item) on any container (board, footprint, group) detaches the item but leaves it owned by KiCad while the script runs (KiCad's own Remove breaks later SWIG calls in the script, MCP_ISSUES #31; reply.removeRedirected counts them); board.Delete(item) deletes for good.
 save=true saves the board atomically only if the file did not change meanwhile, then the server reloads its in-memory board from it (refused while the loaded board has unsaved changes unless discardUnsaved=true). Not available in readonly/manufacturing modes.
 Returns {success, returnValue, stdout, stderr, error?, traceback?, saved, durationSec}.`,
     {

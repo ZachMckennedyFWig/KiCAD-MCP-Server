@@ -24,6 +24,9 @@ types-Pillow>=10.0.0
 # Pre-commit hooks
 pre-commit>=3.3.0
 
+# Optional compiled A* build tool (npm run build:native; also needs Rust's cargo)
+maturin>=1.5,<2.0
+
 # Development utilities
 ipython>=8.14.0
 ipdb>=0.13.13

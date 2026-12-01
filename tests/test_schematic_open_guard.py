@@ -361,6 +361,19 @@ _NOT_SCHEMATIC_WRITERS = {
             "add_board_text",
             "add_layer",
             "add_mounting_hole",
+            "add_mounting_holes",
+            # Power finishing and the worker pool write boards only (MCP_UPGRADE_SPEC 3.3, 3.7).
+            "add_parallel_vias",
+            "apply_escape_template",
+            "complete_opens",
+            "plan_escapes",
+            "repair_slivers",
+            "resolve_boxed_pins",
+            "resolve_hotspot",
+            "route_board",
+            "power_corridors",
+            "power_finish",
+            "run_parallel",
             "add_zone",
             "add_copper_keepout",
             "clear_board_outline",
@@ -433,6 +446,8 @@ _NOT_SCHEMATIC_WRITERS = {
             "place_supporting_parts",
             "resolve_overlaps",
             "restore_region",
+            # stage_placement (board-placement.ts)
+            "place_power_stage",
         ],
         "writes the board",
     ),
@@ -521,6 +536,7 @@ _NOT_SCHEMATIC_WRITERS = {
     **dict.fromkeys(
         [
             "install_gui_driver",
+            "uninstall_gui_driver",
             "kicad_gui_click",
             "kicad_gui_click_atspi",
             "kicad_gui_screenshot",

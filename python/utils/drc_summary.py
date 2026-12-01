@@ -22,7 +22,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from utils.rect_params import SPELLINGS as RECT_SPELLINGS
 from utils.rect_params import rect_from_mapping
@@ -548,18 +548,36 @@ def summarize_unconnected(
     bridge_mm: float = DEFAULT_POUR_BRIDGE_MM,
     list_pairs: int = 0,
     top_nets: Optional[int] = 15,
+    is_cross: Optional[Callable[[Dict[str, Any]], bool]] = None,
 ) -> Dict[str, Any]:
-    """``{total, byNet, real:{count, byNet}, pourDependent:{count, byNet, reasons}, pairs?}``.
+    """``{total, realOpens, crossesBoards:{count, byNet?}, byNet, real:{count, byNet},
+    pourDependent:{count, byNet, reasons}, pairs?}``.
 
-    ``byNet`` maps keep the ``top_nets`` largest nets (None: all). ``pairs`` lists the first
-    ``list_pairs`` *real* missing connections as text lines, signal nets before pour nets.
+    ``is_cross`` tells a missing connection between two board outlines of a panel (a cable
+    net, MCP_ISSUES #70; ``utils.board_outlines``): those are counted in ``crossesBoards`` and
+    left out of ``realOpens`` (= total - crossesBoards, the keep rule's number) and of the
+    real/pour-dependent split. ``byNet`` maps keep the ``top_nets`` largest nets (None: all).
+    ``pairs`` lists the first ``list_pairs`` *real* missing connections as text lines, signal
+    nets before pour nets.
     """
-    pour, real = classify_unconnected(unconnected, ctx, pour_nets, fine_pitch_mm, bridge_mm)
+    cross: List[Dict[str, Any]] = []
+    rest: List[Dict[str, Any]] = list(unconnected)
+    if is_cross is not None:
+        cross = [v for v in unconnected if is_cross(v)]
+        rest = [v for v in unconnected if not any(v is c for c in cross)]
+    pour, real = classify_unconnected(rest, ctx, pour_nets, fine_pitch_mm, bridge_mm)
     by_net = group_unconnected_by_net(unconnected)
     out: Dict[str, Any] = {
         "total": len(unconnected),
+        "realOpens": len(unconnected) - len(cross),
+        "crossesBoards": {"count": len(cross)},
         "byNet": dict(list(by_net.items())[:top_nets] if top_nets else by_net.items()),
     }
+    if cross:
+        out["crossesBoards"]["byNet"] = group_unconnected_by_net(cross, top_nets)
+        out["crossesBoards"][
+            "note"
+        ] = "missing connections between board outlines: open by design (a cable joins them)"
     if top_nets and len(by_net) > top_nets:
         out["netsOmitted"] = len(by_net) - top_nets
     out["real"] = {"count": len(real), "byNet": group_unconnected_by_net(real, top_nets)}

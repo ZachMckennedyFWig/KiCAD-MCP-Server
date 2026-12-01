@@ -26,6 +26,8 @@ FAKE_CHILD = textwrap.dedent("""
         time.sleep(30)
     if code == "fail":
         res = {"ok": False, "error": "ValueError: bad", "traceback": "Traceback..."}
+    if code == "remove":
+        res["removeRedirected"] = 2
     if code == "touch-board":
         with open(req["boardPath"], "a", encoding="utf-8") as fh:
             fh.write("\\n")
@@ -117,6 +119,12 @@ def test_save_guards(board, fake_child):
     assert ipc.run_pcbnew_script({"code": "x"})["success"]
 
 
+def test_redirected_removals_are_reported(board, fake_child):
+    r = ScriptRunnerCommands(FakeIface(board)).run_pcbnew_script({"code": "remove"})
+    assert r["success"] and r["removeRedirected"] == 2
+    assert "board.Remove() detached 2 item(s)" in r["warnings"][0]
+
+
 def test_argument_errors(board):
     cmds = ScriptRunnerCommands(FakeIface(None))
     assert not cmds.run_pcbnew_script({})["success"]
@@ -198,3 +206,33 @@ def test_real_pcbnew_script_reads_moves_and_saves(tmp_path):
         {"code": f"p = footprint({ref!r}).GetPosition()\nresult = [to_mm(p.x), to_mm(p.y)]\n"}
     )
     assert check["returnValue"] == [12.5, 34.25]
+
+
+@pytest.mark.integration
+def test_real_board_remove_in_a_script_keeps_swig_typed(tmp_path):
+    """MCP_ISSUES #31: after board.Remove(fp) the script's later lookups returned bare
+    SwigPyObjects. The child's RemoveGuard keeps ownership in KiCad, so they stay typed."""
+    board = _demo_board(tmp_path)
+    if board is None or not _child_has_pcbnew():
+        pytest.skip("KiCad demos or pcbnew for the script interpreter not available")
+    r = ScriptRunnerCommands(FakeIface(board)).run_pcbnew_script(
+        {
+            "code": (
+                "fps = sorted(board.GetFootprints(), key=lambda f: f.GetReference())\n"
+                "gone = fps[0].GetReference()\n"
+                "board.Remove(fps[0])\n"
+                "del fps\n"
+                "import gc; gc.collect()\n"
+                "left = list(board.GetFootprints())\n"
+                "other = board.FindFootprintByReference(left[0].GetReference())\n"
+                "result = {'gone': gone, 'left': len(left),"
+                " 'typed': all(isinstance(f, pcbnew.FOOTPRINT) for f in left),"
+                " 'other': type(other).__name__, 'pads': type(other.Pads()).__name__}\n"
+            ),
+            "timeout": 120,
+        }
+    )
+    assert r["success"], r
+    assert r["removeRedirected"] == 1
+    v = r["returnValue"]
+    assert v["typed"] and v["other"] == "FOOTPRINT" and v["pads"] != "SwigPyObject"

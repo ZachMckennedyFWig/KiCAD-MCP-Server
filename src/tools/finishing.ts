@@ -232,11 +232,11 @@ export function registerFinishingTools(server: McpServer, callKicadScript: Funct
     "cleanup_dangling",
     "Trim dangling track stubs back to their last junction (pad, via, track or zone contact) instead of deleting whole segments, repeating along a stub chain, " +
       "and remove vias that connect to nothing or only to one stub track (stitching vias inside a same-net zone are kept). " +
-      "Vias connected on one layer only (DRC via_dangling: the tracks enter and leave on the same layer, no pad, no same-net zone) are replaced by a plain joint of those tracks (replaceCornerVias, default true: nothing changes electrically and the via only cost a hole). " +
+      "Vias connected on one layer only (DRC via_dangling: the tracks enter and leave on the same layer, no pad, no same-net zone) are replaced by a plain joint of those tracks (replaceCornerVias, default true: nothing changes electrically and the via only cost a hole); each joined track is first checked against other-net copper with the exact clearance checker (net-class, .kicad_dru and own clearances, holes, board edge) and the via is kept when a joint would come too close (cornerViasKept, keptCornerVias). " +
       "Stale fan-out (staleFanout): tracks/vias, often locked, that overlap another net's pad and touch no pad of their own net (their pad moved away; KiCad does not call them dangling because the end sits in pad copper, yet they are a short) are listed by default ('report'); 'remove' deletes the fan-out ones (vias, and tracks ending on a same-net via or at most 2 mm long), 'ignore' skips the check. " +
       "Dangling ends are the ones KiCad's DRC reports (track_dangling). The result is checked against KiCad connectivity: if any net has more separate pad groups " +
       "or the unconnected count rose, every change is rolled back (success=false, rolledBack=true). " +
-      "Units mm. Returns {removedTracks, trimmedTracks, removedVias, replacedCornerVias, unresolved, staleFanout:{count, removed, items}, connectivity:{unconnectedBefore,unconnectedAfter,netsWorse}, actions (first `limit`), saved}.",
+      "Units mm. Returns {removedTracks, trimmedTracks, removedVias, replacedCornerVias, keptCornerVias, unresolved, clearanceNew:{count, items} (moved tracks now closer to other-net copper than allowed), staleFanout:{count, removed, items}, connectivity:{unconnectedBefore,unconnectedAfter,netsWorse}, actions (first `limit`), saved, drc (with drcDelta)}.",
     {
       nets: z.array(z.string()).optional().describe("Only these nets (default: all)"),
       region: region.optional().describe("Only items with a point inside this rectangle (mm)"),
@@ -263,6 +263,12 @@ export function registerFinishingTools(server: McpServer, callKicadScript: Funct
         .boolean()
         .optional()
         .describe("Report what would change without changing the board"),
+      drcDelta: z
+        .boolean()
+        .optional()
+        .describe(
+          "After saving, run KiCad DRC and report the new and resolved items (drc.new); slower",
+        ),
     },
     async (args: any) => asText(await callKicadScript("cleanup_dangling", args)),
   );

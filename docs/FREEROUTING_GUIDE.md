@@ -124,10 +124,16 @@ Run the full autorouting workflow (export DSN, route, import SES).
 | `maxPasses` | number | No | 20 | Maximum routing passes |
 | `timeout` | number | No | 300 | Seconds to wait for Freerouting. It is killed after that, and nothing it routed is kept |
 | `jobTimeout` | number | No | `timeout` minus 10 % (60–120 s); none when `timeout` < 120 s | Seconds Freerouting may route before it stops by itself and writes what it has (`--router.job_timeout`). Needs Freerouting 2.4 or later (older versions stop but write no session file). `0` passes no budget |
-| `routerSettings` | object | No | none | Freerouting settings for this run, e.g. `{"autorouter.priority_net_classes": ["DIFF"], "autorouter.plane_as_priority": true}`. Each is passed as `--router.<name>=<value>`. Freerouting skips a setting it does not know (a typo, or one the installed jar lacks) and keeps routing; those come back in `router_settings_rejected`. `autorouter.priority_net_classes` and `autorouter.plane_as_priority` are on Freerouting master only (merged 2026-11-07), not in a v2 release. With `attempts` above 1 the thread count (`max_threads`, `autorouter.max_threads`, `optimizer.max_threads`) is refused: best-of-N runs single-threaded so the attempts stay comparable |
+| `routerSettings` | object | No | none | Freerouting settings for this run, e.g. `{"autorouter.priority_net_classes": ["DIFF"], "autorouter.plane_as_priority": true}`. Each is passed as `--router.<name>=<value>`. Freerouting skips a setting it does not know (a typo, or one the installed jar lacks) and keeps routing; those come back in `router_settings_rejected`. `autorouter.priority_net_classes` and `autorouter.plane_as_priority` are on Freerouting master only (merged 2026-11-07), not in a v2 release. They override autoroute's own defaults (see "Routing-quality defaults"). With a build other than the fast one and `attempts` above 1 the thread count (`max_threads`, `autorouter.max_threads`, `optimizer.max_threads`) is refused: those builds run best-of-N single-threaded |
 | `kicadRules` | boolean | No | true | Pass the board's `.kicad_dru` and `.kicad_pro` to Freerouting in `-de` (see below). `false` leaves them out |
-| `attempts` | number | No | 1 | Best-of-N: run Freerouting N times with varied max passes and import the best-scoring result |
-| `parallelAttempts` | number or `"auto"` | No | `auto`: `KICAD_MCP_AUTOROUTE_PARALLEL`, else one per physical core | How many of those attempts run at the same time. Freerouting routes on one thread, so this is what puts the other cores to work. `1` runs them one after another |
+| `attempts` | number | No | 1 (direct); cores/4, at most 4, in orchestrated mode (cores/6, at most 3, with `region` or `nets`) | Best-of-N: N real Freerouting runs, each with cores/N threads, its own output and its own user-data folder (they share the read-only DSN); the best is imported and every attempt's score is in `attempts[]` (see below) |
+| `parallelAttempts` | number or `"auto"` | No | `auto`: `KICAD_MCP_AUTOROUTE_PARALLEL`, else one per physical core | How many of those attempts run at the same time; each gets the thread budget divided by this number. `1` runs them one after another |
+| `signalLayers` | string[] | No | every layer except inner planes | Copper layers tracks may use (the others get `(active off)`) |
+| `autoSignalLayers` | boolean | No | true | Without `signalLayers`, leave off inner layers whose pours cover at least 50 % of the board |
+| `ripUpNets` / `ripUpRegion` | string[] / box | No | none | Delete that unlocked copper (on the staged copy) before routing; orchestrated |
+| `keepPlaneFanout` | boolean | No | true | With a rip-up: keep the vias and stubs (<= 2 mm) of plane nets not named in `ripUpNets` |
+| `repairDrc` / `repairSeconds` | boolean / number | No | false / 300 | Rip the DRC-flagged copper of the result and re-route it with `route_nets`, kept only if better |
+| `postImport` | string[] | No | none | `["viaInPadNudge"]`: `fix_via_in_pad {mode: 'nudge'}` on the result, kept only if better |
 
 **KiCad custom rules.** A DSN carries only the net-class clearances. The board's custom rules
 (`.kicad_dru`: isolation between voltage domains, larger or smaller clearances in an area) and
@@ -152,11 +158,152 @@ default neck width the larger of the minimum track width and the minimum connect
 When Freerouting stops at its time budget, the result has `time_budget_reached: true` and the board holds
 the partial routing; `run_drc` lists what is still unconnected.
 
+#### Routing-quality defaults (upgrade spec 2.1-2.3, 2.9; MCP_ISSUES #56, #67, #69, #73, #74)
+
+The BC_Player lab found results that pass KiCad's DRC and are still poor. `autoroute` now sends
+the fast build (any `routerSettings` key of the same name wins; the reply lists what was applied
+in `options.routerDefaults` / `routerDefaults`):
+
+- `autorouter.start_necked = false`. With it on, a connection that needed a neck-down was
+  routed at the neck width end to end (lab E11: power copper under its class width 640 -> 21 mm
+  with it off, same opens and DRC).
+- `neck_width_by_class` (2.6.1-fast.2 and later): each net class necks to its own width, not to
+  the narrowest width of the design. A class with a `neckDown` setting (`set_neck_down`) uses
+  it; any other class necks to half its track width, but not below the board's minimum track
+  width. The `mcp_neckdown_*` rules are left out of the `.kicad_dru` copy Freerouting reads (it
+  applied their courtyard-scoped minimums everywhere); KiCad's DRC still uses them.
+- `autorouter.via_in_pad = false`, `autorouter.via_touching_pad = false`, and
+  `(control (via_at_smd off))` in the DSN: no vias in SMD pads. Turning either setting on in
+  `routerSettings` writes `(via_at_smd on)` instead.
+- Hole clearance: the DSN has no `min_hole_clearance`. A via whose copper ring is narrower than
+  `min_hole_clearance` minus the smallest copper clearance (net classes, board minimum,
+  `.kicad_dru` minimums) is exported that much larger, so copper Freerouting keeps clear of the
+  enlarged via is `min_hole_clearance` from the drill; the session's padstacks are scaled back
+  before KiCad imports them (`dsn.quality.holeClearance`).
+- Custom pads (solder jumpers) are exported 5 um larger: KiCad's DSN writes their arcs as chords
+  up to 4.3 um inside the pad, and Freerouting left 0.002-0.003 mm clearance slivers (#74).
+- Inner layers whose filled zones cover at least 50 % of the board are planes and get no
+  tracks (`layers.leftOff`); outer layers always stay. A plane layer that still carries track
+  is reported in `warnings`, and the audit has track length per layer.
+- Cable nets (pads in different Edge.Cuts outlines of a panel) are split into one DSN net per
+  board, so Freerouting does not chase the gap; their wiring and planes follow by position and
+  the session is renamed back before the import (`dsn.quality.cableNets`). Real opens leave the
+  cable gaps out (`realOpens`, `crossesBoards`).
+
+#### Best-of-N (spec 2.5, #71)
+
+`attempts: N` starts N Freerouting processes side by side (one shared read-only DSN, separate outputs), each with the
+thread budget (logical cores, or `KICAD_MCP_WORKER_THREADS` inside a `run_parallel` job)
+divided by the number running at once. Freerouting's passes are deterministic, but runs bounded
+by time are not (fan-out and search time limits, CPU load), so with the fast build the
+attempts get the same pass limit and, when `passes`/`maxPasses` are not given in orchestrated
+mode, a pass limit of 1000: the time budget ends them. In orchestrated mode each attempt is
+imported into its own board copy, zones refilled, and graded by real opens (KiCad's
+unconnected count minus cross-board pairs), then DRC errors, then under-width power copper (mm);
+the best one is imported. `attempts[]` lists every attempt's score (`realOpens`, `drcErrors`,
+`underWidthMm`, `viaInPad`, `boundedBy`, `best`), and `job_status` reports each grade as it
+finishes. Lab E10: best of 4 four-thread runs 52 opens, one 15-thread run 58.
+`keepAttemptBoards: K` also returns the routed board copies of the K best attempts
+(`attemptBoards: [{attempt, rank, board, grade}]`, best first) so a caller can finish several
+global routes (`route_board`'s `finishTopK`); they live in the job's stage folder until the job
+is applied or pruned.
+
+#### Rip-up, region windows and repair (spec 2.9, 2.11; #56, #58, #59)
+
+Freerouting never rips wiring it did not create in its own run, whatever the DSN marks it.
+`ripUpNets` / `ripUpRegion` delete that unlocked copper on the staged copy first (every selector
+given must match, as in `unroute`); the plane fan-out of other nets and locked copper stay, and
+the power corridor zones (`PWR_*`) touching the region are suspended and rebuilt after the
+import. Ripped nets are routed. The decision compares with the board as it was before the rip.
+In `region` mode the plane fan-out (vias and <= 2 mm stubs of nets with a zone) inside the
+region is exported fixed; the reply's `region` says what was removed and what was re-routed
+(copper per net inside the region before and after, `ripped`) and the opens inside the region
+before and after; `importMode: if_better` refuses a result whose opens inside the region rose.
+`repairDrc: true` takes the best result, runs `repair_slivers` when the build has it, rips the
+copper the DRC flags (`unroute {fromDrc}`) and re-routes those nets with `route_nets` in a worker
+process, on a copy; the repair is kept only when real opens and DRC errors do not rise and one of
+them falls (`postImport.repairDrc`). `postImport: ["viaInPadNudge"]` runs
+`fix_via_in_pad {mode: 'nudge'}` the same way (skipped with a note on a build without that mode).
+
+Every reply, and `job_apply` of an autoroute job, carries `audit`: `underWidth` (mm, segments,
+per net), `viaInPad` (count and the first few), `trackPerLayer`, `realOpens` and
+`crossesBoards`.
+
 **Example:**
 
 ```
 Autoroute the current board using Freerouting with a 5-minute timeout.
 ```
+
+### `route_board`
+
+The whole routing method of the upgrade spec (section 1, Stage B and Stage C; 3.6) as one
+background job. The call stages the board and returns `{jobId}` at once (it always runs async;
+pass `notifyFile` to be told when it ends).
+
+```
+route_board {budgetGlobal: 7200, attempts: 4, signalLayers: 'auto', finishTopK: 2,
+             finish: ['slivers', 'targeted', 'cableNets', 'completeOpens', 'corridors',
+                      'boxedPins', 'slivers', 'widen', 'viaInPad', 'powerFinish'],
+             powerPaths?, templateSource?, skipGlobal?, stages?, keepStates: true, logFile?,
+             workDir?, finishBudget: 14400, hotNets?, dryRun?}
+```
+
+1. **Stage B**: `autoroute` on the whole board (`attempts` real runs side by side, `budgetGlobal`
+   seconds each, graded by real opens, DRC errors and under-width) with
+   `keepAttemptBoards: finishTopK`. `stages.global` adds autoroute parameters (`routerSettings`,
+   `parallelAttempts`, `freeroutingJar`, ...). `skipGlobal: true` finishes the current routing
+   instead.
+2. **Stage C**: the `finishTopK` best attempts are finished side by side on the worker pool (one
+   hidden backend process per candidate, each on its own copy). Each stage takes a checkpoint, runs
+   its tool through the dispatcher by name, measures the board once (KiCad DRC with refilled zones;
+   the "after" is the next stage's "before") and is kept or reverted by the keep rule: completion
+   stages (`targeted`, `cableNets`, `completeOpens`, `corridors`, `boxedPins`) need fewer real
+   opens and no more DRC errors; quality stages (`slivers`, `widen`, `viaInPad`, `powerFinish`) no
+   more of either (`widen` must also lower the under-width mm, `viaInPad` the via-in-pad count). A
+   stage with nothing to do (no opens, no DRC errors, no under-width copper, no vias in pads) is
+   skipped; a stage whose tool this build lacks is skipped with a note; a stage that raises or
+   whose tool fails is reverted and logged, and the chain goes on; a stage that changed nothing is
+   not measured.
+
+| Stage | Tool(s) |
+|---|---|
+| `slivers` | `repair_slivers` |
+| `targeted` | `plan_escapes {onlyBare, fixedAll, commit}` (when present), then `route_connection` per open net (`keepIf: fewerUnconnected`, up to 6 connections, 30 s, grid 0.05), then `route_nets` on the nets left; cable nets excluded (lab `e6.targeted_finish`) |
+| `cableNets` | the same A* on the open cable nets: each board's own piece (cross-board pairs are skipped by the A* tools; lab `e12_cable.py`) |
+| `completeOpens` | `complete_opens {rounds: 2, corridor: true}` |
+| `corridors` | the corridor windows for long opens: a no-op when `completeOpens` runs with `corridor` (the default), else `complete_opens {corridor: true}`. Not the power corridors. |
+| `boxedPins` | `resolve_boxed_pins {sourceBoard: templateSource}` |
+| `widen` | `widen_tracks {toClassWidth: true}` |
+| `viaInPad` | `fix_via_in_pad {mode: 'auto'}` |
+| `powerFinish` | `power_finish {pathsFile or paths: powerPaths}`; always moved last (spec A9) |
+
+`stages.<stage>` merges parameters into that stage's tool call (`targeted` / `cableNets` take
+`{routeConnection, routeNets, planEscapes, tries, budget}`, `false` turns a sub-step off).
+Inside a candidate's pool worker the window tools run synchronously
+(`complete_opens {parallel: false}`: a pool worker cannot start a nested pool), with the run's `signalLayers`
+and their own window log (`complete_opens.jsonl`, `resolve_boxed_pins.jsonl`) beside the
+candidate's `stages.jsonl`; a default option the build's tool does not declare is dropped.
+
+**Log and states.** One JSONL line per stage (`{run, candidate, stage, index, kind, before,
+after, kept, reason, seconds, info, state?}`, plus `global` and `result` lines) is appended to
+`logFile` (default `<board>.route_board.jsonl`) while the job runs; `job_status` shows each
+candidate's stage. With `keepStates` (default) the board after every kept stage is saved as
+`<workDir>/states/<candidate>/<NN>_<stage>.kicad_pcb` (`workDir` defaults to
+`<board folder>/route_board/<board>_<time>`).
+
+**Result** (summary first): `message`, `best`, `final` (the section 8 audit of the kept
+candidate: `realOpens`, `drcErrorCount`, `drcErrors`, `vias`, `trackMm`, `underWidthMm`,
+`viaInPad`, `underWidth` per net, `trackPerLayer`, `hotLoops` per switch-node / bootstrap net
+(mm, vias, mean / min width; `hotNets` names others), `currentFlags` from `powerFinish`,
+`openNets`), `stages` (`[{stage, kept, opens: [before, after], drc, underWidthMm?, viaInPad?,
+vias?, s, reason}]`), `candidates`, `global.attempts`, `workDir`, `logFile`, `states`.
+`job_apply {jobId}` writes the best finished board into the open board (snapshot first; refused
+when the board changed since the start unless `importAnyway`). `job_cancel` stops between
+stages: each candidate finishes the stage it is in (one still busy 10 minutes later is killed with
+its processes) and the job ends with the best state so far, which `job_apply` can still write; a
+cancel during Stage B keeps Freerouting's best route, unfinished. `dryRun` returns the plan with
+each stage's tool and availability.
 
 ### `export_dsn`
 
@@ -297,7 +444,8 @@ routing from scratch):
 - **Best-of-N in parallel.** `attempts: 8` runs the eight attempts side by side
   (`parallelAttempts`, default one per physical core): 2243 s of routing took
   292 s of wall time. Each attempt is a little slower than alone (shared memory
-  bandwidth), so expect roughly 5-7x on eight cores rather than 8x.
+  bandwidth), so expect roughly 5-7x on eight cores rather than 8x. With the
+  fast build each attempt gets cores / N threads.
 - **The optimizer uses all cores again.** `autoroute` now names the optimizer
   thread count on every run; before, a count of 1 saved in Freerouting's
   settings file by an earlier best-of-N run could cap it.
@@ -329,5 +477,7 @@ sudo usermod -aG docker $USER
 ## Source Files
 
 - TypeScript tool definitions: `src/tools/freerouting.ts`
-- Python implementation: `python/commands/freerouting.py`
+- Python implementation: `python/commands/freerouting.py`, `autoroute_pipeline.py`
+  (orchestrated runs), `autoroute_quality.py` (defaults and DSN/SES rewrites),
+  `autoroute_worker.py` (pcbnew steps on board copies)
 - Tests: `tests/test_freerouting.py`

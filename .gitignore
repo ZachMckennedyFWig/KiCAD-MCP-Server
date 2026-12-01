@@ -37,6 +37,11 @@ htmlcov/
 .dmypy.json
 dmypy.json
 
+# Optional compiled A* (npm run build:native): build output, never committed
+native/**/target/
+*.pyd
+*.whl
+
 # Virtual Environments
 venv/
 .venv/

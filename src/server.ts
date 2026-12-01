@@ -36,10 +36,15 @@ import { registerFreeroutingTools } from "./tools/freerouting.js";
 import { registerRoutingWorkflowTools } from "./tools/routing-workflows.js";
 import { registerBoardRepairTools } from "./tools/board-repair.js";
 import { registerPlacementTools } from "./tools/board-placement.js";
+import { registerStagePlacementTools } from "./tools/stage-placement.js";
 import { registerJobTools } from "./tools/jobs.js";
+import { registerParallelTools } from "./tools/parallel.js";
+import { registerRouteBoardTools } from "./tools/route-board.js";
 import { registerEagleTools } from "./tools/eagle.js";
 import { registerPcbImportTools } from "./tools/pcb-import.js";
 import { registerFinishingTools } from "./tools/finishing.js";
+import { registerPowerFinishingTools } from "./tools/power-finishing.js";
+import { registerCompletionTools } from "./tools/completion.js";
 import { registerVariantTools } from "./tools/variants.js";
 import { registerValidationTools } from "./tools/validation.js";
 import { registerFabBomTools } from "./tools/fab-bom.js";
@@ -286,10 +291,16 @@ function findPythonExecutable(scriptPath: string): string {
     const kicadPythonVersions = ["3.9", "3.10", "3.11", "3.12", "3.13"];
 
     // Standard KiCAD installation paths
+    // Same list, same order as _macos_bundle_candidates() in
+    // python/utils/kicad_roots.py, so the interpreter picked here and the
+    // libraries/kicad-cli picked there come from the same install.
     const kicadAppPaths = [
       "/Applications/KiCad/KiCad.app",
-      "/Applications/KiCAD/KiCad.app", // Alternative capitalization
+      "/Applications/KiCad.app", // App dragged straight into /Applications (#543)
       `${process.env.HOME}/Applications/KiCad/KiCad.app`, // User Applications folder
+      `${process.env.HOME}/Applications/KiCad.app`,
+      "/Applications/KiCAD/KiCad.app", // Alternative capitalization
+      `${process.env.HOME}/Applications/KiCad/KiCAD.app`,
     ];
 
     // Check all KiCAD app locations with all Python versions
@@ -609,14 +620,19 @@ export class KiCADMcpServer implements WorkerControl {
     registerRoutingWorkflowTools(server, this.callKicadScript.bind(this));
     registerBoardRepairTools(server, this.callKicadScript.bind(this));
     registerPlacementTools(server, this.callKicadScript.bind(this));
+    registerStagePlacementTools(server, this.callKicadScript.bind(this));
     registerJobTools(server, this.callKicadScript.bind(this), this.backgroundCalls, {
       deferAfterMs: this.deferAfterMs,
       progressIntervalMs: this.progressIntervalMs,
       pythonPollMs: this.jobPollMs,
     });
+    registerParallelTools(server, this.callKicadScript.bind(this));
+    registerRouteBoardTools(server, this.callKicadScript.bind(this));
     registerEagleTools(server, this.callKicadScript.bind(this));
     registerPcbImportTools(server, this.callKicadScript.bind(this));
     registerFinishingTools(server, this.callKicadScript.bind(this));
+    registerPowerFinishingTools(server, this.callKicadScript.bind(this));
+    registerCompletionTools(server, this.callKicadScript.bind(this));
     registerVariantTools(server, this.callKicadScript.bind(this));
     registerValidationTools(server, this.callKicadScript.bind(this));
     registerFabBomTools(server, this.callKicadScript.bind(this));

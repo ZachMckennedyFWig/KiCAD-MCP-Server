@@ -6,6 +6,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { rectBox, RECT_SPELLINGS } from "./rect-schema.js";
 
 export function registerFreeroutingTools(server: McpServer, callKicadScript: Function) {
   // Full autoroute: export DSN -> run Freerouting -> import SES
@@ -19,7 +20,7 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
   // unrouted count to zero.
   server.tool(
     "autoroute",
-    "Run Freerouting autorouter on the current PCB. Exports to Specctra DSN, runs Freerouting CLI, and imports the routed SES result. Requires freerouting.jar and the Java version it was built for (21+; Freerouting 2.4.x needs 25), or Docker/Podman (see check_freerouting). Set `attempts` > 1 to run best-of-N: Freerouting is invoked multiple times with varied `--max-passes`, each result is scored by (nets_routed * 1000 + segments, +50000 bonus when every `targetNets` entry routed), and the winning SES is imported. Single-attempt behaviour is unchanged when `attempts` is omitted. Orchestrated mode (any of async, nets, lockExisting, stripRuleAreas, forbidRegionsForNets, region, passes, stallTimeout, importMode, evaluate, lockRouted; signalLayers, layerTraceCosts, routerSettings and jobTimeout work in both modes). With the fast Freerouting build, attempts that differ only in passes run as one run (deterministic, best board kept), job_cancel stops Freerouting gracefully and keeps its best result so far (apply it with job_apply), and the result lists Freerouting's clearance violations (freerouting.violations / freeroutingViolations). In orchestrated mode the in-memory board is staged to a temp copy, the DSN is exported from that disk copy and rewritten (pour-only keepouts stripped, subset/locking), Freerouting's log is streamed (stall detection), the SES is imported into a copy, zones are refilled and KiCad DRC evaluates it; the board file is replaced only if accepted (importMode) and unchanged since the start. Returns {pipeline:'orchestrated', freerouting:{attempts:[{unroutedReportedByFreerouting, stopReason,...}]}, kicad:{before:{unconnected, unconnectedByNet, drcErrors}, after:{...}}, drcDelta:{newCount, resolvedCount, new, resolved}, decision:{import, reason}, applied, logTail, dsn:{ruleAreas, netFilter, lockedWiring}} or, with async, {jobId}.",
+    "Run Freerouting autorouter on the current PCB. Exports to Specctra DSN, runs Freerouting CLI, and imports the routed SES result. Requires freerouting.jar and the Java version it was built for (21+; Freerouting 2.4.x needs 25), or Docker/Podman (see check_freerouting). Routing-quality defaults (MCP_ISSUES #67/#69/#73/#56/#74, fast build): autorouter.start_necked false, no vias in SMD pads (via_in_pad/via_touching_pad false and (via_at_smd off) in the DSN), each net class necks to its own width (neck_width_by_class, 2.6.1-fast.2+), via padstacks exported large enough to keep min_hole_clearance, custom pads grown 5 um, the set_neck_down .kicad_dru rules kept from Freerouting; routerSettings override them (options.routerDefaults). Inner layers whose pours cover >= 50% of the board are left off by default (layers.leftOff; autoSignalLayers: false keeps them). Nets with pads on two boards of a panel (cable nets) are split into one net per board outline in the DSN and mapped back on import. attempts: N real Freerouting runs side by side, each with cores/N threads (KICAD_MCP_WORKER_THREADS inside a pool job), each graded on its own board copy by real opens (KiCad DRC, cable gaps left out), then DRC errors, then under-width power copper; the best is imported and every attempt's score is in attempts[]. Orchestrated mode (any of async, nets, lockExisting, stripRuleAreas, forbidRegionsForNets, region, passes, stallTimeout, importMode, evaluate, lockRouted, ripUpNets, ripUpRegion, repairDrc, postImport, keepAttemptBoards) defaults attempts to cores/4 (max 4) for a whole board, fewer for a region or net subset: the in-memory board is staged to a temp copy (ripUpNets/ripUpRegion delete that copper there first; plane fan-out and locked copper kept; power corridors suspended and rebuilt), the DSN is exported and rewritten, Freerouting's log is streamed, the SES is imported into copies, zones refilled, KiCad DRC evaluates them; optional postImport ['viaInPadNudge'] and repairDrc run on the best copy, each kept only if better; the board file is replaced only if accepted (importMode keep rule; a region run is refused when opens inside the region rise) and unchanged since the start. Every reply (and job_apply) carries audit:{underWidth, viaInPad, trackPerLayer, realOpens, crossesBoards}. Returns {pipeline:'orchestrated', attempts:[{attempt, realOpens, drcErrors, underWidthMm, viaInPad, best}], audit, layers, region?:{copperBefore, copperAfter, netsWithLessCopper, netsRerouted, opensBefore, opensAfter}, ripUp?, postImport?, kicad:{before, after}, drcDelta, decision:{import, reason}, applied, freerouting:{attempts, violations}} or, with async, {jobId}; job_status reports each attempt's grade as it finishes.",
     {
       boardPath: z.string().optional().describe("Path to .kicad_pcb file (default: current board)"),
       freeroutingJar: z
@@ -53,13 +54,13 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
         .min(1)
         .optional()
         .describe(
-          "Number of Freerouting runs to try (default: 1 — backward-compatible). When > 1, runs best-of-N: scores each attempt by routing completeness and keeps the SES with the highest score. The attempts run side by side (see parallelAttempts), so on a multi-core PC N attempts take about as long as one. Recommended: 3–5 for dense boards, or one per physical core.",
+          "Number of real Freerouting runs (best-of-N, MCP_ISSUES #71). Default: 1 in the direct mode; in orchestrated mode cores/4 (max 4) for a whole board, cores/6 (max 3) with region or nets. The runs go side by side (parallelAttempts), each with its share of the cores and its own outputs. Multi-threaded Freerouting runs bounded by time differ, so best-of-N picks between real alternatives: without passes/maxPasses the orchestrated attempts are bounded by the time budget. Orchestrated attempts are graded on their own board copy by real opens, DRC errors and under-width mm (attempts[] in the reply); the direct mode ranks by Freerouting's routed nets.",
         ),
       parallelAttempts: z
         .union([z.number().int().min(1), z.literal("auto")])
         .optional()
         .describe(
-          "How many best-of-N attempts run at the same time (default 'auto': KICAD_MCP_AUTOROUTE_PARALLEL, else one per physical core). Freerouting's routing stage uses a single thread, so running attempts in parallel is what uses the other cores. 1 runs them one after another.",
+          "How many best-of-N attempts run at the same time (default 'auto': KICAD_MCP_AUTOROUTE_PARALLEL, else one per physical core). With the fast build each running attempt gets the thread budget (logical cores, or KICAD_MCP_WORKER_THREADS) divided by this number. 1 runs them one after another.",
         ),
       targetNets: z
         .array(z.string())
@@ -85,7 +86,7 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
         )
         .optional()
         .describe(
-          'Freerouting router settings for this run, by the names in Freerouting\'s docs/settings.md under `router`; each is passed as --router.<name>=<value>, a list joined with commas. Examples: {"autorouter.priority_net_classes": ["DIFF", "ANALOG"]} routes those net classes first and keeps other nets from ripping them; {"autorouter.plane_as_priority": true} gives each plane pad a via of its own into its plane (the plane\'s layer must be of type power); {"autorouter.ignore_net_classes": ["HV"]}. Which settings exist depends on the Freerouting version: priority_net_classes and plane_as_priority are on Freerouting master only (merged 2026-11-07), not in a v2 release. Freerouting skips a setting it does not know and keeps routing; the reply lists those in router_settings_rejected. Use maxPasses and jobTimeout for those two. With attempts above 1 the thread count (max_threads, autorouter.max_threads, optimizer.max_threads) is refused: best-of-N runs single-threaded so the attempts stay comparable.',
+          'Freerouting router settings for this run, by the names in Freerouting\'s docs/settings.md under `router`; each is passed as --router.<name>=<value>, a list joined with commas. Examples: {"autorouter.priority_net_classes": ["DIFF", "ANALOG"]} routes those net classes first and keeps other nets from ripping them; {"autorouter.plane_as_priority": true} gives each plane pad a via of its own into its plane (the plane\'s layer must be of type power); {"autorouter.ignore_net_classes": ["HV"]}. Which settings exist depends on the Freerouting version: priority_net_classes and plane_as_priority are on Freerouting master only (merged 2026-11-07), not in a v2 release. Freerouting skips a setting it does not know and keeps routing; the reply lists those in router_settings_rejected. Use maxPasses and jobTimeout for those two. The autoroute defaults (autorouter.start_necked false, autorouter.via_in_pad / via_touching_pad false, neck_width_by_class) give way to any value given here. With a build other than the fast one and attempts above 1 the thread count (max_threads, autorouter.max_threads, optimizer.max_threads) is refused: those builds run best-of-N single-threaded.',
         ),
       routeNets: z
         .array(z.string())
@@ -221,6 +222,53 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
         .boolean()
         .optional()
         .describe("Lock the newly routed tracks/vias (default false)"),
+      autoSignalLayers: z
+        .boolean()
+        .optional()
+        .describe(
+          "Without signalLayers, leave off the inner copper layers whose filled zones cover at least 50% of the board area (planes; MCP_ISSUES #67). Outer layers always stay. The reply says which layers were left off (layers.leftOff) and warns when a plane layer still carries track. Default true; false routes on every layer.",
+        ),
+      ripUpNets: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "Delete these nets' unlocked tracks and vias (names or globs) before routing, so Freerouting re-plans them (it never rips wiring it did not create, MCP_ISSUES #59). Done on the staged copy: the board is unchanged unless the result is accepted. With ripUpRegion only their copper touching the region goes. The plane fan-out of other nets and locked copper are kept; power corridor zones (PWR_*) touching the region are suspended and rebuilt after the import. Ripped nets are added to nets. Reply: ripUp {removed, keptPlaneFanout, corridorsSuspended}.",
+        ),
+      ripUpRegion: rectBox
+        .optional()
+        .describe(
+          `Delete the unlocked tracks/vias touching this box (${RECT_SPELLINGS}) before routing (see ripUpNets). Plane fan-out (vias and stubs of nets with a zone) is kept.`,
+        ),
+      keepPlaneFanout: z
+        .boolean()
+        .optional()
+        .describe(
+          "With ripUpNets/ripUpRegion: keep the vias and <= 2 mm stubs of plane nets that are not listed in ripUpNets (default true).",
+        ),
+      repairDrc: z
+        .boolean()
+        .optional()
+        .describe(
+          "After the import (orchestrated), rip the copper KiCad DRC flags (repair_slivers first when this build has it, then unroute fromDrc) and re-route those nets with route_nets, on a copy of the routed board; kept only when real opens and DRC errors do not rise and one of them falls (MCP_ISSUES #56). Reply: postImport.repairDrc.",
+        ),
+      repairSeconds: z
+        .number()
+        .optional()
+        .describe("route_nets time budget of repairDrc, seconds (default 300)"),
+      postImport: z
+        .array(z.enum(["viaInPadNudge"]))
+        .optional()
+        .describe(
+          "Steps run on a copy of the routed board before the decision, each kept only if real opens and DRC errors do not rise and it helped: 'viaInPadNudge' = fix_via_in_pad {mode: 'nudge'} (skipped with a note when this build's fix_via_in_pad has no nudge mode). Reply: postImport.",
+        ),
+      keepAttemptBoards: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe(
+          "Orchestrated: also return the routed board copies of the N best attempts (attemptBoards: [{attempt, rank, board, grade}], best first) for finishing several global routes (route_board finishTopK). The files stay in the job's stage folder until the job is applied or pruned.",
+        ),
       layerTraceCosts: z
         .record(z.string(), z.number())
         .optional()
@@ -231,7 +279,7 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
         .array(z.string())
         .optional()
         .describe(
-          'Copper layers tracks may use, e.g. ["F.Cu", "In2.Cu", "B.Cu"] when In1 is a plane; canonical names or the board\'s own (a renamed F.Cu is found either way), and a name the board lacks is refused. The other copper layers get (active off) in a Freerouting rules file (autoroute_settings layer_rule, passed with -dr): no tracks there, vias still pass through, so a plane is not cut into islands. Nothing else is written to the file, so Freerouting\'s own per-layer defaults stay in force. The reply lists the restricted layers by the board\'s names in tracksKeptOffLayers. Default: all layers.',
+          'Copper layers tracks may use, e.g. ["F.Cu", "In2.Cu", "B.Cu"] when In1 is a plane; canonical names or the board\'s own (a renamed F.Cu is found either way), and a name the board lacks is refused. The other copper layers get (active off) in a Freerouting rules file (autoroute_settings layer_rule, passed with -dr): no tracks there, vias still pass through, so a plane is not cut into islands. Nothing else is written to the file, so Freerouting\'s own per-layer defaults stay in force. The reply lists the restricted layers by the board\'s names in tracksKeptOffLayers. Default: every layer except inner layers whose pours cover >= 50% of the board (see autoSignalLayers).',
         ),
     },
     async (args: any) => {

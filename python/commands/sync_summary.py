@@ -34,9 +34,11 @@ def symbol_path(fp: Any) -> str:
 def board_only_reason(fp: Any, pcbnew_mod: Any) -> Optional[str]:
     """Why ``fp`` is a board-only item that must not be deleted for lacking a symbol, or None.
 
-    Board-only: the FP_BOARD_ONLY attribute, exclude-from-BOM (mounting holes, fiducials,
-    logos as KiCad's libraries ship them), no symbol link at all (placed by hand on the board),
-    or no pad carrying a net.
+    Board-only: the FP_BOARD_ONLY attribute, or no symbol link at all (placed by hand on the
+    board: mounting holes, fiducials, logos; Part 4 #10). A footprint that still carries a
+    symbol path whose symbol is gone is *not* board-only, even when its pads just lost their
+    nets or it is excluded from the BOM: its symbol was deleted, so it is deleted too
+    (MCP_ISSUES #54: 20 orphans were kept as "no pad with a net").
     """
     try:
         attrs = int(fp.GetAttributes())
@@ -45,6 +47,8 @@ def board_only_reason(fp: Any, pcbnew_mod: Any) -> Optional[str]:
     board_only = _attr(pcbnew_mod, "FP_BOARD_ONLY")
     if board_only and attrs & board_only:
         return "board-only attribute"
+    if symbol_path(fp):
+        return None
     exclude_bom = _attr(pcbnew_mod, "FP_EXCLUDE_FROM_BOM")
     excluded = False
     getter = getattr(fp, "IsExcludedFromBOM", None)
@@ -54,17 +58,8 @@ def board_only_reason(fp: Any, pcbnew_mod: Any) -> Optional[str]:
         except Exception:
             excluded = False
     if excluded or (exclude_bom and attrs & exclude_bom):
-        return "excluded from BOM (mounting hole, fiducial, logo)"
-    if not symbol_path(fp):
-        return "no symbol link (placed on the board)"
-    pads = getattr(fp, "Pads", None)
-    if callable(pads):
-        try:
-            if not any(int(p.GetNetCode()) > 0 for p in pads()):
-                return "no pad with a net"
-        except Exception:
-            pass
-    return None
+        return "no symbol link, excluded from BOM (mounting hole, fiducial, logo)"
+    return "no symbol link (placed on the board)"
 
 
 def pad_is_unnamed(pad: Any, pcbnew_mod: Any) -> bool:

@@ -45,6 +45,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import pcbnew
 from commands import board_repair as br
 from utils.board_items import delete_board_item
+from utils.board_side import through_pad_boxes
 from utils.standards_profile import layer_name as canonical_layer
 from utils.standards_profile import net_matches_any
 
@@ -1229,9 +1230,11 @@ class BoardEditCommands:
         """Per ref: overlapping footprints, outside-board, keepout hits."""
         fps = {fp.GetReference(): fp for fp in self.board.GetFootprints()}
         shapes = {}
+        thru: Dict[str, List[g.Polygon]] = {}
         for ref, fp in fps.items():
             polys, basis = self._courtyard(fp)
             shapes[ref] = (polys, basis, g.bbox([p for poly in polys for p in poly]), fp.GetLayer())
+            thru[ref] = [g.rect_polygon(*b) for b in through_pad_boxes(fp)]
         outline = self._board_outline()
         areas = self._rule_areas()
         out: Dict[str, Dict[str, Any]] = {}
@@ -1239,7 +1242,21 @@ class BoardEditCommands:
             polys, basis, box, side = shapes[ref]
             overlaps = []
             for other, (opolys, obasis, obox, oside) in shapes.items():
-                if other == ref or oside != side or not g.bbox_overlap(box, obox, margin):
+                if other == ref or not g.bbox_overlap(box, obox, margin):
+                    continue
+                if oside != side:
+                    # MCP_ISSUES #63: the other side only meets through-hole pins.
+                    pairs = [(a, b) for a in thru[ref] for b in opolys]
+                    pairs += [(a, b) for a in polys for b in thru[other]]
+                    if any(
+                        (
+                            g.polygons_overlap_strictly(a, b)
+                            if margin <= 0
+                            else g.polygons_intersect(a, b, margin)
+                        )
+                        for a, b in pairs
+                    ):
+                        overlaps.append(other)
                     continue
                 if any(
                     (

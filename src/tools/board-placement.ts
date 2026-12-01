@@ -169,7 +169,7 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
 
   server.tool(
     "place_supporting_parts",
-    "Place passives next to the IC pin they serve (BC_Player tools/place.py + fix_support.py). For each part: find the IC net it serves (decoupling: cap from GND to an IC net; flying: cap across two nets of the IC; local: part on a net only it and the IC share), pick the IC pin on that net -- for a decap a supply pin (pin type power_in from the board pads or the schematic, else a VCC/VDD/VIN/AVDD/VBAT-like pin name), not an address strap tied to the same rail; one decap per supply pin, round-robin, counting caps already in place; or the pin you pass -- then spiral-search outward from the pin for the nearest spot whose courtyard clears every other courtyard on that side, inside zone (or the board outline), trying rotations 0/90/180/270 and keeping the one whose pad lands closest to the pin. refs: 'auto' (default) = the 2-pad support parts this IC owns that are farther than the limit. Owner of a cap on a rail shared by several ICs: the IC that unambiguous schematic numbering names (ownerByNumbering), else the IC whose supply pin it is already within the limit of (never taken away otherwise), else the nearest IC (respectCurrentOwner, default), else the closest reference number (C125 -> U104); a list of refs skips parts already within the limit of another IC unless respectCurrentOwner is false or the numbering names this IC. Parts that find no spot are listed in failed with a reason (reasonCode zoneTooSmall with both sizes, zoneOutOfReach, outsideZone/outsideBoard, courtyard, copper) and bestRejectedSpot, the least-bad candidate (x, y, rotation, side, blockedBy, overlapMm2 or copperItems or outsideMm); a zone that falls between grid points is searched off-grid. Moved parts leave their old copper behind (reported as danglingTrackEnds: run cleanup_dangling). Ends with a support-proximity audit of the IC (ownership as at call time).",
+    "Place passives next to the IC pin they serve (BC_Player tools/place.py + fix_support.py). For each part: find the IC net it serves (decoupling: cap from GND to an IC net; flying: cap across two nets of the IC; local: part on a net only it and the IC share), pick the IC pin on that net -- for a flying/bootstrap cap the midpoint of its two pins; for a decap a supply pin (pin type power_in from the board pads or the schematic, else a VCC/VDD/VIN/AVDD/VBAT-like pin name), not an address strap tied to the same rail; one decap per supply pin, round-robin, counting caps already in place; or the pin you pass -- then spiral-search outward from the pin for the nearest spot whose courtyard clears every other courtyard on that side, inside zone (or the board outline), trying rotations 0/90/180/270 and keeping the one whose pad lands closest to the pin. A 2-pad part is turned 180 degrees in its spot when its links to the pin and the pin's neighbour (within 1.3 mm on a fine-pitch part, exposed pads excluded) would cross (or are shorter turned), so check_decap_orientation finds none (turned180). Escape lanes (keepEscapeLanes, default true): no part sits in the 1.2 mm strip in front of a fine-pitch IC pin (pitch <= 0.65 mm) unless it carries that pin's net. Order: 100 nF-class decaps, flying caps, bulk decaps, crystals, load caps, the rest; a listed part with no rule tying it to the IC is anchored to an IC pin on a net it shares, or (kind chain, with owner) to a listed crystal / support part it shares a net with and placed after it (a crystal's load cap, an LED behind its resistor); a part with neither is listed in skipped, the others are still placed. refs: 'auto' (default) = the 2-pad support parts this IC owns that are farther than the limit. Owner of a cap on a rail shared by several ICs: the IC that unambiguous schematic numbering names (ownerByNumbering), else the IC whose supply pin it is already within the limit of (never taken away otherwise), else the nearest IC (respectCurrentOwner, default), else the closest reference number (C125 -> U104); a list of refs skips parts already within the limit of another IC unless respectCurrentOwner is false or the numbering names this IC. Parts that find no spot are listed in failed with a reason (reasonCode zoneTooSmall with both sizes, zoneOutOfReach, outsideZone/outsideBoard, courtyard, escapeLane, copper) and bestRejectedSpot, the least-bad candidate (x, y, rotation, side, blockedBy, overlapMm2 or copperItems or outsideMm); a zone that falls between grid points is searched off-grid. Moved parts leave their old copper behind (reported as danglingTrackEnds: run cleanup_dangling). Ends with a support-proximity audit of the IC (ownership as at call time).",
     {
       ic: z.string().describe("Reference of the IC, e.g. U201"),
       refs: z
@@ -185,6 +185,29 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
       zone: polygonOrBox
         .optional()
         .describe("Keep the parts inside this box/polygon (default: board outline)"),
+      zones: z
+        .array(polygonOrBox)
+        .optional()
+        .describe(
+          "The owner's block as several boxes/polygons; each part must fit inside one of them (with zone: zone is one more)",
+        ),
+      keepouts: z
+        .array(polygonOrBox)
+        .optional()
+        .describe(
+          "Boxes/polygons no placed courtyard may enter (keep-outs, panel tab spans); board rule areas that forbid footprints always count",
+        ),
+      keepEscapeLanes: z
+        .boolean()
+        .optional()
+        .describe(
+          "Keep the strip in front of each fine-pitch IC pin free of parts that do not carry its net (default true)",
+        ),
+      escapeLaneMm: z.number().optional().describe("Escape lane depth in mm (default 1.2)"),
+      escapeLanePitchMm: z
+        .number()
+        .optional()
+        .describe("ICs with a pin pitch up to this get escape lanes (default 0.65 mm)"),
       side: z
         .enum(["same", "top", "bottom"])
         .optional()
@@ -421,7 +444,7 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
 
   server.tool(
     "check_mechanical",
-    "Mechanical placement checks. Rules: {refs, mustBeWithinMmOfEdge:{edge, mm}}, {refs, allowOverhang:true} for intentional overhangs, {refs, mustFace:'edge'|direction}. Rules passed are stored in the project's <project>.kicad_mcp.json (key mechanical; save:false to only check) and used when rules is omitted; allowOverhang parts are also not flagged as outside the board by transform_group / resolve_overlaps. Every courtyard that crosses the board edge without an allowOverhang rule is a violation.",
+    "Mechanical placement checks. Rules: {refs, mustBeWithinMmOfEdge:{edge, mm}}, {refs, allowOverhang:true} for intentional overhangs, {refs, mustFace:'edge'|direction}. Rules passed are stored in the project's <project>.kicad_mcp.json (key mechanical; save:false to only check) and used when rules is omitted; allowOverhang parts are also not flagged as outside the board by transform_group / resolve_overlaps. Every courtyard that crosses the board edge without an allowOverhang rule is a violation. overhangMm is the depth of the courtyard outside the board polygon (notches and cutouts count as outside, a part in a notch is measured to the notch edge) and outsideAreaMm2 its area.",
     {
       rules: z.array(mechRule).optional().describe("Rules to check (default: the stored ones)"),
       save: z.boolean().optional().describe("Store the given rules in the project (default true)"),

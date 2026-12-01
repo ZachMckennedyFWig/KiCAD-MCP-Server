@@ -234,6 +234,9 @@ def test_match_netclass_pattern_is_anchored_wildcard():
     assert match_netclass_pattern("/Power/*", BOARD_NETS) == ["/Power/+5V", "/Power/+12V"]
     assert match_netclass_pattern("*+5V", BOARD_NETS) == ["/Power/+5V"]
     assert match_netclass_pattern("VBU?", BOARD_NETS) == ["VBUS"]
+    # KiCad also reads a pattern as a regex (#72)
+    assert match_netclass_pattern(r"/Power/\+5V", BOARD_NETS) == ["/Power/+5V"]
+    assert match_netclass_pattern(r"/Power/\+1\dV", BOARD_NETS) == ["/Power/+12V"]
 
 
 def test_suggest_net_names_offers_the_hierarchical_name():

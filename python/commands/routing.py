@@ -125,6 +125,28 @@ def via_request(
     }, None
 
 
+def net_class_via(board: Any, net: str) -> Optional[Dict[str, Any]]:
+    """The via of ``net``'s net class: ``{"diameter", "drill", "netClass"}`` (mm), or None.
+
+    Resolved through ``utils.copper_geometry.Rules`` (the project's net classes, patterns and
+    assignments), the same resolver the A* router and the finishing tools use (#62).
+    """
+    if board is None or not net:
+        return None
+    try:
+        from utils.copper_geometry import Rules
+
+        rules = Rules(board)
+        spec = rules.for_net(net)
+        diameter, drill = float(spec["via_diameter"]), float(spec["via_drill"])
+    except Exception as exc:  # no project / unreadable rules: the caller falls back
+        logger.debug(f"net class via of {net!r} unavailable: {exc}")
+        return None
+    if diameter <= 0 or drill <= 0 or drill >= diameter:
+        return None
+    return {"diameter": diameter, "drill": drill, "netClass": rules.class_of(net)}
+
+
 # --- Net class project-file persistence (KiCad 7+) ------------------------
 #
 # Net class *definitions* live in the project file (``<project>.kicad_pro`` ->
@@ -531,27 +553,18 @@ def persist_net_assignments_to_project(
 #
 # Net-to-class membership lives in ``net_settings.netclass_patterns`` as
 # ``{"netclass": name, "pattern": pattern}`` entries. A literal net name is a
-# pattern matching exactly itself; ``*`` and ``?`` are wildcards (#5k / C1).
-
-
-def _wildcard_regex(pattern: str) -> "re.Pattern[str]":
-    parts = []
-    for ch in pattern:
-        if ch == "*":
-            parts.append(".*")
-        elif ch == "?":
-            parts.append(".")
-        else:
-            parts.append(re.escape(ch))
-    return re.compile("".join(parts) + r"\Z", re.DOTALL)
+# pattern matching exactly itself; ``*`` and ``?`` are wildcards (#5k / C1), and KiCad also
+# reads every pattern as an anchored regular expression (#72).
 
 
 def match_netclass_pattern(pattern: str, net_names: List[str]) -> List[str]:
-    """Board nets a KiCad netclass pattern matches (anchored wildcard, like KiCad)."""
+    """Board nets a KiCad netclass pattern matches, as KiCad matches them: an anchored regex
+    (``\\+3V3``) or an anchored wildcard (``/Power/*``), see ``utils.netclass_match`` (#72)."""
+    from utils.netclass_match import kicad_pattern_matches
+
     if pattern in net_names and not any(c in pattern for c in "*?"):
         return [pattern]
-    rx = _wildcard_regex(pattern)
-    return [n for n in net_names if rx.match(n)]
+    return [n for n in net_names if n and kicad_pattern_matches(pattern, n)]
 
 
 def suggest_net_names(name: str, net_names: List[str], limit: int = 5) -> List[str]:
@@ -1270,7 +1283,15 @@ class RoutingCommands:
             y_nm = int(round(request["y_mm"] * 1e6))
             via.SetPosition(pcbnew.VECTOR2I(x_nm, y_nm))
 
-            # Set size and drill (default to board's current via settings)
+            # Size and drill: given, else the net class via of the via's net (#62), else
+            # the board's current via settings (no net, or no class could be resolved).
+            sized_by = "params" if size and drill else None
+            if not (size and drill) and net:
+                class_via = net_class_via(self.board, net)
+                if class_via is not None:
+                    size = size or class_via["diameter"]
+                    drill = drill or class_via["drill"]
+                    sized_by = f"net class {class_via['netClass']}"
             design_settings = self.board.GetDesignSettings()
             via.SetWidth(int(size * 1000000) if size else design_settings.GetCurrentViaSize())
             via.SetDrill(int(drill * 1000000) if drill else design_settings.GetCurrentViaDrill())
@@ -1314,6 +1335,7 @@ class RoutingCommands:
                     "from_layer": from_layer,
                     "to_layer": to_layer,
                     "net": via.GetNetname(),
+                    "sizedBy": sized_by or "board default via",
                 },
             }
 
