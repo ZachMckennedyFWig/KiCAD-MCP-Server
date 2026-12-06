@@ -268,7 +268,8 @@ export function registerJobTools(
   server.tool(
     "job_cancel",
     "Cancel a running autoroute job (kills its child processes). Cancelling never changes the " +
-      "board: job results are only written by job_apply. Background calls (jobId bg-...) cannot " +
+      "board: job results are only written by job_apply. On a finished job whose result was " +
+      "never applied it discards that result (like job_discard). Background calls (jobId bg-...) cannot " +
       "be cancelled: the KiCad command runs to the end so no file is left half-written. Returns " +
       "{state}.",
     {
@@ -291,6 +292,29 @@ export function registerJobTools(
         );
       }
       return formatKicadResult(await callKicadScript("job_cancel", args));
+    },
+  );
+
+  server.tool(
+    "job_discard",
+    "Drop a worker job's result so it no longer waits for job_apply or blocks restart_worker " +
+      "(cancels it first when it still runs). Nothing is written to the board. Use it for a " +
+      "finished autoroute / complete_opens / route_board job whose result you do not want " +
+      "(job_cancel on such a finished job does the same). Returns {state, discarded}.",
+    {
+      jobId: z.string().describe("Job id"),
+    },
+    async (args: any) => {
+      if (String(args.jobId).startsWith(BACKGROUND_JOB_PREFIX)) {
+        return textReply(
+          {
+            success: false,
+            message: `${args.jobId} is a background call; its changes are already made and there is nothing to discard`,
+          },
+          true,
+        );
+      }
+      return formatKicadResult(await callKicadScript("job_discard", args));
     },
   );
 

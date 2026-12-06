@@ -1,11 +1,11 @@
 {
   "name": "kicad-mcp",
-  "version": "2.9.0",
+  "version": "2.10.0",
   "description": "AI-assisted PCB design with KiCAD via Model Context Protocol",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
-    "build": "tsc && node scripts/generate-tool-categories.mjs",
+    "build": "tsc && node scripts/generate-tool-categories.mjs && node scripts/generate-changelog-index.mjs",
     "freerouting:install": "node scripts/install-freerouting.mjs",
     "freerouting:check": "node scripts/install-freerouting.mjs --check",
     "build:native": "node scripts/build-native.mjs",

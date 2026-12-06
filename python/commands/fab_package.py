@@ -98,9 +98,20 @@ KNOWN_LCSC_ROTATIONS: Dict[str, Tuple[str, float, str]] = {
     "C7420330": (r"^D_SOD-123", 180, "B5819W: JLC's model puts pin 1 at the anode"),
     "C19077412": (r"^D_SOD-123", 180, "BZT52C15: JLC's model puts pin 1 at the anode"),
     "C205990": (r"^SOT-23-6", 0, "TPS22810DBVR: no SOT-23 correction"),
-    "C7519": (r"^SOT-23-6", 0, "USBLC6-2SC6: no SOT-23 correction"),
+    # MCP_ISSUES #137 (BC_Player_v3 preview, 2026-12-04): the body was turned 90 deg
+    # against the pads with no correction (the CD_Mainboard check of 2026-11 said 0).
+    "C7519": (r"^SOT-23-6", -90, "USBLC6-2SC6: -90 (JLC preview 2026-12-04)"),
     "C131941": (r"^SOT-23-6", 180, "TPS22918DBVR: the SOT-23 +180"),
     "C42415655": (r"^QFN-80-1EP_10x10mm", 0, "RP2350B: no QFN correction"),
+    # MCP_ISSUES #137: pin-1 dot 90 deg away from pad 1 in JLC's preview. TI-named
+    # footprints (Texas_RTW_..., Texas_RHB..., WSON-12) match no footprint-table rule.
+    "C130451": (r"WQFN-24", -90, "BQ25890RTWR: -90 (JLC preview 2026-12-04)"),
+    "C471871": (r"VQFN-32", -90, "PCM5242RHBR: -90 (JLC preview 2026-12-04)"),
+    "C140577": (r"HTQFP-64", -90, "TUSB9261: -90 (JLC preview 2026-12-04)"),
+    "C128396": (r"UQFN-10", -90, "TS3USB221A: -90 (JLC preview 2026-12-04)"),
+    "C473398": (r"WSON-12", -90, "LM27762: -90 (JLC preview 2026-12-04)"),
+    # The footprint table's "^QFN-" +270 turned this one wrong: JLC's model needs none.
+    "C506251": (r"QFN-48", 0, "IS31FL3733: no QFN correction (JLC preview 2026-12-04)"),
 }
 
 _GERBER_EXT = re.compile(r"\.(g[a-z0-9]{1,3}|gbrjob|drl|gbr)$", re.I)
@@ -734,7 +745,16 @@ SETTINGS_ROTATION_KEY = "jlcRotationOverrides"
 #: The project's per-LCSC-part rotation table (``options.lcscRotationOverrides``, #9).
 SETTINGS_LCSC_ROTATION_KEY = "jlcLcscRotationOverrides"
 SETTINGS_FAB_KEY = "fabPackage"
-_PERSISTED_FAB_OPTIONS = ("expectedUnconnected", "crossBoardNets", "parityIgnorePrefixes")
+_PERSISTED_FAB_OPTIONS = (
+    "expectedUnconnected",
+    "crossBoardNets",
+    "parityIgnorePrefixes",
+    # Wishlist #25: the order options, so a rebuild never silently changes the BOM/CPL.
+    "handSolder",
+    "excludeFromAssembly",
+    "boards",
+    "offBoardItems",
+)
 
 
 def merged_settings(
@@ -785,11 +805,15 @@ def merged_settings(
         stored.get(SETTINGS_FAB_KEY) if isinstance(stored.get(SETTINGS_FAB_KEY), dict) else {}
     )
     fab_opts = dict(fab_stored)
+    reused = []
     for key in _PERSISTED_FAB_OPTIONS:
         if opts.get(key) is not None:
             if fab_opts.get(key) != opts[key]:
                 changed = True
             fab_opts[key] = opts[key]
+        elif fab_stored.get(key) not in (None, [], ""):
+            reused.append(key)
+    fab_opts["_reused"] = reused
     written = None
     if persist and changed and not errors:
         data = mcp_project_settings.load(str(board))
@@ -798,8 +822,9 @@ def merged_settings(
             data[SETTINGS_LCSC_ROTATION_KEY] = {
                 k: lcsc_overrides[k] for k in sorted(lcsc_overrides, key=_sort_key)
             }
-        if fab_opts:
-            data[SETTINGS_FAB_KEY] = fab_opts
+        saved = {k: v for k, v in fab_opts.items() if not k.startswith("_")}
+        if saved:
+            data[SETTINGS_FAB_KEY] = saved
         try:
             written = mcp_project_settings.save(str(board), data)
         except OSError as exc:
@@ -1266,6 +1291,125 @@ def via_in_pad_check(board: Path) -> Dict[str, Any]:
     return res
 
 
+#: ``<board>.kicad_mcp.json`` key: a summary of the last fab_package run (order_check).
+SETTINGS_LAST_PACKAGE_KEY = "jlcLastPackage"
+
+
+def record_last_package(
+    board: Path, report: Dict[str, Any], blockers: List[str], report_path: str
+) -> None:
+    """Remember the last package's verdict, stock source/date and fee review (#28)."""
+    from utils import mcp_project_settings
+
+    fees = report.get("fees") or {}
+    totals = fees.get("totals") or {}
+    lines = fees.get("lines") or []
+    ext = [ln for ln in lines if ln.get("libraryType") == "extended"]
+    summary = {
+        "generated": report.get("generated"),
+        "report": report_path,
+        "outputDir": str(Path(report_path).parent),
+        "readyToOrder": not blockers,
+        "blockers": blockers[:20],
+        "stock": fees.get("stock"),
+        "fees": (
+            {
+                k: totals.get(k)
+                for k in (
+                    "loadingFee",
+                    "extendedLines",
+                    "stockShort",
+                    "notFound",
+                    "potentialFeeSaving",
+                    "netSavingWithSwaps",
+                    "handSolderCandidates",
+                )
+            }
+            if totals
+            else None
+        ),
+        "extendedReviewed": sum(1 for ln in ext if ln.get("swap") or ln.get("noSwapReason")),
+        "extendedShown": len(ext),
+        "swaps": [dict(ln["swap"], line=ln["lcsc"]) for ln in ext if ln.get("swap")][:20],
+        "handSolderCsv": (report.get("files") or {}).get("handSolder"),
+        "handSolderLines": (report.get("counts") or {}).get("handSolderLines", 0),
+    }
+    try:
+        mcp_project_settings.update(str(board), SETTINGS_LAST_PACKAGE_KEY, summary)
+    except OSError:
+        logger.warning("could not record the last fab package", exc_info=True)
+
+
+def reused_message(reused: List[str], fab_opts: Dict[str, Any], board: Path) -> str:
+    """ "Reused saved options ..." naming each with a short value (wishlist #25)."""
+    bits = []
+    for key in reused:
+        val = fab_opts.get(key)
+        if isinstance(val, list):
+            shown = ", ".join(str(v) if not isinstance(v, list) else "/".join(v) for v in val[:6])
+            bits.append(f"{key} [{shown}{', ...' if len(val) > 6 else ''}]")
+        else:
+            bits.append(f"{key} {val}")
+    return (
+        f"Reused options saved in {board.stem}.kicad_mcp.json: "
+        + "; ".join(bits)
+        + ". Pass a new value to replace one ([] clears a list)."
+    )
+
+
+def outline_check(board: Path, load: Optional[Callable[[str], Any]] = None) -> Dict[str, Any]:
+    """Closed Edge.Cuts outlines of the board file (MCP_ISSUES #132).
+
+    Two or more outlines that nothing joins cannot be assembled as one JLC order: a
+    panel's boards are joined by tabs/rails into one contour. ``{count, separate, bboxes,
+    message?}``; ``{error}`` when pcbnew is unavailable."""
+    try:
+        from utils.board_outlines import board_outlines
+
+        if load is None:
+            import pcbnew
+
+            if not hasattr(pcbnew, "LoadBoard") or type(pcbnew).__name__ != "module":
+                return {"error": "pcbnew unavailable: outline check skipped"}
+            load = pcbnew.LoadBoard
+            outlines = board_outlines(load(str(board)), pcbnew)
+        else:
+            outlines = board_outlines(load(str(board)))
+    except Exception as exc:  # pragma: no cover - pcbnew missing or the board unreadable
+        return {"error": f"outline check skipped: {exc}"}
+    out: Dict[str, Any] = {
+        "count": len(outlines),
+        "separate": len(outlines) > 1,
+        "bboxes": [[round(v, 2) for v in o.bbox] for o in outlines[:10]],
+    }
+    if len(outlines) > 1:
+        out["message"] = (
+            f"Edge.Cuts has {len(outlines)} separate closed outlines and nothing joins them: "
+            "JLC cannot fabricate/assemble them as one board. Panelize first (panelize, or "
+            "panelize split mode for one design file holding several boards), or order each "
+            "outline as a separate design."
+        )
+    elif not outlines:
+        out["message"] = "no closed Edge.Cuts outline found"
+    return out
+
+
+def panel_check(board: Path) -> Optional[Dict[str, Any]]:
+    """Staleness of a panel against its recorded sources (MCP_ISSUES #139), or None."""
+    try:
+        from commands.panelize import panel_staleness
+    except Exception:  # pragma: no cover - panelize needs pcbnew at import
+        from utils import mcp_project_settings
+
+        if not mcp_project_settings.load(str(board)).get("panel"):
+            return None
+        return {"error": "panel check unavailable (pcbnew)"}
+    try:
+        return panel_staleness(str(board))
+    except Exception as exc:  # pragma: no cover - reported, not fatal
+        return {"error": f"panel check failed: {exc}"}
+
+
 def _resolve_inputs(params: Dict[str, Any]) -> Tuple[Path, Optional[Path], Optional[str]]:
     """(board, root schematic, .kicad_pro). An explicit ``boardPath`` always wins over the
     project's own board (#49); the schematic comes from ``schematicPath`` or the project."""
@@ -1317,11 +1461,15 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
     polarity_mode = str(opts.get("easyedaPolarity") or "suggest").lower()
     if polarity_mode not in ("suggest", "apply", "off"):
         return {"success": False, "message": "easyedaPolarity must be suggest, apply or off"}
-    hand = _refs(opts.get("handSolder"))
-    excluded = _refs(opts.get("excludeFromAssembly"))
+    hand = _refs(fab_opts.get("handSolder"))
+    excluded = _refs(fab_opts.get("excludeFromAssembly"))
     make_zip = bool(opts.get("zip", True))
     run_checks = bool(opts.get("runChecks", True))
-    boards = max(1, int(opts.get("boards", 5) or 5))
+    try:
+        boards = max(1, int(fab_opts.get("boards", 5) or 5))
+    except (TypeError, ValueError):
+        return {"success": False, "message": "options.boards must be a number"}
+    reused = list(fab_opts.get("_reused") or [])
     timeout = max(30, min(int(params.get("timeout", _DEFAULT_TIMEOUT) or _DEFAULT_TIMEOUT), 3600))
 
     cli = resolve_kicad_cli()
@@ -1334,6 +1482,8 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
     stem = board.stem
     warnings: List[str] = []
     files: Dict[str, Any] = {}
+    if reused:
+        warnings.append(reused_message(reused, fab_opts, board))
     # This run plots into a fresh folder; gerbers/ gets only its files (#50).
     stage = Path(tempfile.mkdtemp(prefix=".fab_plot_", dir=str(out)))
 
@@ -1461,6 +1611,11 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
             fees = _fee_report(plan, boards, opts)
             if fees.get("error"):
                 warnings.append(fees["error"])
+            stock = fees.get("stock") or {}
+            if stock.get("stale"):
+                warnings.append("Stock " + stock["verdict"])
+            if stock.get("offline"):
+                warnings.append(stock["offline"] + ": stock from the catalog")
             asm["standardOnly"] = standard_only_parts(plan, fees, board_fps)
             if asm["standardOnly"]:
                 warnings.append(_standard_only_warning(asm["standardOnly"]))
@@ -1502,6 +1657,20 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
         checks["viaInPad"] = vip
         if vip.get("warning"):
             warnings.append(vip["warning"])
+        # 8. One joined outline (#132), and a panel not older than its sources (#139)
+        checks["outlines"] = outline_check(board)
+        if checks["outlines"].get("separate"):
+            msg = checks["outlines"]["message"]
+            if opts.get("allowSeparateOutlines"):
+                warnings.append(msg + " (allowed by options.allowSeparateOutlines)")
+                checks["outlines"]["allowed"] = True
+            else:
+                warnings.append(msg)
+        panel = panel_check(board)
+        if panel is not None:
+            checks["panel"] = panel
+            if panel.get("stale"):
+                warnings.append(panel["message"])
     except subprocess.TimeoutExpired as exc:
         return {"success": False, "message": f"kicad-cli timed out after {exc.timeout}s"}
     except (RuntimeError, OSError, ET.ParseError) as exc:
@@ -1564,6 +1733,10 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
         ),
         "settings": {
             "file": settings_written,
+            "reused": reused,
+            "handSolder": hand,
+            "excludeFromAssembly": excluded,
+            "boards": boards,
             "expectedUnconnected": fab_opts.get("expectedUnconnected") or [],
             "crossBoardNets": fab_opts.get("crossBoardNets") or [],
             "parityIgnorePrefixes": fab_opts.get("parityIgnorePrefixes") or [],
@@ -1575,11 +1748,15 @@ def fab_package(params: Dict[str, Any]) -> Dict[str, Any]:
     tmp.write_bytes((json.dumps(report, indent=2, default=str)).encode("utf-8"))
     os.replace(tmp, report_path)
     files["report"] = str(report_path)
+    if opts.get("persist", True):
+        record_last_package(board, report, blockers, str(report_path))
 
     fee_txt = ""
     if fees and fees.get("totals"):
         t = fees["totals"]
         fee_txt = f"; loading fee ${t['loadingFee']:.2f} ({t['extendedLines']} extended)"
+        if isinstance(fees.get("stock"), dict):
+            fee_txt += f"; stock {fees['stock'].get('verdict')}"
     message = (
         f"Fab package for {board.name} in {out}: {counts['gerberFiles']} Gerber + "
         f"{counts['drillFiles']} drill file(s)"
@@ -1664,6 +1841,9 @@ def compact_fab_reply(result: Dict[str, Any], limit: int = 10) -> Dict[str, Any]
         out["fees"]["byStatus"] = status_counts(lines)
         out["fees"]["lines"] = [compact_report_line(line, 4) for line in lines[:limit]]
         out["fees"]["linesNeedingAttention"] = len(lines)
+        for key in ("handSolderCandidates", "lcscConflicts"):
+            if isinstance(out["fees"].get(key), list):
+                out["fees"][key] = out["fees"][key][:limit]
     checks: Dict[str, Any] = {}
     for name, chk in (result.get("checks") or {}).items():
         if name in ("drc", "erc") and isinstance(chk, dict):
@@ -1711,7 +1891,12 @@ def compact_fab_reply(result: Dict[str, Any], limit: int = 10) -> Dict[str, Any]
 
 
 def _fee_report(plan: Dict[str, Any], boards: int, opts: Dict[str, Any]) -> Dict[str, Any]:
-    from commands.jlc_sourcing import DEFAULT_EXTENDED_FEE, PartsDB, build_report
+    from commands.jlc_sourcing import (
+        DEFAULT_EXTENDED_FEE,
+        PartsDB,
+        build_report,
+        live_stock_fn,
+    )
 
     lines: Dict[str, Dict[str, Any]] = {}
     for g in plan["groups"].values():
@@ -1745,6 +1930,7 @@ def _fee_report(plan: Dict[str, Any], boards: int, opts: Dict[str, Any]) -> Dict
                 int(opts.get("alternatives", 2)),
                 db,
                 "summary",
+                live_fn=live_stock_fn(opts.get("liveStock")),
             )
         except Exception as exc:
             return {"error": f"Fee/stock report failed: {exc}"}
@@ -1774,8 +1960,19 @@ def _blockers(
         out.append(f"{len(plan['missingLcsc'])} BOM part(s) without LCSC")
     if fees and fees.get("totals"):
         t = fees["totals"]
+        stock = fees.get("stock") or {}
+        when = f" ({stock['verdict'].split('(', 1)[-1]}" if stock.get("verdict") else ""
         if t.get("stockShort"):
-            out.append(f"{t['stockShort']} BOM line(s) short on stock")
+            out.append(f"{t['stockShort']} BOM line(s) short on stock{when}")
         if t.get("notFound"):
             out.append(f"{t['notFound']} LCSC number(s) not in the catalog")
+    outl = checks.get("outlines") or {}
+    if outl.get("separate") and not outl.get("allowed"):
+        out.append(
+            f"{outl['count']} separate board outlines, nothing joins them: panelize first, "
+            "or order them as separate designs"
+        )
+    panel = checks.get("panel") or {}
+    if panel.get("stale"):
+        out.append("panel is stale: a source board changed since panelize (rebuild_panel)")
     return out

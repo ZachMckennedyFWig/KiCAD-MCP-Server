@@ -491,6 +491,14 @@ class PlacementCommands:
         err = self._no_board()
         if err:
             return err
+        if (
+            params.get("ref")
+            or params.get("avoidCopper")
+            or params.get("routableTo")
+            or params.get("keepouts")
+            or params.get("exact")
+        ):
+            return self._find_spots(params)
         try:
             width, height = float(params["width"]), float(params["height"])
             clearance = float(params.get("clearanceMm", 0.25))
@@ -568,6 +576,199 @@ class PlacementCommands:
             "spot": best,
             **({"alternatives": spots[1:]} if len(spots) > 1 else {}),
         }
+
+    def _find_spots(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """find_free_space with the exact placement model (utils.part_geometry): a
+        footprint (``ref``, its own courtyard and pads at each rotation) or a W x H pad,
+        clear of courtyards, keep-outs and (``avoidCopper``) other-net copper, optionally
+        with a routable path to a pad (``routableTo``). MCP_ISSUES #96, wishlist
+        "free-spot finder that knows footprint keepouts and the copper channel"."""
+        from commands import placement_spots as ps
+        from utils import part_geometry as pgm
+
+        if not pgm.available():
+            return _fail("find_free_space with ref/avoidCopper needs shapely: pip install shapely")
+        board = self.board
+        side_s = str(params.get("side") or params.get("layer") or "").lower()
+        side_map = {"top": "F", "front": "F", "f.cu": "F", "f": "F", "bottom": "B",
+                    "back": "B", "b.cu": "B", "b": "B"}  # fmt: skip
+        if side_s and side_s not in side_map:
+            return _fail("side must be top or bottom")
+        ref = params.get("ref")
+        try:
+            clearance = float(params.get("clearanceMm", 0.25 if not ref else 0.0))
+            step = float(params.get("gridMm", 0.1 if ref else 0.25))
+            count = max(1, int(params.get("count", 1)))
+            if ref:
+                fp = board.FindFootprintByReference(str(ref))
+                if fp is None:
+                    return _fail(f"Footprint not found: {ref}")
+                side = side_map.get(side_s) or pgm.fp_side(fp)
+                base = ps.footprint_part(board, str(ref), side)
+                rots = params.get("rotations")
+                rotations = (
+                    [float(r) for r in rots]
+                    if rots
+                    else (
+                        [base.rot + 90 * k for k in range(4)]
+                        if params.get("allowRotate", True)
+                        else [base.rot]
+                    )
+                )
+                default_near: Any = (base.x, base.y)
+            else:
+                width, height = float(params["width"]), float(params["height"])
+                if width <= 0 or height <= 0:
+                    return _fail("width and height must be positive")
+                side = side_map.get(side_s, "F")
+                base = ps.rect_part(width, height, side, str(params.get("net") or ""))
+                rotations = [0.0, 90.0] if params.get("allowRotate", True) else [0.0]
+                default_near = None
+        except (KeyError, TypeError, ValueError) as exc:
+            return _fail(f"give ref, or width and height (mm): {exc}")
+        near_spec = params.get("near")
+        try:
+            if near_spec is not None:
+                near, near_label = ps.resolve_point(board, near_spec)
+            elif default_near is not None:
+                near, near_label = default_near, str(ref)
+            else:
+                area, aerr = self._area(params)
+                if aerr or not area:
+                    return _fail("near is required (a point, a ref or 'REF.PAD')")
+                b = g.bbox(area[0])
+                near, near_label = ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2), "zone centre"
+        except ValueError as exc:
+            return _fail(f"near: {exc}")
+        area_geom = None
+        if params.get("zone") is not None:
+            try:
+                area_geom = pgm.Polygon(g.parse_polygon(params["zone"]))
+            except (TypeError, ValueError) as exc:
+                return _fail(f"zone: {exc}")
+        keepouts = []
+        for i, spec in enumerate(params.get("keepouts") or []):
+            try:
+                keepouts.append(pgm.Polygon(g.parse_polygon(spec)))
+            except (TypeError, ValueError) as exc:
+                return _fail(f"keepouts[{i}]: {exc}")
+        radius = float(params.get("maxDistanceMm", 10.0 if ref else 20.0))
+        avoid = bool(params.get("avoidCopper", False))
+        cu_clear = params.get("copperClearanceMm")
+        region = (near[0] - radius - 10, near[1] - radius - 10,
+                  near[0] + radius + 10, near[1] + radius + 10)  # fmt: skip
+        ctx = ps.SpotContext(
+            board,
+            exclude_refs=[str(ref)] if ref else [],
+            gap=clearance,
+            keepouts=keepouts,
+            area=area_geom,
+            copper_clearance=float(cu_clear) if cu_clear is not None else None,
+            copper_layers=base.pad_layers() or None,
+            copper_region=region,
+        )
+        route_to = params.get("routableTo")
+        want = count * 4 if route_to else count
+        spots, stats = ps.search(
+            ctx,
+            base,
+            near,
+            radius=radius,
+            step=max(step, 0.01),
+            rotations=rotations,
+            avoid_copper=avoid,
+            count=want,
+            spread=float(params.get("spreadMm") or 0.0),
+            max_seconds=float(params.get("maxSeconds") or 20.0),
+            pad_only=not ref,
+        )
+        routes_checked = 0
+        if route_to and spots:
+            try:
+                spots, routes_checked = self._check_routes(board, base, spots, route_to, params)
+            except ValueError as exc:
+                return _fail(f"routableTo: {exc}")
+            spots = spots[:count]
+        what = str(ref) if ref else f"{params.get('width')} x {params.get('height')} mm"
+        if not spots:
+            why = ", ".join(f"{k} {v}" for k, v in stats.items() if k in (
+                "courtyard", "outsideBoard", "keepouts", "copper") and v)  # fmt: skip
+            return {
+                "success": True,
+                "found": False,
+                "message": f"No spot for {what} within {radius} mm of {near_label}"
+                + (f" (rejected: {why})" if why else "")
+                + (" with a routable path" if route_to else ""),
+                "search": stats,
+            }
+        best = spots[0]
+        msg = (
+            f"Nearest free spot for {what}: ({best['x']}, {best['y']}) rotation "
+            f"{best['rotation']}, {best['distanceMm']} mm from {near_label}"
+        )
+        if avoid:
+            msg += f"; copper slack {best.get('slackMm')} mm"
+        if best.get("route"):
+            msg += f"; route {best['route'].get('lengthMm')} mm"
+        return {
+            "success": True,
+            "found": True,
+            "message": msg,
+            "spot": best,
+            **({"alternatives": spots[1:]} if len(spots) > 1 else {}),
+            "model": "exact",
+            "search": dict(stats, routesChecked=routes_checked) if route_to else stats,
+        }
+
+    def _check_routes(self, board, base, spots, target, params):
+        """Keep the spots from which a relaxed A* path reaches ``target`` without crossing
+        other-net copper (routable ones first; each spot gets ``route``)."""
+        from commands.astar_router import relaxed_path
+        from utils import part_geometry as pgm
+
+        if isinstance(target, dict):
+            target = f"{target.get('ref')}.{target.get('pad')}"
+        tref, _, tpad = str(target).partition(".")
+        tfp = board.FindFootprintByReference(tref)
+        if tfp is None or not tpad:
+            raise ValueError(f"{target}: give a pad as 'REF.PAD'")
+        tnet = next((p.GetNetname() for p in tfp.Pads() if str(p.GetNumber()) == tpad), None)
+        if tnet is None:
+            raise ValueError(f"{tref} has no pad {tpad}")
+        net = str(params.get("net") or tnet)
+        if not net:
+            raise ValueError(f"{target} has no net")
+        layer = pgm.outer_layer(base.side)
+        secs = float(params.get("routeSeconds") or 5.0)
+        ok, bad = [], []
+        checked = 0
+        for s in spots:
+            cand = base.moved(s["x"], s["y"], s["rotation"])
+            pads = [p for p in cand.pads if p.net == net] or (
+                cand.pads if not params.get("ref") else []
+            )
+            if not pads:
+                s["route"] = {"routable": False, "reason": f"no pad on {net}"}
+                bad.append(s)
+                continue
+            frm = {"x": round(pads[0].x, 4), "y": round(pads[0].y, 4), "layer": layer}
+            checked += 1
+            r = relaxed_path(board, net, frm, {"ref": tref, "pad": tpad}, max_seconds=secs)
+            crossed = sorted((r.get("crossedNets") or {}).keys())
+            info = {
+                "routable": bool(r.get("success")) and not crossed,
+                "lengthMm": r.get("lengthMm"),
+                "vias": r.get("vias"),
+            }
+            if crossed:
+                info["crossedNets"] = crossed[:5]
+            if not r.get("success"):
+                info["reason"] = str(r.get("errorDetails") or r.get("message") or "")[:160]
+            s["route"] = info
+            (ok if info["routable"] else bad).append(s)
+            if len(ok) >= max(1, int(params.get("count", 1))):
+                break
+        return ok + ([] if params.get("requireRoutable", True) else bad), checked
 
     # ================================================================ footprint_orientation
 
@@ -1212,6 +1413,7 @@ class PlacementCommands:
         originals = {}
         placed: List[Dict[str, Any]] = []
         failed: List[Dict[str, Any]] = []
+        templates: Dict[str, Tuple[Dict[str, Any], set]] = {}
         offsets = pg.spiral_offsets(step, max_dist)
         zone_box = (
             g.bbox([pt for poly in area for pt in poly])
@@ -1272,8 +1474,12 @@ class PlacementCommands:
             if turned:
                 entry["turned180"] = True
             placed.append(entry)
+            templates[ref] = (local, nets)
             fp.SetOrientationDegrees(rot)
             fp.SetPosition(pb.vec(x, y))
+        decap_pass = self._decap_orientation_pass(
+            placed, templates, idx[target_side], clearance, area, copper, lanes
+        )
         # by_ref still holds the pads where they were before the move.
         placed_refs = {p["ref"] for p in placed}
         old_pads = [(p["net"], p["x"], p["y"]) for ref in placed_refs for p in by_ref[ref]["pads"]]
@@ -1309,6 +1515,8 @@ class PlacementCommands:
         }
         if lanes is not None:
             result["escapeLanes"] = len(lanes)
+        if decap_pass is not None:
+            result["decapOrientation"] = decap_pass
         if n_keepouts:
             result["keepouts"] = n_keepouts
         if skipped:
@@ -1501,6 +1709,53 @@ class PlacementCommands:
         if lanes is not None and lanes.blocking(cand, nets):
             return best, False
         return (self._leg_score(pads0, x, y, plan["legs"]), x, y, alt_rot, cand), True
+
+    def _decap_orientation_pass(self, placed, templates, idx, clearance, area, copper, lanes):
+        """check_decap_orientation over the placed 2-pad parts: one it calls swapped is
+        turned 180 degrees in place when that pose is legal (courtyards, zone, copper,
+        escape lanes), so the audit finds 0 by construction. None when nothing to check."""
+        from commands.pin_audit import check_decap_orientation
+
+        caps = {
+            p["ref"]: p
+            for p in placed
+            if len(templates.get(p["ref"], ({"pads": []},))[0]["pads"]) == 2
+        }
+        if not caps:
+            return None
+        try:
+            audit = check_decap_orientation(self.board, {"limit": 100000})
+        except Exception as exc:  # the audit is a check, never a reason to fail the placement
+            logger.warning(f"place_supporting_parts: decap orientation not checked: {exc}")
+            return {"checked": 0, "error": str(exc)}
+        swapped = [r for r in audit.get("swapped") or [] if r.get("cap") in caps]
+        turned, kept = [], []
+        for row in swapped:
+            ref = row["cap"]
+            entry = caps[ref]
+            local, nets = templates[ref]
+            x, y = entry["x"], entry["y"]
+            alt = (float(entry["rotation"]) + 180.0) % 360.0
+            _shape0, _pads0, probe = self._probe(local, alt)
+            cand = _shape0.translated(x, y)
+            legal = not (area and not cand.inside(area))
+            legal = legal and not idx.any_hit(cand, clearance, ignore=[ref])
+            legal = legal and not (copper is not None and copper.conflicts(probe, x, y))
+            legal = legal and not (lanes is not None and lanes.blocking(cand, nets))
+            if not legal:
+                kept.append(ref)
+                continue
+            fp = self.board.FindFootprintByReference(ref)
+            fp.SetOrientationDegrees(alt)
+            idx.remove(ref)
+            idx.add(ref, cand)
+            entry["rotation"] = alt
+            entry["turned180"] = True
+            turned.append(ref)
+        out: Dict[str, Any] = {"checked": len(caps), "swapped": len(swapped), "turned": turned}
+        if kept:
+            out["stillSwapped"] = kept
+        return out
 
     @staticmethod
     def _leg_score(pads0, x, y, legs) -> float:

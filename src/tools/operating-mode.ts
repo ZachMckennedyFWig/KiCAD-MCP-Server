@@ -100,6 +100,15 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   // restore_snapshot and run_pcbnew_script write the design: never here.
   "jlc_bom_report",
   "jlc_find_alternative",
+  // Sync workstream reads: pin map, footprint comparison, variant check (its scratch
+  // footprint import goes to a temp folder, not the project).
+  "pin_map",
+  "compare_footprints",
+  "check_variant",
+  // Order checks: read the board and its .kicad_mcp.json; they record their result
+  // there (as fab_package does) and never write the design.
+  "audit_jlc_preview",
+  "order_check",
   // Catalog-only divider maths; datasheet search and page images (downloads go to
   // the cache; datasheet_page writes a file only when given outputPath).
   "suggest_divider",
@@ -117,6 +126,8 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   "check_support_proximity",
   "decap_coverage",
   "find_free_space",
+  "placement_probe",
+  "check_crystal",
   "footprint_orientation",
   "suggest_orientation",
   "list_drc_exclusions",
@@ -125,6 +136,7 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   "job_status",
   "job_list",
   "length_match",
+  "find_via_site",
   "check_placement_clearance",
   "estimate_airwire_lengths",
   "find_component",
@@ -140,6 +152,8 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   "get_drc_violations",
   "get_layer_list",
   "get_stackup",
+  "project_brief",
+  "net_class",
   "calculate_impedance",
   "get_net_pads",
   "get_nets_list",
@@ -164,6 +178,12 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   "via_in_pad",
   // Post-route audit (route_audit_tool.py): DRC runs on a temporary copy.
   "route_audit",
+  "audit_escapes",
+  // Copper geometry debris, region DRC and the net topology report: read-only.
+  "audit_copper_geometry",
+  "check_region",
+  "triage_opens",
+  "net_topology",
   // Current capacity of power paths (power_finishing.py): zones are refilled in memory for
   // the check and the previous fills put back.
   "check_current",
@@ -244,6 +264,8 @@ export const EXPORT_TOOLS: ReadonlySet<string> = new Set<string>([
   // them to <project>.kicad_mcp.json for the next run (persist:false skips it);
   // the board, schematic and .kicad_pro are never written.
   "fab_package",
+  // Writes <board>_BUY_LIST.csv and the LCSC cart CSV next to the fab package.
+  "buy_list",
 ]);
 
 /** Whether `mode` allows `tool`. */

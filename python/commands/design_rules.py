@@ -12,7 +12,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import pcbnew
 from commands.routing import (
     persist_net_assignment_to_project,
+    persist_netclass_to_project,
     register_membership_in_project_settings,
+    resolve_board_net_name,
     set_net_class_in_memory,
 )
 from utils.kicad_cli import kicad_cli_not_found_message, resolve_kicad_cli
@@ -87,6 +89,41 @@ class DesignRuleCommands:
             if custom_values_set:
                 design_settings.UseCustomTrackViaSize(True)
 
+            # The custom track/via size is editor state: KiCad does not save it,
+            # so on its own the "default" width and via were gone after a save
+            # and reload. The saved defaults are the Default net class, which
+            # lives in the .kicad_pro. Update it in memory and in the file, as
+            # create_netclass does for its classes.
+            warnings: List[str] = []
+            default_props = {
+                "track_width": params.get("trackWidth"),
+                "via_diameter": params.get("viaDiameter"),
+                "via_drill": params.get("viaDrill"),
+            }
+            if any(v is not None for v in default_props.values()):
+                try:
+                    default_class = design_settings.m_NetSettings.GetDefaultNetclass()
+                    for key, setter in (
+                        ("track_width", "SetTrackWidth"),
+                        ("via_diameter", "SetViaDiameter"),
+                        ("via_drill", "SetViaDrill"),
+                    ):
+                        value = default_props[key]
+                        if value is not None:
+                            getattr(default_class, setter)(int(value * scale))
+                except Exception as exc:
+                    warnings.append(f"Default net class not updated in memory: {exc}")
+                pro_path = None
+                try:
+                    board_path = self.board.GetFileName()
+                    if board_path:
+                        pro_path = str(Path(board_path).with_suffix(".kicad_pro"))
+                except Exception:
+                    pro_path = None
+                persist = persist_netclass_to_project(pro_path, "Default", default_props)
+                if persist.get("warning"):
+                    warnings.append(persist["warning"])
+
             # Set micro via settings (use properties - methods removed in KiCAD 9.0)
             if "microViaDiameter" in params:
                 design_settings.m_MicroViasMinSize = int(params["microViaDiameter"] * scale)
@@ -137,11 +174,14 @@ class DesignRuleCommands:
                 "viasMinAnnularWidth": design_settings.m_ViasMinAnnularWidth / scale,
             }
 
-            return {
+            result = {
                 "success": True,
                 "message": "Updated design rules",
                 "rules": response_rules,
             }
+            if warnings:
+                result["warnings"] = warnings
+            return result
 
         except Exception as e:
             logger.error(f"Error setting design rules: {str(e)}")
@@ -462,6 +502,7 @@ class DesignRuleCommands:
 
             netinfo = self.board.GetNetInfo()
             nets_map = netinfo.NetsByName()
+            net_name = resolve_board_net_name(nets_map, net_name) or net_name
             if not nets_map.has_key(net_name):
                 return {
                     "success": False,
@@ -895,6 +936,9 @@ class DesignRuleCommands:
                 # Save text report if requested
                 if report_path:
                     report_path = os.path.abspath(os.path.expanduser(report_path))
+                    report_dir = os.path.dirname(report_path)
+                    if report_dir:
+                        os.makedirs(report_dir, exist_ok=True)
                     cmd_report = [
                         kicad_cli,
                         "pcb",
@@ -908,13 +952,22 @@ class DesignRuleCommands:
                         *drc_flags,
                         check_file,
                     ]
-                    subprocess.run(
+                    report_result = subprocess.run(
                         cmd_report,
                         capture_output=True,
+                        text=True,
                         timeout=timeout_sec,
                         stdin=subprocess.DEVNULL,
                         creationflags=windows_no_console_flags(),
                     )
+                    if report_result.returncode != 0:
+                        details = self._cli_error_details(report_result)
+                        logger.error(f"DRC report export failed: {details}")
+                        return {
+                            "success": False,
+                            "message": "DRC report export failed",
+                            "errorDetails": details,
+                        }
 
                 normalized = [
                     check_summary.normalize_violation(raw, category)
@@ -1167,6 +1220,7 @@ class DesignRuleCommands:
             if isinstance(summary, dict):
                 summary["realOpens"] = len(all_unc) - n_cross
                 summary["crossesBoards"] = n_cross
+        self._note_unconnected_cap(response, normalized, the_board)
         if group:
             ctx = None
             if unconnected:
@@ -1215,7 +1269,7 @@ class DesignRuleCommands:
             "total": legacy.get("total"),
             "by_category": legacy.get("by_category"),
         }
-        for key in ("realOpens", "crossesBoards"):
+        for key in ("realOpens", "crossesBoards", "unconnectedCapped", "boardUnconnected"):
             if key in legacy:
                 response["summary"][key] = legacy[key]
         # The delta's lists stay short and compact here; detail "items" lists them all.
@@ -1228,6 +1282,25 @@ class DesignRuleCommands:
                 entries = entries[: self.SUMMARY_DELTA_ITEMS]
                 delta[key + "Truncated"] = True
             delta[key] = [self._compact_delta_entry(v) for v in entries]
+
+    @staticmethod
+    def _note_unconnected_cap(response: Dict[str, Any], normalized: Any, board: Any) -> None:
+        """kicad-cli lists at most 499 unconnected items (MCP_ISSUES #104): say so, with the
+        board connectivity count, instead of passing a floor off as the count."""
+        from utils import drc_summary, route_audit
+
+        n = sum(1 for v in normalized if drc_summary.is_unconnected(v))
+        summary = response.get("summary")
+        if n < route_audit.UNCONNECTED_REPORT_CAP or not isinstance(summary, dict):
+            return
+        summary["unconnectedCapped"] = True
+        count = route_audit.board_unconnected_count(board)
+        if count is not None:
+            summary["boardUnconnected"] = count
+        response.setdefault("warnings", []).append(
+            f"kicad-cli stopped listing unconnected items at {n}: the count is a floor"
+            + (f"; board connectivity says {count}" if count is not None else "")
+        )
 
     @staticmethod
     def _cross_board_test(board: Any):
@@ -1452,12 +1525,17 @@ class DesignRuleCommands:
         It is only passed when this kicad-cli supports it (KiCad 10+).
         ``schematicParity`` (default False) adds the schematic-vs-board check; it needs the
         project's schematic next to the board.
+        ``includeWarnings`` (default True, from the JSON-RPC schema): False passes
+        ``--severity-error`` so only errors are reported; kicad-cli reports errors
+        and warnings by default.
         """
         flags = []
         if params.get("refillZones", True) and refill_supported:
             flags.append("--refill-zones")
         if params.get("schematicParity", False):
             flags.append("--schematic-parity")
+        if params.get("includeWarnings", True) is False:
+            flags.append("--severity-error")
         return flags
 
     @classmethod

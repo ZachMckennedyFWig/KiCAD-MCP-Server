@@ -33,7 +33,7 @@ def shape_job_snapshot(
 
 
 class JobCommands:
-    """Handlers for job_status / job_list / job_cancel / job_apply."""
+    """Handlers for job_status / job_list / job_cancel / job_discard / job_apply."""
 
     def job_status(self, params: Dict[str, Any]) -> Dict[str, Any]:
         job_id = params.get("jobId")
@@ -76,6 +76,20 @@ class JobCommands:
         if job is None:
             return {"success": False, "message": f"Unknown job {job_id}"}
         if job.state in FINISHED_STATES:
+            pending = job.apply_fn is not None and job.applied is None and not job.discarded
+            if pending and job.state == "succeeded":
+                # Cancelling a finished job that waits for job_apply drops its result, so it
+                # no longer blocks restart_worker (MCP_ISSUES #122).
+                JOBS.discard(str(job_id))
+                return {
+                    "success": True,
+                    "message": (
+                        f"Job {job_id} already finished; its result was never applied and is "
+                        "now discarded (restart_worker no longer waits for it)"
+                    ),
+                    "state": job.state,
+                    "discarded": True,
+                }
             return {
                 "success": True,
                 "message": f"Job {job_id} already finished ({job.state}); nothing to cancel",
@@ -88,6 +102,35 @@ class JobCommands:
             "message": f"Cancel requested for {job_id}",
             "state": job.state,
             "note": "Cancelling never changes the board: results are only written by job_apply.",
+        }
+
+    def job_discard(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Drop a job's result (cancelling it first when it still runs), so an unwanted
+        result no longer waits for job_apply or blocks restart_worker (MCP_ISSUES #122)."""
+        job_id = params.get("jobId")
+        if not job_id:
+            return {"success": False, "message": "jobId is required"}
+        job = JOBS.get(str(job_id))
+        if job is None:
+            return {"success": False, "message": f"Unknown job {job_id}"}
+        if job.applied is not None and job.applied.get("success"):
+            return {
+                "success": False,
+                "message": f"Job {job_id} was already applied; its result is in the board",
+            }
+        was_running = job.state not in FINISHED_STATES
+        if was_running:
+            JOBS.cancel(str(job_id))
+            JOBS.wait(str(job_id), timeout=15)
+        JOBS.discard(str(job_id))
+        return {
+            "success": True,
+            "message": (
+                f"Job {job_id} {'cancelled and ' if was_running else ''}discarded; nothing was "
+                "written to the board"
+            ),
+            "state": job.state,
+            "discarded": True,
         }
 
     def job_apply(self, params: Dict[str, Any]) -> Dict[str, Any]:

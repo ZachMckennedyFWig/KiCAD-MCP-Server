@@ -921,17 +921,47 @@ class BoardEditCommands:
         for info in infos:
             by_kind[info["kind"]] = by_kind.get(info["kind"], 0) + 1
         label = ", ".join(f"{n} {k}{'s' if n != 1 else ''}" for k, n in sorted(by_kind.items()))
+        # Requested items that were not removed, by reason (MCP_ISSUES #87 / #111 / #129: a
+        # remove that skipped locked items must not read as a plain success).
+        skipped = {
+            k: n
+            for k, n in (
+                ("locked", len(locked)),
+                ("wrongKind", len(wrong_kind)),
+                ("notFound", len(not_found) + len(too_short) + len(ambiguous)),
+            )
+            if n
+        }
+        reasons = []
+        if locked:
+            reasons.append(f"{len(locked)} locked: pass includeLocked: true")
+        if wrong_kind:
+            reasons.append(f"{len(wrong_kind)} not of kinds {kinds}")
+        if skipped.get("notFound"):
+            reasons.append(f"{skipped['notFound']} not found (allowMissing)")
         result: Dict[str, Any] = {
             "success": True,
             "dryRun": dry,
             "message": (
                 f"{'Would remove' if dry else 'Removed'} {len(infos)} of {len(raw)} requested "
-                f"item(s)" + (f" ({label})" if label else "")
+                f"item(s)"
+                + (f" ({label})" if label else "")
+                + (f"; SKIPPED {sum(skipped.values())}: {'; '.join(reasons)}" if skipped else "")
             ),
             "requested": len(raw),
             "removed": {"count": len(infos), "byKind": by_kind},
             **problems,
         }
+        if skipped:
+            result["skipped"] = skipped
+            result.setdefault("warnings", []).append(
+                f"{sum(skipped.values())} of {len(raw)} requested item(s) were not removed: "
+                + "; ".join(reasons)
+            )
+            if not infos and not dry:
+                # Nothing requested was removed: a failure, not a silent success.
+                result["success"] = False
+                result["errorDetails"] = "; ".join(reasons)
         if detail != "summary":
             result["items"] = cut(infos)
             result["itemsTruncated"] = len(result["items"]) < len(infos)
@@ -969,7 +999,10 @@ class BoardEditCommands:
         ``keepLocked`` (default true; ``includeLocked: true`` is the same as false) keeps
         locked copper -- Freerouting imports its routing locked. What was kept is reported
         per net (``keptLockedByNet``) and in the message, never silently.
-        ``keepNets`` (names/globs) are never touched; ``keepVias`` removes tracks only.
+        ``keepNets`` (names/globs) are never touched; ``keepVias`` removes tracks only. With
+        ``nearPads`` and no ``keepNets``, plane nets (nets that own a copper zone) are kept:
+        their stub + via drops are not what boxes a pin in (MCP_ISSUES #100); pass
+        ``keepNets: []`` to rip them too.
         """
         err = self._no_board()
         if err:
@@ -995,6 +1028,10 @@ class BoardEditCommands:
         keep_nets = params.get("keepNets") or []
         if isinstance(keep_nets, str):
             keep_nets = [keep_nets]
+        plane_kept: List[str] = []
+        if near and "keepNets" not in params:
+            plane_kept = sorted(self._plane_nets())
+            keep_nets = list(plane_kept)
         kinds = ["track", "arc"] if params.get("keepVias") else list(_KINDS)
 
         if nets or region is not None:
@@ -1082,6 +1119,8 @@ class BoardEditCommands:
             )
         if kept_by_net:
             extra["keptByKeepNets"] = kept_by_net
+        if plane_kept:
+            extra["keptPlaneNets"] = plane_kept[:20]
         label = f" from {len(nets)} net pattern(s)" if nets else ""
         result = self._remove(items, {"limit": 10, **params}, label, extra)
         if skipped_locked and isinstance(result.get("message"), str):
@@ -1226,50 +1265,44 @@ class BoardEditCommands:
                     out.setdefault(net, []).append((ref, x, y))
         return out
 
-    def _collisions(self, refs: List[str], margin: float) -> Dict[str, Dict[str, Any]]:
-        """Per ref: overlapping footprints, outside-board, keepout hits."""
+    def _collisions(
+        self,
+        refs: List[str],
+        margin: float,
+        copper: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Per ref: overlapping footprints, outside-board, keepout hits and (with
+        ``copper`` {clearance}) other-net copper under its pads.
+
+        Courtyards come from ``utils.part_geometry`` -- the model check_courtyard_overlaps
+        and check_placement_clearance use (MCP_ISSUES #91): exact polygons per side,
+        through-hole pins on both sides (#63), ``margin`` = the gap required between
+        courtyards."""
+        from utils import part_geometry as pgm
+
         fps = {fp.GetReference(): fp for fp in self.board.GetFootprints()}
-        shapes = {}
-        thru: Dict[str, List[g.Polygon]] = {}
-        for ref, fp in fps.items():
-            polys, basis = self._courtyard(fp)
-            shapes[ref] = (polys, basis, g.bbox([p for poly in polys for p in poly]), fp.GetLayer())
-            thru[ref] = [g.rect_polygon(*b) for b in through_pad_boxes(fp)]
+        models = {ref: pgm.read_part(fp) for ref, fp in fps.items()}
         outline = self._board_outline()
         areas = self._rule_areas()
+        cu_index = None
+        clearance = None
+        if copper is not None:
+            cu_index = pgm.CopperIndex(self.board, exclude_refs=refs)
+            c = copper.get("clearance")
+            clearance = pgm.clearance_fn(self.board, c)
         out: Dict[str, Dict[str, Any]] = {}
         for ref in refs:
-            polys, basis, box, side = shapes[ref]
-            overlaps = []
-            for other, (opolys, obasis, obox, oside) in shapes.items():
-                if other == ref or not g.bbox_overlap(box, obox, margin):
-                    continue
-                if oside != side:
-                    # MCP_ISSUES #63: the other side only meets through-hole pins.
-                    pairs = [(a, b) for a in thru[ref] for b in opolys]
-                    pairs += [(a, b) for a in polys for b in thru[other]]
-                    if any(
-                        (
-                            g.polygons_overlap_strictly(a, b)
-                            if margin <= 0
-                            else g.polygons_intersect(a, b, margin)
-                        )
-                        for a, b in pairs
-                    ):
-                        overlaps.append(other)
-                    continue
-                if any(
-                    (
-                        g.polygons_overlap_strictly(a, b)
-                        if margin <= 0
-                        else g.polygons_intersect(a, b, margin)
-                    )
-                    for a in polys
-                    for b in opolys
-                ):
-                    overlaps.append(other)
-            entry: Dict[str, Any] = {"overlaps": sorted(overlaps), "basis": basis}
-            if outline:
+            part = models[ref]
+            hits = pgm.conflicts_of(part, list(models.values()), margin)
+            basis = part.basis if part.basis != "none" else "bbox"
+            entry: Dict[str, Any] = {"overlaps": sorted(r for r, _s, _g in hits), "basis": basis}
+            geom = part.outline()
+            polys = []
+            if geom is not None:
+                for poly in getattr(geom, "geoms", [geom]):
+                    if hasattr(poly, "exterior"):
+                        polys.append([tuple(c) for c in list(poly.exterior.coords)[:-1]])
+            if outline and polys:
                 inside = any(
                     all(g.polygon_inside(p, o) for p in polys)
                     and not any(g.polygons_overlap_strictly(p, h) for p in polys for h in holes)
@@ -1278,6 +1311,7 @@ class BoardEditCommands:
                 entry["outsideBoard"] = not inside
             keepouts = []
             fp = fps[ref]
+            side = fp.GetLayer()
             for area in areas:
                 if area["footprints"] and side in area["layers"]:
                     if any(
@@ -1305,6 +1339,11 @@ class BoardEditCommands:
                             )
                             break
             entry["keepouts"] = keepouts
+            if cu_index is not None:
+                padded = pgm.read_part(fp, pads=True)
+                found, slack = cu_index.pad_conflicts(padded, clearance)
+                entry["copper"] = found
+                entry["copperSlackMm"] = round(slack, 3)
             out[ref] = entry
         return out
 
@@ -1343,17 +1382,27 @@ class BoardEditCommands:
                 errors.append({"index": i, "ref": ref, "error": "footprint listed twice"})
                 continue
             seen.add(ref)
+            if not any(
+                m.get(k) is not None
+                for k in ("x", "y", "dx", "dy", "position", "rotation", "rot", "side", "layer")
+            ):
+                errors.append(
+                    {"index": i, "ref": ref, "error": "nothing to change: give x, y, dx, dy, "
+                     "rotation or side"}
+                )  # fmt: skip
+                continue
             pos = m.get("position") if isinstance(m.get("position"), (dict, list)) else None
             try:
                 if pos is not None:
                     x, y = g.parse_point(pos)
-                elif "x" in m and "y" in m:
-                    x, y = float(m["x"]), float(m["y"])
-                elif "dx" in m or "dy" in m:
-                    cx, cy = _xy(fp.GetPosition())
-                    x, y = cx + float(m.get("dx", 0)), cy + float(m.get("dy", 0))
                 else:
-                    x, y = _xy(fp.GetPosition())
+                    # MCP_ISSUES #96: x alone (or y alone) moves the part along that axis;
+                    # dx / dy are added to whatever x / y is (given or current).
+                    cx, cy = _xy(fp.GetPosition())
+                    x = float(m["x"]) if m.get("x") is not None else cx
+                    y = float(m["y"]) if m.get("y") is not None else cy
+                    x += float(m.get("dx") or 0)
+                    y += float(m.get("dy") or 0)
                 rot = m.get("rotation", m.get("rot"))
                 rot = float(rot) if rot is not None else None
             except (TypeError, ValueError) as exc:
@@ -1446,11 +1495,17 @@ class BoardEditCommands:
         skip_nets = self._plane_nets() if params.get("skipPlaneNets", True) else set()
         max_pads = int(params.get("maxPadsPerNet", 64))
 
+        copper = None
+        if params.get("avoidCopper"):
+            # MCP_ISSUES #96: other-net tracks, vias and pads under the moved pads
+            copper = {"clearance": params.get("copperClearanceMm")}
+            check = True
+
         before_pads = self._pads_by_net()
         air_before = {
             m["ref"]: self._airwires(m["fp"], skip_nets, max_pads, before_pads) for m in moves
         }
-        coll_before = self._collisions(refs, margin) if check else {}
+        coll_before = self._collisions(refs, margin, copper) if check else {}
 
         old = self._apply_moves(moves)
         try:
@@ -1458,7 +1513,7 @@ class BoardEditCommands:
             air_after = {
                 m["ref"]: self._airwires(m["fp"], skip_nets, max_pads, after_pads) for m in moves
             }
-            coll_after = self._collisions(refs, margin) if check else {}
+            coll_after = self._collisions(refs, margin, copper) if check else {}
         except Exception as exc:
             self._revert_moves(old)
             return _fail("Collision check failed; nothing was moved", str(exc))
@@ -1490,12 +1545,26 @@ class BoardEditCommands:
                 )
                 if "outsideBoard" in a:
                     entry["outsideBoard"] = a["outsideBoard"]
+                new_cu: List[Dict[str, Any]] = []
+                if copper is not None:
+                    old_keys = {(c["pad"], c["withNet"], c["with"]) for c in b.get("copper", [])}
+                    new_cu = [
+                        c
+                        for c in a.get("copper", [])
+                        if (c["pad"], c["withNet"], c["with"]) not in old_keys
+                    ]
+                    entry["copperConflicts"] = len(a.get("copper", []))
+                    entry["newCopperConflicts"] = new_cu[:5]
+                    entry["copperSlackMm"] = a.get("copperSlackMm")
                 new_problem = (
                     bool(new_ov)
+                    or bool(new_cu)
                     or (a.get("outsideBoard") and not b.get("outsideBoard"))
                     or (len(a["keepouts"]) > len(b["keepouts"]))
                 )
-                entry["ok"] = not (a["overlaps"] or a.get("outsideBoard") or a["keepouts"])
+                entry["ok"] = not (
+                    a["overlaps"] or a.get("outsideBoard") or a["keepouts"] or a.get("copper")
+                )
                 if new_problem:
                     problems += 1
                     what = [f"overlaps {', '.join(new_ov)}"] if new_ov else []
@@ -1503,6 +1572,12 @@ class BoardEditCommands:
                         what.append("leaves the board")
                     if len(a["keepouts"]) > len(b["keepouts"]):
                         what.append("enters a keepout")
+                    if new_cu:
+                        c0 = new_cu[0]
+                        what.append(
+                            f"puts {c0['pad']} {'on' if c0.get('short') else 'within clearance of'}"
+                            f" {c0['withNet'] or 'unconnected'} copper ({c0['with']})"
+                        )
                     problem_refs.append(f"{m['ref']} {' and '.join(what)}")
             parts.append(entry)
 

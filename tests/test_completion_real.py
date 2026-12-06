@@ -246,3 +246,47 @@ def test_template_copies_matching_pinout_and_skips_a_different_one(pcbnew, tmp_p
     assert "pinout differs" in r2.get("skipped", ""), r2
     assert any("U1.6" in m for m in r2["mismatches"])
     assert not list(other.GetTracks())
+
+
+# ------------------------------------------------ triage_opens (speed plan #4), #84 preflight
+
+
+def test_board_opens_and_triage_classify_a_free_and_a_walled_pin(pcbnew, tmp_path):
+    from commands.completion import board_opens
+
+    board, path = _make_board(pcbnew, tmp_path, "tri", nets_override={"7": "S1"})
+    opens = [o for o in board_opens(board) if o["net"] == "S1"]
+    assert len(opens) == 1
+    cmds = _cmds(board, path)
+    free = cmds.triage_opens({"nets": ["S1"], "detail": "full"})
+    assert free["success"] and free["triaged"] == 1, free
+    assert free["items"][0]["class"] in ("far", "rip", "pinOrder"), free
+    assert free["seconds"] < 10
+    # wall pin 1 in with locked other-net copper: no router time fixes that
+    pad = _pad(board, "U1", "1")
+    bb = pad.GetBoundingBox()
+    x0, y0 = pcbnew.ToMM(bb.GetLeft()) - 0.55, pcbnew.ToMM(bb.GetTop()) - 0.55
+    x1, y1 = pcbnew.ToMM(bb.GetRight()) + 0.55, pcbnew.ToMM(bb.GetBottom()) + 0.55
+    ring = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+    for a, b in zip(ring, ring[1:]):
+        _track(pcbnew, board, "S30", a, b, pcbnew.F_Cu, 0.3, locked=True)
+    walled = cmds.triage_opens({"nets": ["S1"], "detail": "full"})
+    row = walled["items"][0]
+    assert row["class"] not in ("far", "rip"), walled
+    assert walled["routable"] == 0 and row["class"] in walled["fixes"]
+
+
+def test_neck_down_preflight_flags_a_class_wider_than_the_pitch(pcbnew, tmp_path):
+    from utils.neck_preflight import neck_down_preflight
+
+    board, path = _make_board(pcbnew, tmp_path, "neck")
+    assert neck_down_preflight(board, str(path))["warnings"] == []
+    wide = json.loads(json.dumps(PROJECT))
+    wide["net_settings"]["classes"][0]["track_width"] = 0.3
+    (tmp_path / "neck.kicad_pro").write_text(json.dumps(wide), encoding="utf-8")
+    board2, path2 = _make_board(pcbnew, tmp_path, "neck2")
+    (tmp_path / "neck2.kicad_pro").write_text(json.dumps(wide), encoding="utf-8")
+    res = neck_down_preflight(board2, str(path2))
+    assert res["classes"] and res["classes"][0]["class"] == "Default", res
+    assert res["classes"][0]["pitchMm"] == pytest.approx(0.5, abs=0.01)
+    assert "set_neck_down(netClass='Default'" in res["warnings"][0]

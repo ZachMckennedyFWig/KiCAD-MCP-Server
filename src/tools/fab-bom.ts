@@ -98,7 +98,7 @@ Returns {changedParts, changed:[{refs, sheet, changes:{field:[old,new]}}], rules
 
   server.tool(
     "jlc_bom_report",
-    `JLCPCB assembly cost/stock review of a BOM (MCP_ISSUES S5). Groups parts by LCSC number and, per line, reports basic / preferred / extended, stock vs qtyPerBoard x boards, unit price at that quantity, the extended-part loading fee, and fee-free (basic/preferred) alternatives in the same package whose parameters are compatible (value equal; tolerance, voltage, power, current, dielectric equal or better). ICs and other parts without a parametric class get no automatic suggestion. Reads the local JLC catalog read-only (run download_jlcpcb_database first).
+    `JLCPCB assembly cost/stock review of a BOM (MCP_ISSUES S5). Groups parts by LCSC number and, per line, reports basic / preferred / extended, stock vs qtyPerBoard x boards, unit price at that quantity, the extended-part loading fee, and fee-free (basic/preferred) alternatives in the same package whose parameters are compatible (value equal; tolerance, voltage, power, current, dielectric equal or better). ICs and other parts without a parametric class get no automatic suggestion; every extended line gets a priced swap (deltaUnit, deltaTotal, netSaving incl. the fee) or a noSwapReason. Reads the local JLC catalog read-only (run download_jlcpcb_database first). Every stock verdict carries its data date (stock{source, catalogDate, catalogAgeDays, liveCheckedAt?, verdict, stale}); a catalog older than 3 days is never reported as a plain '0 short'. liveStock:true checks stock, library type and price of every line (and of the swap candidates) against JLC's live parts search (one polite request per part, cached 1 h; offline falls back to the catalog and says so). Extended parts used 1-4 times per board are listed in handSolderCandidates (the fee vs. hand-soldering).
 Also warns when one LCSC number appears under different values/footprints (JLC matches BOM rows by LCSC number; split rows show Qty 0 and are not placed), and flags parts JLC Economic PCBA refuses (status 'standard_only': SMD aluminium electrolytic caps, through-hole parts) with the suggestion to hand-solder them or order Standard PCBA.
 Source: schematicPath (DNP / not-in-BOM parts skipped, 'exclude' refs left out as hand-soldered) or bom rows [{lcsc, refs?, qty?, value?, footprint?}].
 Returns {totals:{lines, parts, boards, basicLines, preferredLines, extendedLines, loadingFee ($), partsCost ($), stockShort, notFound, potentialFeeSaving, standardOnlyLines, lcscConflicts}, lines:[{lcsc, refs, qtyTotal, libraryType, fee, stock, stockOk, unitPrice, status, assemblyClass?, alternatives:[{lcsc, libraryType, mfr, stock, unitPrice, attributes}]}], lcscConflicts:[{lcsc, values, footprints, refs}], warnings?, missingLcsc}. detail=summary (default) lists only lines needing attention.`,
@@ -140,6 +140,12 @@ Returns {totals:{lines, parts, boards, basicLines, preferredLines, extendedLines
         .optional()
         .describe("Lines (and missing-LCSC parts) listed in the summary view (default 10)"),
       dbPath: z.string().optional().describe("Catalog file to use instead of the default"),
+      liveStock: z
+        .boolean()
+        .optional()
+        .describe(
+          "Check stock/price/library type live at JLC (default false: the local catalog, with its date)",
+        ),
     },
     async (args: Record<string, unknown>) => {
       const result = await callKicadScript("jlc_bom_report", args);
@@ -171,7 +177,7 @@ Returns {reference?, filters:{subcategory, package, library, parametricClass}, c
   server.tool(
     "fab_package",
     `One-call JLCPCB fabrication package (MCP_ISSUES F3). Writes into outputDir: gerbers/ (all copper, mask, paste, silk, Edge.Cuts, job file, Excellon PTH/NPTH + Gerber X2 drill maps) and <board>_gerbers_JLCPCB.zip (only this run's plot files: files earlier runs wrote into gerbers/ are replaced, any other file there is named in a warning and never zipped or counted); <board>_BOM_JLCPCB.csv (Comment, Designator, Footprint, LCSC Part #; one row per LCSC number, with a warning when one number appears under several values/footprints); <board>_CPL_JLCPCB.csv (Designator, Mid X, Mid Y, Layer, Rotation, from kicad-cli pos, mm) with the JLC rotation-correction table applied (SOT-23 +180, QFN/SOIC/TSSOP +270, ...; configurable, every correction is listed; footprints imported from EasyEDA/LCSC are already in JLC orientation and get no table correction); <board>_HAND_SOLDER_parts.csv (every handSolder ref: not assembled, still listed with LCSC; DNP ones marked DNP; unknown refs warned about); <board>-pos.csv; <board>_fab_report.json.
-Warnings list every QFN/DFN/BGA/QFP/LGA and polarised 2-pin part (diodes, LEDs, polarised caps, marked inductors) to verify in JLC's placement preview (rotationVerify), and parts Economic PCBA refuses (SMD aluminium electrolytics, THT; parts on both sides). Parts the footprint-name table turned are listed there too (the right correction depends on the LCSC part, MCP_ISSUES #9), each with applied{degrees, rule}. Rotation per part, first that applies: rotationOverrides {ref}, lcscRotationOverrides {LCSC} (the project's table), EasyEDA footprints (none), a small built-in table of parts checked in JLC's preview (rule 'known C...'), easyedaPolarity:'apply' (a diode/polarised cap whose cached EasyEDA symbol numbers the cathode/+ pin 2: +180; by default only suggested in rotationVerify[].suggest), the footprint-name table. rotationOverrides, lcscRotationOverrides, expectedUnconnected, crossBoardNets and parityIgnorePrefixes are saved in <project>.kicad_mcp.json and reused on later runs (persist:false to not save). Vias left in SMD pads get a fab-option note (checks.viaInPad.fabOption: JLC POFV, filled & capped, with its cost impact for the layer count).
+Warnings list every QFN/DFN/BGA/QFP/LGA and polarised 2-pin part (diodes, LEDs, polarised caps, marked inductors) to verify in JLC's placement preview (rotationVerify), and parts Economic PCBA refuses (SMD aluminium electrolytics, THT; parts on both sides). Parts the footprint-name table turned are listed there too (the right correction depends on the LCSC part, MCP_ISSUES #9), each with applied{degrees, rule}. Rotation per part, first that applies: rotationOverrides {ref}, lcscRotationOverrides {LCSC} (the project's table), EasyEDA footprints (none), a small built-in table of parts checked in JLC's preview (rule 'known C...'), easyedaPolarity:'apply' (a diode/polarised cap whose cached EasyEDA symbol numbers the cathode/+ pin 2: +180; by default only suggested in rotationVerify[].suggest), the footprint-name table. rotationOverrides, lcscRotationOverrides, expectedUnconnected, crossBoardNets, parityIgnorePrefixes, handSolder, excludeFromAssembly, boards and offBoardItems are saved in <project>.kicad_mcp.json and reused on later runs; a warning names every saved option reused (persist:false to not save). Blocks when Edge.Cuts holds two or more closed outlines that nothing joins (panelize first; allowSeparateOutlines downgrades it to a warning), and when the board is a panel whose recorded sources changed since panelize (checks.panel with a field/copper diff; rebuild_panel). The stock verdict names its source and date (liveStock:true checks JLC live). Each run is recorded under jlcLastPackage for order_check. Vias left in SMD pads get a fab-option note (checks.viaInPad.fabOption: JLC POFV, filled & capped, with its cost impact for the layer count).
 Also runs the fee/stock report (jlc_bom_report), DRC (project rules, schematic parity, saved zone fills) and ERC, re-checks stored assert_connectivity sets and schematic/board parity. Unconnected items on cross-board nets and parity findings on mechanical footprints (exclude_from_bom + exclude_from_pos_files, or parityIgnorePrefixes) are reported as accepted, not blockers. Counts vias inside SMD pads (counts.viaInPad, checks.viaInPad; a warning, not a blocker; exposed/thermal pads exempt). An explicit boardPath is always the board packaged (e.g. a panel), even with projectPath; the message names it. Reads the SAVED board and schematic; never modifies the design. Takes up to a few minutes on large boards.
 Returns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerberFiles, bom, cpl, handSolder, pos, report}, counts{bomLines, assembledParts, cplRows, handSolderLines, gerberFiles, drillFiles, viaInPad, missingLcsc, lcscConflicts, standardOnlyLines, rotationVerify, easyedaFootprints}, rotationCorrections[{ref, package, kicad, jlc, rule}] (first limit), rotationVerify[{ref, package, reason}], rotationOverrides, settings, fees{totals, byStatus, lines}, checks{drc{..., accepted, crossBoardNets}, erc, connectivity, parity{..., ignoredMechanical}, viaInPad{flagged, drillInside, touching, sameNet, otherNet}}, assembly (counts)}; detail:'full' for the whole report.`,
     {
@@ -235,7 +241,7 @@ Returns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerbe
             .boolean()
             .optional()
             .describe(
-              "Save rotationOverrides / lcscRotationOverrides / expectedUnconnected / crossBoardNets / parityIgnorePrefixes into <project>.kicad_mcp.json (default true)",
+              "Save rotationOverrides / lcscRotationOverrides / expectedUnconnected / crossBoardNets / parityIgnorePrefixes / handSolder / excludeFromAssembly / boards / offBoardItems into <project>.kicad_mcp.json, and record the run for order_check (default true)",
             ),
           rotationTable: z
             .union([
@@ -263,6 +269,32 @@ Returns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerbe
             .optional()
             .describe("Alternatives per fee line (default 2)"),
           dbPath: z.string().optional().describe("JLC catalog file to use"),
+          liveStock: z
+            .boolean()
+            .optional()
+            .describe(
+              "Check stock/price live at JLC for every BOM line (default false: the catalog, with its date; order_check wants a live check)",
+            ),
+          allowSeparateOutlines: z
+            .boolean()
+            .optional()
+            .describe(
+              "Several unjoined board outlines are a warning, not a blocker (e.g. ordered as separate designs)",
+            ),
+          offBoardItems: z
+            .array(
+              z.object({
+                item: z.string(),
+                lcsc: z.string().optional(),
+                qtyPerSet: z.number().int().optional(),
+                where: z.string().optional(),
+                note: z.string().optional(),
+              }),
+            )
+            .optional()
+            .describe(
+              "Parts bought with the order but not on the board (cables, knobs, battery holders) for buy_list. Saved for later runs",
+            ),
           useBoardPlotParams: z
             .boolean()
             .optional()
@@ -287,6 +319,123 @@ Returns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerbe
       const result = await callKicadScript("fab_package", args);
       return formatKicadResult(result);
     },
+  );
+
+  server.tool(
+    "audit_jlc_preview",
+    `Check JLC's placement-preview screenshots for rotation and polarity errors (MCP_ISSUES #137, wishlist #23). Each image is mapped to board mm (by the board outline found in the image, or two calibration points); the pin-1 dots (default: magenta/pink, dotColor) of JLC's part models are matched to the parts on the board, and each dot's angle about the part centre is compared with the board's pin 1. Polarity marks (markColor) are checked on diodes (cathode = pad 2? -> + mark) and polarised caps. Parts off by more than toleranceDeg get a suggested correction, merged with the CPL's (cplPath) or the rotation rules' current one: suggestedLcscRotationOverrides {LCSC: deg} for fab_package options.lcscRotationOverrides, and per ref. Records the result under jlcPreviewAudit in <board>.kicad_mcp.json (record:false to skip) for order_check. Needs Pillow and numpy. Read-only.
+Returns {counts{parts, matched, ok, off, polarityWrong, noDot}, images[], suggestedLcscRotationOverrides, suggestedRotationOverrides, parts[] (first limit), polarity[]}.`,
+    {
+      images: z
+        .union([
+          z.string(),
+          z.array(
+            z.union([
+              z.string(),
+              z.object({
+                path: z.string(),
+                side: z.enum(["top", "bottom"]).optional(),
+                calibration: z
+                  .object({
+                    points: z
+                      .array(z.object({ px: z.array(z.number()), mm: z.array(z.number()) }))
+                      .describe("Two points: image pixel [x,y] and board mm [x,y]"),
+                  })
+                  .optional(),
+              }),
+            ]),
+          ),
+        ])
+        .describe("Screenshot path(s) of JLC's placement preview (PNG/JPG)"),
+      boardPath: z.string().describe("The ordered .kicad_pcb"),
+      cplPath: z
+        .string()
+        .optional()
+        .describe("The uploaded CPL (default: rotations from fab_package's rules and settings)"),
+      side: z.enum(["top", "bottom"]).optional().describe("Side shown (default top)"),
+      toleranceDeg: z.number().optional().describe("Angle error still ok (default 20)"),
+      refs: z.array(z.string()).optional().describe("Only these refs"),
+      dotColor: z
+        .object({ rMin: z.number(), bMin: z.number(), gMax: z.number() })
+        .partial()
+        .optional()
+        .describe("RGB thresholds of the pin-1 dot (default r>=190, b>=190, g<=110)"),
+      markColor: z
+        .object({ rMin: z.number(), bMin: z.number(), gMax: z.number() })
+        .partial()
+        .optional()
+        .describe("RGB thresholds of polarity marks (default: as dotColor)"),
+      boardBBoxMm: z
+        .array(z.number())
+        .optional()
+        .describe("[x0, y0, x1, y1] of the board area shown (default: Edge.Cuts bbox)"),
+      record: z.boolean().optional().describe("Save the result for order_check (default true)"),
+      detail: z.enum(["summary", "full"]).optional(),
+      limit: z.number().int().min(0).optional().describe("Parts listed (default 10)"),
+    },
+    async (args: Record<string, unknown>) =>
+      formatKicadResult(await callKicadScript("audit_jlc_preview", args)),
+  );
+
+  server.tool(
+    "buy_list",
+    `Shopping list of what JLC does not fit (wishlist #26): the hand-solder CSV of the last fab_package run plus the project's offBoardItems (cables, knobs, battery holders: saved under fabPackage in <board>.kicad_mcp.json), with quantity = per board x boards + spares, live JLC/LCSC stock and price (catalog fallback, dated), and a verdict per line (ok / SHORT: buy elsewhere / UNSOURCED / buy at <where>). Writes <board>_BUY_LIST.csv and <board>_LCSC_cart.csv (LCSC cart upload: LCSC Part Number, Quantity, Customer Remarks) into the package folder, and records jlcBuyList for order_check.
+Returns {counts{lines, lcscCart, unsourced, cartCost}, stock{source, checkedAt}, files{buyList, lcscCart}, lines[] (unsourced first, first limit)}.`,
+    {
+      boardPath: z.string().describe("The packaged .kicad_pcb"),
+      handSolderCsv: z
+        .string()
+        .optional()
+        .describe("Hand-solder CSV (default: the last fab_package run's)"),
+      offBoardItems: z
+        .array(
+          z.object({
+            item: z.string(),
+            lcsc: z.string().optional(),
+            qtyPerSet: z.number().int().optional(),
+            where: z.string().optional().describe("Shop when not LCSC, e.g. 'Digikey'"),
+            note: z.string().optional(),
+          }),
+        )
+        .optional()
+        .describe("Replaces the saved list (saved unless persist:false)"),
+      boards: z
+        .number()
+        .int()
+        .optional()
+        .describe("Sets ordered (default: fabPackage.boards or 5)"),
+      sparesPercent: z.number().optional().describe("Extra per line in % (default 10)"),
+      minSpares: z.number().int().optional().describe("At least this many extra (default 1)"),
+      liveStock: z.boolean().optional().describe("Live JLC stock/price (default true)"),
+      outputDir: z.string().optional().describe("Default: the last package's folder"),
+      dbPath: z.string().optional().describe("JLC catalog for the fallback"),
+      persist: z.boolean().optional().describe("Save offBoardItems (default true)"),
+      record: z.boolean().optional().describe("Record jlcBuyList (default true)"),
+      detail: z.enum(["summary", "full"]).optional(),
+      limit: z.number().int().min(0).optional().describe("Lines listed (default 15)"),
+    },
+    async (args: Record<string, unknown>) =>
+      formatKicadResult(await callKicadScript("buy_list", args)),
+  );
+
+  server.tool(
+    "order_check",
+    `Order-readiness gate (wishlist #28): READY TO ORDER only when every condition passes, one PASS/FAIL line each: outline (one joined Edge.Cuts outline, or a panel not older than its sources), package (the last fab_package run is newer than the board and found no blocker), stock (that run checked stock live within maxStockAgeHours with nothing short), rotations (an audit_jlc_preview after the package with nothing off and no wrong polarity mark, or rotationsReviewed:true after checking JLC's preview by hand), fees (every extended line has a priced fee-free swap or a reason), hand-solder (a buy_list after the package with every line sourced, or nothing to buy). Reads <board>.kicad_mcp.json; changes nothing except recording rotationsReviewed.
+Returns {ready, message (the lines), conditions[{name, ok, line}]}.`,
+    {
+      boardPath: z.string().describe("The .kicad_pcb to order (the panel, if any)"),
+      maxStockAgeHours: z
+        .number()
+        .optional()
+        .describe("Oldest live stock check accepted (default 48)"),
+      rotationsReviewed: z
+        .boolean()
+        .optional()
+        .describe("Record that JLC's preview was checked by hand (instead of audit_jlc_preview)"),
+      reviewNote: z.string().optional().describe("Note saved with rotationsReviewed"),
+    },
+    async (args: Record<string, unknown>) =>
+      formatKicadResult(await callKicadScript("order_check", args)),
   );
 
   server.tool(

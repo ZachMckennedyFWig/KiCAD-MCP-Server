@@ -24,6 +24,7 @@ export const ROUTE_BOARD_STAGES = [
   "widen",
   "viaInPad",
   "powerFinish",
+  "normalize",
 ] as const;
 
 export const ROUTE_BOARD_DESCRIPTION =
@@ -39,7 +40,14 @@ export const ROUTE_BOARD_DESCRIPTION =
   "completeOpens=complete_opens {rounds 2, corridor}; corridors=corridor windows for long opens " +
   "(covered by completeOpens' corridor option, else complete_opens {corridor}); boxedPins=" +
   "resolve_boxed_pins {sourceBoard: templateSource}; widen=widen_tracks {toClassWidth}; " +
-  "viaInPad=fix_via_in_pad {mode auto}; powerFinish=power_finish {powerPaths} (always last). A " +
+  "viaInPad=fix_via_in_pad {mode auto}; powerFinish=power_finish {powerPaths} (always last); " +
+  "normalize=normalize_copper (debris, stubs, duplicates; opt-in, MCP_ISSUES #131). " +
+  "Distinct attempts only: an attempt with the same copper or metrics as a better one is " +
+  "dropped (notes say so; a warning when every attempt returned the same result). Window " +
+  "stages keep each window's Freerouting log under <candidate>/windows/, save a state after " +
+  "every kept window, end at the next window boundary on finishBudget or job_cancel (the best " +
+  "state is kept), and skip windows another candidate reverted. A neck-down preflight warns " +
+  "about net classes too wide for the pins they land on (MCP_ISSUES #84). A " +
   "stage whose tool this build lacks is skipped with a note; a stage that errors is reverted " +
   "and logged. One JSONL line per stage {stage, before, after, kept, reason, seconds} goes to " +
   "logFile (default <board>.route_board.jsonl); keepStates saves the board after each kept " +
@@ -150,5 +158,94 @@ export function registerRouteBoardTools(server: McpServer, callKicadScript: Comm
         .describe("route_board always runs as a background job; the reply is {jobId}"),
     },
     async (args: any) => formatKicadResult(await callKicadScript("route_board", args)),
+  );
+
+  const tierGate = z
+    .object({
+      drc: z
+        .boolean()
+        .optional()
+        .describe("No in-process DRC violation on the copper the tier added (default true)"),
+      maxOpens: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("Unjoined pad groups the tier's nets may keep (default 0)"),
+      maxVias: z.number().min(0).optional().describe("Most vias on the tier's nets"),
+      maxLength: z.number().min(0).optional().describe("Most track mm on the tier's nets"),
+      boxed: z
+        .boolean()
+        .optional()
+        .describe(
+          "Fail when audit_escapes counts more boxed fine-pitch pins than before the tier (default true)",
+        ),
+    })
+    .strict();
+
+  server.tool(
+    "route_tiers",
+    "Route the board tier by tier, each gated before the next starts (wishlist Workflow speed #4; Long-running: use async). A tier = {name, nets | classes | globs (union; a net belongs to its first tier), tool (route_nets default; autoroute, route_connection, route_power_tree, route_diff_pair, route_bus, fanout_to_planes, complete_opens), params (that tool's own; nets / net filled in from the tier when the tool takes them, route_connection / route_power_tree once per net), gate, onFail}. Per tier: checkpoint, the tool, then the gate: drc (region DRC of the tier's new copper), maxOpens (unjoined pad groups of the tier's nets, KiCad connectivity; default 0), maxVias / maxLength, boxed (audit_escapes after the tier: more boxed pins than before fails). A failed tier is reverted and the run stops (onFail 'stop', default), reverted and the run goes on ('revert') or kept ('keep'). lockEach locks the copper of every passed tier so later tiers route around it. dryRun lists each tier's nets and how the tool is called. Returns {tiers:[{name, tool, nets, passed, kept, reverted?, failures?, gate:{opens, drc, vias, lengthMm, boxed:[before, after]}, added, locked?, reply, seconds}], passed, failed, stoppedAt?, message} or {jobId} with async.",
+    {
+      tiers: z
+        .array(
+          z
+            .object({
+              name: z.string().optional().describe("Tier name (default tier<N>)"),
+              nets: z.array(z.string()).optional().describe("Exact net names"),
+              classes: z.array(z.string()).optional().describe("Net classes"),
+              globs: z
+                .array(z.string())
+                .optional()
+                .describe("fnmatch patterns on net names, e.g. 'USB_*'"),
+              tool: z
+                .enum([
+                  "route_nets",
+                  "autoroute",
+                  "route_connection",
+                  "route_power_tree",
+                  "route_diff_pair",
+                  "route_bus",
+                  "fanout_to_planes",
+                  "complete_opens",
+                ])
+                .optional()
+                .describe("Routing tool of the tier (default route_nets)"),
+              params: z
+                .record(z.string(), z.any())
+                .optional()
+                .describe("The tool's own params (async / notifyFile are ignored)"),
+              gate: tierGate
+                .optional()
+                .describe("The tier's gate (defaults: drc, maxOpens 0, boxed)"),
+              onFail: z
+                .enum(["stop", "revert", "keep"])
+                .optional()
+                .describe("A failed gate: revert and stop (default), revert and go on, or keep"),
+            })
+            .strict(),
+        )
+        .min(1)
+        .describe("The tiers, routed in order"),
+      lockEach: z
+        .boolean()
+        .optional()
+        .describe("Lock each passed tier's tracks and vias before the next tier (default false)"),
+      maxSeconds: z
+        .number()
+        .positive()
+        .optional()
+        .describe(
+          "No tier starts after this many seconds; tier tools' maxSeconds are capped to what is left (default 3600)",
+        ),
+      dryRun: z.boolean().optional().describe("List each tier's nets and call; route nothing"),
+      async: z
+        .boolean()
+        .optional()
+        .describe(
+          "Run in a background job on a copy of the board: the reply is {jobId}; job_apply writes the finished board",
+        ),
+    },
+    async (args: any) => formatKicadResult(await callKicadScript("route_tiers", args)),
   );
 }

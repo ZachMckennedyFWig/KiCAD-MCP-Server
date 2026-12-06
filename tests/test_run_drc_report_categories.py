@@ -11,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent.parent / "python"))
 
 from commands.design_rules import DesignRuleCommands  # noqa: E402
@@ -202,3 +204,64 @@ def test_parity_without_a_schematic_warns(tmp_path, monkeypatch):
 def test_flags_respect_refill_support():
     assert DesignRuleCommands._drc_flags({}, refill_supported=False) == []
     assert DesignRuleCommands._drc_flags({"schematicParity": True}, False) == ["--schematic-parity"]
+
+
+@pytest.mark.parametrize(
+    "params, severity_flags",
+    [
+        ({}, []),
+        ({"includeWarnings": True}, []),
+        ({"includeWarnings": False}, ["--severity-error"]),
+    ],
+)
+def test_include_warnings_false_asks_kicad_cli_for_errors_only(params, severity_flags):
+    """#407: the JSON-RPC schema declares includeWarnings; it was never read, so
+    warnings were always reported. kicad-cli reports errors and warnings by
+    default, and --severity-error restricts it to errors."""
+    from commands.design_rules import DesignRuleCommands
+
+    flags = DesignRuleCommands._drc_flags({"refillZones": False, **params})
+    assert flags == severity_flags
+
+
+def test_run_drc_creates_report_parent_dir(tmp_path, monkeypatch):
+    runs = []
+    cmds, _ = _commands(tmp_path, monkeypatch, KICAD10_HELP, runs)
+    report_path = tmp_path / "nested" / "reports" / "drc.txt"
+    assert not report_path.parent.exists()
+
+    res = cmds.run_drc({"reportPath": str(report_path)})
+
+    assert res["success"] is True, res
+    assert report_path.parent.is_dir()
+    assert res["reportPath"] == str(report_path)
+
+
+def test_run_drc_fails_when_report_export_subprocess_fails(tmp_path, monkeypatch):
+    import subprocess
+
+    runs = []
+    cmds, board_file = _commands(tmp_path, monkeypatch, KICAD10_HELP, runs)
+    DesignRuleCommands._refill_support = {}
+    cmds = DesignRuleCommands.__new__(DesignRuleCommands)
+    cmds.board = MagicMock()
+    cmds.board.GetFileName.return_value = str(board_file)
+    monkeypatch.setattr(cmds, "_find_kicad_cli", lambda: "kicad-cli")
+
+    def fake_run(cmd, **kw):
+        runs.append(cmd)
+        if "--help" in cmd:
+            return SimpleNamespace(returncode=0, stdout=KICAD10_HELP, stderr="")
+        if "json" in cmd:
+            out = cmd[cmd.index("--output") + 1]
+            Path(out).write_text(json.dumps(REPORT))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="permission denied")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    res = cmds.run_drc({"reportPath": str(tmp_path / "drc.txt")})
+
+    assert res["success"] is False
+    assert "report" in res["message"].lower()
+    assert "permission denied" in res["errorDetails"]

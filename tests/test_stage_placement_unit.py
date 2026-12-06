@@ -343,3 +343,37 @@ def test_buck_with_an_output_sense_pin_stays_a_buck():
     lind = _part("L4", 5, 0, [("1", "SW", -1, 0), ("2", "OUT", 1, 0)])
     roles = psp.ic_roles(ic)
     assert psp.infer_topology(roles, [lind], set(roles)) == "buck"
+
+
+def _buck_with_en_on_vin():
+    """MCP_ISSUES #77 (U105 TLV62569, SOT-23-5): EN (pin 1) and VIN (pin 4) share SYS_SW;
+    the input cap C1 sits 4 mm right of VIN, collinear with VIN and the GND pin."""
+    ic = _part("U1", 0, 0, [("1", "SYS_SW", -2.0, -1.0), ("2", "GND", 2.0, 0.0),
+                            ("3", "LX", -2.0, 1.0), ("4", "SYS_SW", 2.0, -1.0),
+                            ("5", "FB", -2.0, 0.0)])  # fmt: skip
+    for p in ic["pads"]:
+        p["pinName"] = {"1": "EN", "2": "GND", "3": "SW", "4": "VIN", "5": "FB"}[p["num"]]
+    ic["shape"] = pg.Shape.rect(-1.5, -1.5, 1.5, 1.5)
+    ic["shapes"] = {"F": ic["shape"]}
+    lind = _part("L1", -6, 1, [("1", "LX", 1.0, 0.0), ("2", "VOUT", -1.0, 0.0)], w=1.2, h=2.0)
+    cin = _part("C1", 7.0, -1.0, [("1", "SYS_SW", -0.5, 0.0), ("2", "GND", 0.5, 0.0)])
+    return ic, [lind, cin]
+
+
+def test_hot_loop_uses_the_vin_pin_and_never_scores_a_far_cap_zero():
+    ic, mov = _buck_with_en_on_vin()
+    prob = psp.StageProblem(ic, mov, [], region=(-10, -6, 10, 6), topology="buck")
+    assert prob.roles["SYS_SW"] == "vin"
+    # the loop is measured to VIN (pin 4 at x=+2), never to EN (x=-2)
+    assert prob.anchors_of("SYS_SW") == [(2.0, -1.0)]
+    before = prob.evaluate(prob.start, detail=True)
+    assert before["hotLoopCap"] == "C1"
+    # C1 is 4.5 mm from VIN on a straight line: not a zero loop
+    assert before["hotLoopAreaMm2"] >= 2.0
+    assert before["rules"].get("hotCapAtPin", 0) > 0
+    out = prob.anneal(iterations=6000, restarts=2, seed=1, max_seconds=30)
+    after = prob.evaluate(out["best"], detail=True)
+    cap = dict((num, xy) for num, _n, xy, _r in prob.pads_of("C1", out["best"]["C1"]))
+    vin_gap = math.dist(cap["1"], (2.0, -1.0))
+    assert vin_gap < 2.5, (out["best"]["C1"], after)
+    assert after["hotLoopAreaMm2"] < before["hotLoopAreaMm2"]

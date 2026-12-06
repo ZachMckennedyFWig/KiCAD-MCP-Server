@@ -186,9 +186,10 @@ def read_net_copper(board: Any, nets: Iterable[str]) -> Dict[str, pp.NetCopper]:
                 )
             )
             continue
+        uid = t.m_Uuid.AsString()
         for s in cg.track_shapes(board, t, pcbnew, cu_names):
             ax, ay, bx, by, r = s.geom
-            nc.tracks.append(pp.TrackInfo(next(iter(s.layers)), (ax, ay), (bx, by), 2 * r))
+            nc.tracks.append(pp.TrackInfo(next(iter(s.layers)), (ax, ay), (bx, by), 2 * r, uid))
     roles: Optional[Dict[str, Dict[str, Dict[str, str]]]] = None
     for fp in board.GetFootprints():
         ref = fp.GetReference()
@@ -854,11 +855,33 @@ def build_corridors(
     region: Optional[Tuple[float, float, float, float]] = None,
     detach_old: bool = False,
     dry_run: bool = False,
+    escape_reach: Optional[float] = None,
+    paths: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Replace the corridors of ``targets`` (net -> {width}) on ``layers`` by fresh ones."""
+    """Replace the corridors of ``targets`` (net -> {width}) on ``layers`` by fresh ones.
+
+    The escape corridors of other nets' unrouted pads of multi-pin footprints (reaching
+    ``escape_reach`` mm past the pad end, default CORRIDOR_ESCAPE_REACH_MM; 0 turns it off) are
+    cut out of every corridor, so a pour never walls in a pin row the routes kept free
+    (MCP_ISSUES #101, #103).
+
+    With ``paths`` (current path specs ``{net, from, to}``), a net that has specs is buffered
+    only along the copper of its from -> to paths (:func:`power_paths.path_copper`): a sense
+    or decap branch hanging off the trunk gets no corridor (MCP_ISSUES #97). Nets without a
+    spec, or whose ends are not joined by copper yet, keep every routed segment."""
     import pcbnew
 
     copper = read_net_copper(board, list(targets))
+    left_out: Dict[str, Any] = {}
+    if paths:
+        specs_of: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for spec in paths:
+            specs_of[str(spec.get("net"))].append(spec)
+        for net in list(copper):
+            if specs_of.get(net):
+                copper[net], info = path_only_copper(copper[net], specs_of[net])
+                if info:
+                    left_out[net] = info
     ids = {board.GetLayerName(lid): lid for lid in board.GetEnabledLayers().CuStack()}
     existing = corridor_zones(board)
     base: Dict[str, int] = defaultdict(int)  # layer -> 1 + highest priority of the other zones
@@ -899,7 +922,8 @@ def build_corridors(
                     continue
             pairs.append((net, L))
             for poly in pp.corridor_polygons(nc, L, width):
-                built.append((net, L, poly, width))
+                for piece in _cut_escapes(board, ids, net, L, poly, nc, escape_reach):
+                    built.append((net, L, piece, width))
     # old corridors of the rebuilt pairs go
     pair_set = set(pairs)
     old = [z for z in existing if (z.GetNetname(), (_zone_layers(board, z) or [""])[0]) in pair_set]
@@ -909,6 +933,8 @@ def build_corridors(
         "replaced": len(old),
         "skipped": skipped,
     }
+    if left_out:
+        result["offPath"] = left_out
     if dry_run:
         result["corridors"] = [
             {"net": n, "layer": L, "width": _r(w), "areaMm2": _r(p.area, 2)} for n, L, p, w in built
@@ -952,6 +978,13 @@ def build_corridors(
             z.SetZoneName(f"{CORRIDOR_PREFIX}{net}_{L}_{i}")
             for x, y in list(poly.exterior.coords)[:-1]:
                 z.AppendCorner(pcbnew.VECTOR2I(mm(x), mm(y)), -1)
+            for h, ring in enumerate(poly.interiors):
+                try:
+                    z.NewHole()
+                    for x, y in list(ring.coords)[:-1]:
+                        z.AppendCorner(pcbnew.VECTOR2I(mm(x), mm(y)), h)
+                except Exception:
+                    logger.debug("corridor hole not written", exc_info=True)
             board.Add(z)
             added.append(z)
     except Exception:
@@ -970,6 +1003,124 @@ def build_corridors(
         for n in order
     }
     return result
+
+
+CORRIDOR_ESCAPE_REACH_MM = 1.0
+CORRIDOR_ESCAPE_CLEARANCE_MM = 0.2
+
+
+def path_only_copper(
+    nc: "pp.NetCopper", specs: Sequence[Dict[str, Any]]
+) -> Tuple["pp.NetCopper", Optional[Dict[str, Any]]]:
+    """``nc`` reduced to the tracks and vias on a from -> to copper path of ``specs``, and what
+    was left out (``{segments, mm}``, or ``{pathNotFound}`` when the ends are not joined yet:
+    then ``nc`` is returned whole)."""
+    # corridor pours (and planes) are left out: a corridor is built from the tracks, and a zone
+    # would merge the whole net into one node
+    res = pp.path_copper(_without_zones(nc), specs)
+    if not res["found"]:
+        info: Dict[str, Any] = {"pathNotFound": True, "note": "ends not joined: all copper kept"}
+        if res["missing"]:
+            info["missingPads"] = res["missing"][:6]
+        return nc, info
+    keep_t = res["tracks"]
+    keep_v = res["vias"]
+    out_t = [t for i, t in enumerate(nc.tracks) if i not in keep_t]
+    out_v = [v for i, v in enumerate(nc.vias) if i not in keep_v]
+    reduced = pp.NetCopper(
+        nc.net,
+        nc.layers,
+        zones=nc.zones,
+        tracks=[t for i, t in enumerate(nc.tracks) if i in keep_t],
+        pads=nc.pads,
+        vias=[v for i, v in enumerate(nc.vias) if i in keep_v],
+    )
+    if not out_t and not out_v:
+        return reduced, None
+    return reduced, {
+        "segments": len({t.uuid or id(t) for t in out_t}),
+        "mm": _r(sum(math.dist(t.a, t.b) for t in out_t), 1),
+        "vias": len(out_v),
+    }
+
+
+def _without_zones(nc: "pp.NetCopper") -> "pp.NetCopper":
+    return pp.NetCopper(nc.net, nc.layers, tracks=nc.tracks, pads=nc.pads, vias=nc.vias)
+
+
+def path_track_uuids(board: Any, paths: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """``{net: {"on": {uuid}, "found": bool}}``: the tracks of each spec'd net on a from -> to
+    copper path (for widen_tracks pathsOnly)."""
+    specs_of: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for spec in paths:
+        if spec.get("net"):
+            specs_of[str(spec["net"])].append(spec)
+    copper = read_net_copper(board, list(specs_of))
+    out: Dict[str, Dict[str, Any]] = {}
+    for net, specs in specs_of.items():
+        nc = copper[net]
+        res = pp.path_copper(_without_zones(nc), specs)
+        on = {nc.tracks[i].uuid for i in res["tracks"] if nc.tracks[i].uuid}
+        # an arc is several pieces: on the path when any piece is
+        out[net] = {"on": on, "found": bool(res["found"])}
+    return out
+
+
+def _escape_reach(params: Dict[str, Any]) -> Optional[float]:
+    """``escapeReachMm`` (None: the module default); 0 turns the escape cut off."""
+    v = params.get("escapeReachMm")
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= float(v) <= 10:
+        raise ValueError("escapeReachMm must be a number of mm in [0, 10]")
+    return float(v)
+
+
+def _cut_escapes(
+    board: Any,
+    ids: Dict[str, int],
+    net: str,
+    layer: str,
+    poly: Any,
+    nc: Any,
+    reach: Optional[float],
+) -> List[Any]:
+    """``poly`` minus the escape corridors of other nets' unrouted pads on ``layer``; only the
+    pieces that still touch the net's own tracks on that layer are kept."""
+    reach = CORRIDOR_ESCAPE_REACH_MM if reach is None else float(reach)
+    if reach <= 0:
+        return [poly]
+    try:
+        from commands.astar_support import escape_corridors
+
+        # a pad further than escape_corridors' own 2 mm margin can still reach into the
+        # corridor with a long reach: widen the window by the reach
+        x0, y0, x1, y1 = poly.bounds
+        win = (x0 - reach, y0 - reach, x1 + reach, y1 + reach)
+        caps = escape_corridors(board, {"cu_ids": ids}, net, win, reach=reach)
+        cuts = []
+        for c in caps:
+            if layer not in c.layers:
+                continue
+            ax, ay, bx, by, r = c.geom
+            line = LineString([(ax, ay), (bx, by)]) if (ax, ay) != (bx, by) else Point(ax, ay)
+            cuts.append(line.buffer(r + CORRIDOR_ESCAPE_CLEARANCE_MM, 8))
+        if not cuts:
+            return [poly]
+        rest = poly.difference(unary_union(cuts))
+        if rest.is_empty:
+            return []
+        own = [LineString([t.a, t.b]) for t in nc.tracks if t.layer == layer and t.a != t.b]
+        pieces = list(getattr(rest, "geoms", [rest]))
+        keep = [
+            g
+            for g in pieces
+            if g.geom_type == "Polygon" and g.area > 0.01 and any(g.intersects(o) for o in own)
+        ]
+        return keep
+    except Exception:
+        logger.debug("corridor escape cut failed", exc_info=True)
+        return [poly]
 
 
 def rebuild_corridors(
@@ -995,7 +1146,13 @@ def rebuild_corridors(
     paths = resolve_paths(board, p)["paths"]
     targets = _corridor_widths(paths, widths, opts)
     targets = {n: targets.get(n, {"amps": 0.0, "width": 0.0}) for n in nets}
-    res = build_corridors(board, targets, layers)
+    res = build_corridors(
+        board,
+        targets,
+        layers,
+        escape_reach=_escape_reach(p),
+        paths=paths if p.get("pathsOnly", True) is not False else None,
+    )
     if refill:
         _refill(board)
     res.pop("_added", None)
@@ -1215,13 +1372,18 @@ class PowerCommands:
             return list(want)
         return [L for L in pp.OUTER_LAYERS if L in names]
 
-    def _corridor_targets(self, params: Dict[str, Any]) -> Dict[str, Dict[str, float]]:
+    def _corridor_targets(
+        self, params: Dict[str, Any]
+    ) -> Tuple[Dict[str, Dict[str, float]], Optional[List[Dict[str, Any]]]]:
+        """(targets, the path specs that limit each net's corridor to its from -> to copper, or
+        None with ``pathsOnly: false``)."""
         resolved, opts = self._paths(params)
         targets = _corridor_widths(resolved["paths"], params.get("widths"), opts)
         nets = params.get("nets")
         if nets:
             targets = {n: v for n, v in targets.items() if net_matches_any(n, list(nets))}
-        return targets
+        only = params.get("pathsOnly", True) is not False
+        return targets, (list(resolved["paths"]) if only else None)
 
     def _power_corridors(self, params: Dict[str, Any]) -> Dict[str, Any]:
         board = self.board
@@ -1257,13 +1419,21 @@ class PowerCommands:
             if not rec["removed"]:
                 out["_skipAutoSave"] = True
             return out
-        targets = self._corridor_targets(params)
+        targets, specs = self._corridor_targets(params)
         if not targets:
             raise ValueError(
                 "no nets with a current: give nets with widths, paths, a power_paths.yaml, or "
                 "nets whose parts have power_out / power_in pins"
             )
-        res = build_corridors(board, targets, self._layers(params), region, dry_run=dry)
+        res = build_corridors(
+            board,
+            targets,
+            self._layers(params),
+            region,
+            dry_run=dry,
+            escape_reach=_escape_reach(params),
+            paths=specs,
+        )
         added = res.pop("_added", [])
         res.pop("_detached", None)
         if not dry and refill and added:
@@ -1311,10 +1481,13 @@ class PowerCommands:
                 ),
                 "_skipAutoSave": True,
             }
-        targets = self._corridor_targets(params)
+        targets, specs = self._corridor_targets(params)
         layers = self._layers(params)
+        reach = _escape_reach(params)
         if dry:
-            cor = build_corridors(board, targets, layers, dry_run=True)
+            cor = build_corridors(
+                board, targets, layers, dry_run=True, escape_reach=reach, paths=specs
+            )
             cor.pop("corridors", None)
             return {
                 "success": True,
@@ -1340,10 +1513,14 @@ class PowerCommands:
                 "added": sum(p["placed"] for p in plan),
                 "needed": sum(p["needed"] for p in plan),
             }
-            cor = build_corridors(board, targets, layers, detach_old=True)
+            cor = build_corridors(
+                board, targets, layers, detach_old=True, escape_reach=reach, paths=specs
+            )
             added += cor.pop("_added", [])
             detached += cor.pop("_detached", [])
-            steps["corridors"] = {k: cor[k] for k in ("zones", "pairs", "replaced", "skipped")}
+            steps["corridors"] = {
+                k: cor[k] for k in ("zones", "pairs", "replaced", "skipped", "offPath") if k in cor
+            }
             steps["refilled"] = _refill(board)
         except Exception:
             self._revert(added, detached, snap)

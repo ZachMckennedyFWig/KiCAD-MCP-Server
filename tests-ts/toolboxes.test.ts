@@ -122,7 +122,10 @@ describe("toolboxes over MCP", () => {
       "set_component_variant",
     ];
     const reply = await session.call("search_tools", { query: "variant" });
-    expect(reply.body.matches.map((m: { tool: string }) => m.tool).sort()).toEqual(names);
+    // check_variant (a part-swap check in the jlcpcb toolbox) also matches "variant".
+    expect(reply.body.matches.map((m: { tool: string }) => m.tool).sort()).toEqual(
+      ["check_variant", ...names].sort(),
+    );
     expect((await session.names()).filter((name) => name.includes("variant"))).toEqual([]);
     await session.call("open_toolbox", { toolboxes: ["variants"] });
     expect((await session.names()).filter((name) => name.includes("variant"))).toEqual(names);

@@ -77,7 +77,13 @@ export function statusWaitLimitSeconds(deferAfterMs: number): number {
 }
 
 /** Tools never deferred or given `async`: they report on jobs, and must answer. */
-const NEVER_BACKGROUND = new Set(["job_status", "job_list", "job_cancel", "job_apply"]);
+const NEVER_BACKGROUND = new Set([
+  "job_status",
+  "job_list",
+  "job_cancel",
+  "job_discard",
+  "job_apply",
+]);
 
 type Reply = { content: any[]; isError?: boolean; [key: string]: unknown };
 

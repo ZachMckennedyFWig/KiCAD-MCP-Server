@@ -141,6 +141,11 @@ export const LONG_RUNNING_COMMANDS = [
   // Grid geodesics per swappable pin, a kicad-cli netlist check and an optional
   // schematic-to-board sync (commands/stage_placement.py).
   "plan_pin_swaps",
+  // What-if placement: trial re-routes per spot / move through the dispatcher
+  // (commands/placement_whatif.py); swap_pins runs a kicad-cli netlist check.
+  "relocate_part",
+  "nudge",
+  "swap_pins",
 ] as const;
 
 /** Full-design checks: DRC/ERC and zone refill scale with board/sheet size. */
@@ -192,6 +197,11 @@ export const MEDIUM_COMMANDS = [
   "apply_property_map",
   "jlc_bom_report",
   "jlc_find_alternative",
+  // Order stage: live JLC stock checks (up to 90 s), image analysis, a panel rebuild.
+  "audit_jlc_preview",
+  "buy_list",
+  "order_check",
+  "rebuild_panel",
   // Parts workflows: netlist export + catalog scans, EasyEDA/datasheet downloads
   "assign_lcsc",
   "suggest_divider",
@@ -221,6 +231,7 @@ export const MEDIUM_COMMANDS = [
   "tune_length",
   "job_apply",
   "job_cancel",
+  "job_discard",
   // Placement: spiral searches over every courtyard, panel merges, one DRC run.
   "place_supporting_parts",
   "resolve_overlaps",

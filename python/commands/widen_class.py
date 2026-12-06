@@ -113,7 +113,15 @@ def widen_to_class(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     """See the module docstring. Returns the reply; the caller commits / saves."""
     import pcbnew
 
-    from commands.track_cleanup import CopperModel, _allowed_width, _net_filter, _region
+    from commands.track_cleanup import (
+        CopperModel,
+        _allowed_width,
+        _net_filter,
+        _region,
+        escape_reach,
+        off_path,
+        power_path_filter,
+    )
     from utils.netclass_match import NetclassResolver
 
     t0 = time.time()
@@ -146,7 +154,9 @@ def widen_to_class(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         power = route_audit.power_classes(resolver)
     wanted = _net_filter(board, params) if params.get("nets") else None
 
-    model = CopperModel(board, pcbnew)
+    reach_esc = escape_reach(params)
+    on_path = power_path_filter(board, params)
+    model = CopperModel(board, pcbnew, reach_esc)
     if layer_names:
         unknown_layers = [n for n in layer_names if n not in model.cu_ids]
         if unknown_layers:
@@ -202,6 +212,9 @@ def widen_to_class(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
             continue
         if t.IsLocked() and not include_locked:
             skipped.append({**row, "reason": "locked"})
+            continue
+        if off_path(on_path, net, uid):
+            skipped.append({**row, "reason": "offPath"})
             continue
         near_pad = guard.near(a, b, layer, net) if guard else None
         if near_pad:
@@ -289,6 +302,7 @@ def widen_to_class(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         }
         if guard:
             out["nearFinePitch"] = guard.describe()
+        _escape_note(out, info)
         return out
 
     board_path = None
@@ -316,7 +330,7 @@ def widen_to_class(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     for fi, factor in enumerate(factors):
         if not pending:
             break
-        mdl = model if fi == 0 else CopperModel(board, pcbnew)
+        mdl = model if fi == 0 else CopperModel(board, pcbnew, reach_esc)
         changes, _blocked = plan(pending, factor, mdl)
         retry: List[str] = []
         if keep_mode and changes:
@@ -433,8 +447,16 @@ def widen_to_class(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         }
     if guard:
         out["nearFinePitch"] = guard.describe()
+    _escape_note(out, info)
     out["_changed"] = bool(applied) and kept
     return out
+
+
+def _escape_note(out: Dict[str, Any], info: Dict[str, Dict[str, Any]]) -> None:
+    """``escapeLimited``: segments kept narrow (or capped) by a bare pin's escape corridor."""
+    n = sum(1 for c in info.values() if str(c.get("blockedBy") or "").startswith("escape "))
+    if n:
+        out["escapeLimited"] = n
 
 
 def _fkey(f: float) -> str:

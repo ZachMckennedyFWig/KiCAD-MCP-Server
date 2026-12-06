@@ -59,6 +59,10 @@ def _make_fp(ref, x_mm, y_mm, half_w_mm=2.0, half_h_mm=1.5, rotation_deg=0.0):
     bbox.GetRight.return_value = _mm_to_nm(x_mm + half_w_mm)
     bbox.GetBottom.return_value = _mm_to_nm(y_mm + half_h_mm)
     ct.BBox.return_value = bbox
+    chain = MagicMock()
+    chain.BBox.return_value = bbox
+    chain.Width.return_value = 0
+    ct.Outline.return_value = chain
     fp.GetCourtyard.return_value = ct
 
     fp_bbox = MagicMock()
@@ -150,9 +154,17 @@ def test_refs_filter_restricts_to_subset():
             _make_fp("U3", 30, 20, 2, 1.5),
         ]
     )
+    # MCP_ISSUES #92: refs limits what is reported, not what counts as an obstacle, so
+    # U1's overlap with U2 (not listed) is reported.
     out = _cmd(board).check_courtyard_overlaps({"refs": ["U1", "U3"]})
     assert out["success"]
     assert out["summary"]["checked"] == 2
+    assert [(o["a"], o["b"]) for o in out["overlaps"]] == [("U1", "U2")]
+    # onlyAmong: the old behaviour, pairs among the listed refs only
+    out = _cmd(board).check_courtyard_overlaps({"refs": ["U1", "U3"], "onlyAmong": True})
+    assert out["overlaps"] == []
+    # a pair of unlisted parts is never reported
+    out = _cmd(board).check_courtyard_overlaps({"refs": ["U3"]})
     assert out["overlaps"] == []
 
 
@@ -222,6 +234,43 @@ def test_virtual_rotation_swaps_aabb_extents():
     assert (
         len(rotated["overlaps"]) == 1
     ), "90° rotation of 2x10mm footprint must expose overlap with U2"
+
+
+def _set_courtyard(fp, left, top, right, bottom):
+    """Give a mock footprint a courtyard that is not centred on its anchor."""
+    bbox = MagicMock()
+    bbox.GetLeft.return_value = _mm_to_nm(left)
+    bbox.GetTop.return_value = _mm_to_nm(top)
+    bbox.GetRight.return_value = _mm_to_nm(right)
+    bbox.GetBottom.return_value = _mm_to_nm(bottom)
+    ct = fp.GetCourtyard.return_value
+    ct.BBox.return_value = bbox
+    # main reads each outline's own box (without the line width), not BBox()
+    ct.Outline.return_value.BBox.return_value = bbox
+
+
+@pytest.mark.unit
+def test_virtual_rotation_turns_counter_clockwise_like_kicad():
+    """A courtyard that runs from the anchor towards +x must point up (-y) at 90 degrees.
+
+    KiCad turns footprints counter-clockwise on screen (Y down): a pad at
+    (+20, 0) from the anchor lands at (0, -20). Connectors with pin 1 at the
+    anchor, fuse clips and axial parts all have such off-centre courtyards.
+    """
+    j1 = _make_fp("J1", 30, 30)
+    _set_courtyard(j1, 29, 29, 50, 31)  # anchor at the left end, body to the right
+    above = _make_fp("R1", 30, 15, half_w_mm=0.5, half_h_mm=0.5)
+    below = _make_fp("R2", 30, 45, half_w_mm=0.5, half_h_mm=0.5)
+    board = _make_board([j1, above, below], outline_mm=(0, 0, 80, 60))
+
+    result = _cmd(board).check_courtyard_overlaps({"positions": {"J1": [30.0, 30.0, 90.0]}})
+    pairs = {(o["a"], o["b"]) for o in result["overlaps"]}
+    assert ("J1", "R1") in pairs, "at 90 degrees the body points up, over R1"
+    assert ("J1", "R2") not in pairs, "nothing may land below the anchor"
+
+    result = _cmd(board).check_courtyard_overlaps({"positions": {"J1": [30.0, 30.0, -90.0]}})
+    pairs = {(o["a"], o["b"]) for o in result["overlaps"]}
+    assert ("J1", "R2") in pairs and ("J1", "R1") not in pairs
 
 
 @pytest.mark.unit
@@ -305,6 +354,7 @@ def _make_multi_outline_fp(ref, x_mm, y_mm, outlines):
     for o in absolute:
         chain = MagicMock()
         chain.BBox.return_value = _mock_box(*o)
+        chain.Width.return_value = 0
         chains.append(chain)
     ct.Outline.side_effect = lambda i: chains[i]
     fp.GetCourtyard.return_value = ct

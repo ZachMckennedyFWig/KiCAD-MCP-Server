@@ -118,6 +118,10 @@ class Job:
         self.notify_file: Optional[str] = None
         self.notified = False
         self.notify_error: Optional[str] = None
+        # Board path + rule fingerprint at the start (utils.rule_fingerprint, MCP_ISSUES #86).
+        self.rules: Optional[str] = None
+        # job_discard / job_cancel of a finished job: its result was dropped (MCP_ISSUES #122).
+        self.discarded = False
 
     # -- read side -------------------------------------------------------
     def elapsed(self) -> float:
@@ -151,11 +155,15 @@ class Job:
                 "finishedAt": _iso(self.finished_at) if self.finished_at else None,
                 "params": self.params,
             }
+            if self.rules:
+                out["rules"] = self.rules
+            if self.discarded:
+                out["discarded"] = True
             if log_lines:
                 out["logTail"] = list(self.log)[-int(log_lines) :]
             if self.error:
                 out["error"] = self.error
-            if self.apply_fn is not None:
+            if self.apply_fn is not None and not self.discarded:
                 out["applyStep"] = {
                     "required": True,
                     "applied": self.applied is not None,
@@ -244,6 +252,15 @@ class JobManager:
     def __init__(self) -> None:
         self._jobs: "collections.OrderedDict[str, Job]" = collections.OrderedDict()
         self._lock = threading.Lock()
+        # (kind, params) -> first log line of every job (board path + rule fingerprint,
+        # utils.rule_fingerprint; MCP_ISSUES #86). Runs on the starting (main) thread.
+        self._start_note: Optional[Callable[[str, Dict[str, Any]], Optional[str]]] = None
+
+    def set_start_note(
+        self, provider: Optional[Callable[[str, Dict[str, Any]], Optional[str]]]
+    ) -> None:
+        """Install the provider of every job's first log line (None removes it)."""
+        self._start_note = provider
 
     def start(
         self,
@@ -266,6 +283,14 @@ class JobManager:
         job = Job(kind, params=params, stall_timeout=stall_timeout, apply_fn=apply_fn)
         job._cleanup_fn = cleanup_fn  # type: ignore[attr-defined]
         ctx = JobContext(job)
+        if self._start_note is not None:
+            try:
+                note = self._start_note(kind, dict(params or {}))
+            except Exception:  # a log line never stops a job
+                note = None
+            if note:
+                job.rules = note
+                ctx.log(note)
 
         def runner() -> None:
             with job.lock:
@@ -332,6 +357,29 @@ class JobManager:
         _kill_all(job)
         return job
 
+    def discard(self, job_id: str) -> Optional[Job]:
+        """Drop a finished job's result so nothing waits for its job_apply (MCP_ISSUES #122).
+
+        A queued or running job is cancelled first (call :meth:`wait` before discarding when
+        its processes must be gone). The job stays listed (state unchanged, ``discarded``) so
+        a later job_status still explains what happened; its staging files are freed.
+        """
+        job = self.get(job_id)
+        if job is None:
+            return None
+        if job.state not in FINISHED_STATES:
+            self.cancel(job_id)
+        with job.lock:
+            job.discarded = True
+            job.result = None
+        cleanup = getattr(job, "_cleanup_fn", None)
+        if cleanup and job.state in FINISHED_STATES:
+            try:
+                cleanup(job)
+            except Exception:
+                pass
+        return job
+
     def set_notify_file(self, job_id: str, path: str) -> Optional[Job]:
         """Write a completion file at ``path`` when the job ends (at once if it has ended).
 
@@ -363,6 +411,11 @@ class JobManager:
             return {"success": False, "message": f"Unknown job {job_id}"}
         if job.apply_fn is None:
             return {"success": False, "message": f"Job {job_id} ({job.kind}) has no apply step"}
+        if job.discarded:
+            return {
+                "success": False,
+                "message": f"Job {job_id} was discarded (job_discard); its result is gone",
+            }
         if job.state != "succeeded":
             return {
                 "success": False,

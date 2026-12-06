@@ -4,10 +4,10 @@
      run `npm run build && npm run docs:tools` instead. Descriptions already
      in this file are preserved, so improving the wording here is safe. -->
 
-**Version:** 2.9.0
-**Tools registered on the server:** 368
-**Tools indexed for keyword discovery:** 368 in 31 categories
-**Last updated:** 2026-12-01
+**Version:** 2.10.0
+**Tools registered on the server:** 395
+**Tools indexed for keyword discovery:** 395 in 31 categories
+**Last updated:** 2026-12-06
 
 ## How to read this document
 
@@ -520,7 +520,7 @@ _Source: `src/tools/board-edit.ts`_
 
 ---
 
-## board-placement.ts (13 tools)
+## board-placement.ts (14 tools)
 
 _Source: `src/tools/board-placement.ts`_
 
@@ -538,6 +538,7 @@ _Source: `src/tools/board-placement.ts`_
 | `add_drc_exclusion`       | Accept a DRC finding with a reason, using KiCad's own exclusion list in the .kicad_pro (drc_exclusions, the reason becomes KiCad's exclusion...        | `drc`          |
 | `list_drc_exclusions`     | List the project's DRC exclusions (from the .kicad_pro, with refs and reasons, grouped by type).                                                       | `drc`          |
 | `panelize`                | Build a fabrication panel from several board files (mixed designs; BC_Player tools/panelize.py).                                                       | `panelization` |
+| `rebuild_panel`           | Rebuild a panel from the recipe panelize recorded in <panel>.kicad_mcp.json (MCP_ISSUES #139): re-splits the design file if it was split, then...      | `panelization` |
 | `find_panel_tabs`         | Panel tab finder: list the spans along a seam where a mouse-bite tab of tabWidthMm fits, i.e.                                                          | `panelization` |
 
 ---
@@ -589,28 +590,56 @@ _Source: `src/tools/board-setup.ts`_
 
 ---
 
-## code-mode.ts (2 tools)
+## code-mode.ts (5 tools)
 
 _Source: `src/tools/code-mode.ts`_
 
-| Tool            | Description                | Discovery   |
-| --------------- | -------------------------- | ----------- |
-| `kicad_search`  | (no description in source) | `code_mode` |
-| `kicad_execute` | (no description in source) | `code_mode` |
+| Tool            | Description                                                                                                                                         | Discovery    |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| `kicad_search`  | (no description in source)                                                                                                                          | `code_mode`  |
+| `kicad_execute` | (no description in source)                                                                                                                          | `code_mode`  |
+| `project_brief` | One-screen summary of the open design (~1k tokens) to start a session from: parts by prefix and the key ICs, schematic blocks, net and net-class... | `inspection` |
+| `net_class`     | Effective net-class values of one or more nets, read from the project's net settings (never through pcbnew NETCLASS objects, which KiCad 10...      | `drc`        |
+| `restore_state` | Write a saved board state over the project board and reload it (e.g.                                                                                | `snapshots`  |
 
 ---
 
-## completion.ts (5 tools)
+## completion.ts (7 tools)
 
 _Source: `src/tools/completion.ts`_
 
 | Tool                    | Description                                                                                                                                           | Discovery           |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
 | `plan_escapes`          | Plan (and commit) escapes for fine-pitch ICs (pad pitch <= maxPitch, e.g.                                                                             | `routing_workflows` |
+| `audit_escapes`         | Read-only escape audit for fine-pitch ICs (QFP/QFN/TSSOP, pitch <= maxPitch), meant right after placement or after tier 0 (decaps + plane...          | `routing_workflows` |
 | `complete_opens`        | Escape-first completion windows (spec 3.4; Long-running: use async).                                                                                  | `routing_workflows` |
+| `triage_opens`          | Read-only triage of every open (KiCad connectivity, no DRC; typically under 1 s per open; speed plan #4).                                             | `routing_workflows` |
 | `resolve_boxed_pins`    | Joint escapes for boxed pins (spec 3.5; Long-running: use async).                                                                                     | `routing_workflows` |
 | `apply_escape_template` | Copy a proven escape pattern from another layout (spec 3.5, MCP_WISHLIST): for each pin, rips the unlocked copper in the pad box +/-(radius + 0.4)... | `routing_workflows` |
 | `resolve_hotspot`       | Free a boxed pad (MCP_WISHLIST resolve_hotspot): lists the unlocked other-net copper inside the pad's escape cone (120 degrees along its escape...    | `routing_workflows` |
+
+---
+
+## copper-checks.ts (3 tools)
+
+_Source: `src/tools/copper-checks.ts`_
+
+| Tool           | Description                                                                                                                                          | Discovery   |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `check_region` | Fast in-memory clearance / short check of the copper in a box (a region DRC in well under a second, so a transaction can check itself without a...   | `finishing` |
+| `return_vias`  | Return-current vias (MCP_WISHLIST Workflow speed #5): for every via of the selected signal nets that changes layers (its net has copper on two or... | `finishing` |
+| `net_topology` | Read-only topology report (MCP_WISHLIST #19).                                                                                                        | `finishing` |
+
+---
+
+## copper-normalize.ts (2 tools)
+
+_Source: `src/tools/copper-normalize.ts`_
+
+| Tool                    | Description                                                                                                                                       | Discovery   |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `audit_copper_geometry` | Read-only scan for same-net copper debris that DRC and cleanup_dangling do not see (same-net overlap is legal): freeEnds (a track end touching... | `finishing` |
+| `normalize_copper`      | Repair same-net copper debris (MCP_ISSUES #131): ends off-centre in a via moved to its centre (a track wholly inside the via is deleted),...      | `finishing` |
 
 ---
 
@@ -626,7 +655,7 @@ _Source: `src/tools/digikey-api.ts`_
 
 ---
 
-## fab-bom.ts (8 tools)
+## fab-bom.ts (11 tools)
 
 _Source: `src/tools/fab-bom.ts`_
 
@@ -636,6 +665,9 @@ _Source: `src/tools/fab-bom.ts`_
 | `jlc_bom_report`       | (no description in source) | `jlcpcb`          |
 | `jlc_find_alternative` | (no description in source) | `jlcpcb`          |
 | `fab_package`          | (no description in source) | `export`          |
+| `audit_jlc_preview`    | (no description in source) | `export`          |
+| `buy_list`             | (no description in source) | `export`          |
+| `order_check`          | (no description in source) | `export`          |
 | `list_snapshots`       | (no description in source) | `snapshots`       |
 | `restore_snapshot`     | (no description in source) | `snapshots`       |
 | `diff_snapshots`       | (no description in source) | `snapshots`       |
@@ -678,16 +710,17 @@ _Source: `src/tools/gui-driver.ts`_
 
 ---
 
-## jobs.ts (4 tools)
+## jobs.ts (5 tools)
 
 _Source: `src/tools/jobs.ts`_
 
-| Tool         | Description                                                                                                                              | Discovery |
-| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | --------- |
-| `job_status` | State of a background job started by a long tool (e.g.                                                                                   | `jobs`    |
-| `job_list`   | List background jobs known to this server session (newest last), without results or logs.                                                | `jobs`    |
-| `job_cancel` | Cancel a running background job (kills its child processes).                                                                             | `jobs`    |
-| `job_apply`  | Write a finished job's result into the board (for autoroute: replace the .kicad_pcb with the routed and evaluated copy, then reload it). | `jobs`    |
+| Tool          | Description                                                                                                                              | Discovery |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `job_status`  | State of a background job started by a long tool (e.g.                                                                                   | `jobs`    |
+| `job_list`    | List background jobs known to this server session (newest last), without results or logs.                                                | `jobs`    |
+| `job_cancel`  | Cancel a running background job (kills its child processes).                                                                             | `jobs`    |
+| `job_discard` | Drop a worker job's result so it no longer waits for job_apply or blocks restart_worker (cancels it first when it still runs).           | `jobs`    |
+| `job_apply`   | Write a finished job's result into the board (for autoroute: replace the .kicad_pcb with the routed and evaluated copy, then reload it). | `jobs`    |
 
 ---
 
@@ -701,22 +734,40 @@ _Source: `src/tools/parallel.ts`_
 
 ---
 
-## parts-workflows.ts (10 tools)
+## parts-workflows.ts (14 tools)
 
 _Source: `src/tools/parts-workflows.ts`_
 
-| Tool                    | Description                | Discovery        |
-| ----------------------- | -------------------------- | ---------------- |
-| `assign_lcsc`           | (no description in source) | `jlcpcb`         |
-| `suggest_divider`       | (no description in source) | `jlcpcb`         |
-| `import_lcsc_footprint` | (no description in source) | `footprint`      |
-| `import_lcsc_symbol`    | (no description in source) | `symbol_library` |
-| `check_3d_models`       | (no description in source) | `footprint`      |
-| `attach_lcsc_models`    | (no description in source) | `footprint`      |
-| `check_3d_alignment`    | (no description in source) | `footprint`      |
-| `localize_footprint`    | (no description in source) | `footprint`      |
-| `datasheet_find`        | (no description in source) | `jlcpcb`         |
-| `datasheet_page`        | (no description in source) | `jlcpcb`         |
+| Tool                    | Description                                                                                                                                       | Discovery        |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
+| `assign_lcsc`           | (no description in source)                                                                                                                        | `jlcpcb`         |
+| `suggest_divider`       | (no description in source)                                                                                                                        | `jlcpcb`         |
+| `import_lcsc_footprint` | (no description in source)                                                                                                                        | `footprint`      |
+| `import_lcsc_symbol`    | (no description in source)                                                                                                                        | `symbol_library` |
+| `check_3d_models`       | (no description in source)                                                                                                                        | `footprint`      |
+| `attach_lcsc_models`    | (no description in source)                                                                                                                        | `footprint`      |
+| `check_3d_alignment`    | (no description in source)                                                                                                                        | `footprint`      |
+| `localize_footprint`    | (no description in source)                                                                                                                        | `footprint`      |
+| `datasheet_find`        | (no description in source)                                                                                                                        | `jlcpcb`         |
+| `datasheet_page`        | (no description in source)                                                                                                                        | `jlcpcb`         |
+| `pin_map`               | Pad number -> [pin name, pin type, net] of one part, from the schematic (kicad-cli's netlist, as KiCad's Update PCB uses it; MCP_ISSUES #126),... | `schematic`      |
+| `compare_footprints`    | Compare footprint b against a pad by pad (MCP_ISSUES #135, wishlist #21/#27).                                                                     | `footprint`      |
+| `check_variant`         | Check a candidate LCSC part before swapping it in for an out-of-stock one (wishlist #24): the current symbol's pins against the candidate's...    | `jlcpcb`         |
+| `swap_part`             | Change one part everywhere in one call (wishlist #24, MCP_ISSUES #139): value, LCSC field and/or footprint on every unit of the symbol in the...  | `schematic`      |
+
+---
+
+## placement-whatif.ts (5 tools)
+
+_Source: `src/tools/placement-whatif.ts`_
+
+| Tool              | Description                                                                                                                                         | Discovery   |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `placement_probe` | Read-only what-if for candidate moves, no routing, in seconds (wishlist 'Workflow speed' #1).                                                       | `placement` |
+| `relocate_part`   | Move one part to a copper-clear spot where it actually routes (wishlist 'Workflow speed' #2, free_spot.py's free_spots + try_spots).                | `placement` |
+| `nudge`           | Move parts and re-route in one transaction (wishlist 'Workflow speed' #1): move (dx/dy/rotation, or moves), rip the moved parts' stubs and other... | `placement` |
+| `check_crystal`   | Read-only crystal placement check (BC_Player v3: the TUSB9261 crystal had XI routed 22 mm with two vias until it was turned 180).                   | `placement` |
+| `swap_pins`       | Swap the nets of two pins of one part, checked (wishlist 'Workflow speed' #3; the one-pair form of plan_pin_swaps).                                 | `placement` |
 
 ---
 
@@ -733,17 +784,28 @@ _Source: `src/tools/power-finishing.ts`_
 
 ---
 
-## route-board.ts (1 tools)
+## power-tree.ts (1 tools)
 
-_Source: `src/tools/route-board.ts`_
+_Source: `src/tools/power-tree.ts`_
 
-| Tool          | Description                | Discovery   |
-| ------------- | -------------------------- | ----------- |
-| `route_board` | (no description in source) | `autoroute` |
+| Tool               | Description                                                          | Discovery           |
+| ------------------ | -------------------------------------------------------------------- | ------------------- |
+| `route_power_tree` | Route one power net as a tree (Long-running: use async on big nets). | `routing_workflows` |
 
 ---
 
-## routing-workflows.ts (8 tools)
+## route-board.ts (2 tools)
+
+_Source: `src/tools/route-board.ts`_
+
+| Tool          | Description                                                                                                            | Discovery   |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `route_board` | (no description in source)                                                                                             | `autoroute` |
+| `route_tiers` | Route the board tier by tier, each gated before the next starts (wishlist Workflow speed #4; Long-running: use async). | `autoroute` |
+
+---
+
+## routing-workflows.ts (9 tools)
 
 _Source: `src/tools/routing-workflows.ts`_
 
@@ -757,6 +819,7 @@ _Source: `src/tools/routing-workflows.ts`_
 | `route_nets`       | Route a set of nets together with negotiated congestion (PathFinder rip-up and reroute on the A\* grid of route_connection): every net is routed as... | `routing_workflows` |
 | `route_audit`      | Read-only post-route quality audit of the board in memory (unsaved edits included), the numbers a routing step should be judged by besides DRC:...     | `routing_workflows` |
 | `route_diff_pair`  | Route a differential pair as one coupled object between pad pairs (A\*): one centreline is routed with the obstacle inflation widened to the whole...  | `routing_workflows` |
+| `find_via_site`    | Read-only: ranked spots for one via of a net near a pad or point.                                                                                      | `routing_workflows` |
 
 ---
 
@@ -833,39 +896,43 @@ _Source: `src/tools/worker.ts`_
 | `ui.ts`                    | KiCad UI and Backend                   | 3       |
 | `router.ts`                | Tool Discovery                         | 3       |
 | `board-edit.ts`            | board-edit.ts                          | 14      |
-| `board-placement.ts`       | board-placement.ts                     | 13      |
+| `board-placement.ts`       | board-placement.ts                     | 14      |
 | `board-query.ts`           | board-query.ts                         | 4       |
 | `board-repair.ts`          | board-repair.ts                        | 12      |
 | `board-setup.ts`           | board-setup.ts                         | 4       |
-| `code-mode.ts`             | code-mode.ts                           | 2       |
-| `completion.ts`            | completion.ts                          | 5       |
+| `code-mode.ts`             | code-mode.ts                           | 5       |
+| `completion.ts`            | completion.ts                          | 7       |
+| `copper-checks.ts`         | copper-checks.ts                       | 3       |
+| `copper-normalize.ts`      | copper-normalize.ts                    | 2       |
 | `digikey-api.ts`           | digikey-api.ts                         | 3       |
-| `fab-bom.ts`               | fab-bom.ts                             | 8       |
+| `fab-bom.ts`               | fab-bom.ts                             | 11      |
 | `finishing.ts`             | finishing.ts                           | 5       |
 | `gui-driver.ts`            | gui-driver.ts                          | 12      |
-| `jobs.ts`                  | jobs.ts                                | 4       |
+| `jobs.ts`                  | jobs.ts                                | 5       |
 | `parallel.ts`              | parallel.ts                            | 1       |
-| `parts-workflows.ts`       | parts-workflows.ts                     | 10      |
+| `parts-workflows.ts`       | parts-workflows.ts                     | 14      |
+| `placement-whatif.ts`      | placement-whatif.ts                    | 5       |
 | `power-finishing.ts`       | power-finishing.ts                     | 4       |
-| `route-board.ts`           | route-board.ts                         | 1       |
-| `routing-workflows.ts`     | routing-workflows.ts                   | 8       |
+| `power-tree.ts`            | power-tree.ts                          | 1       |
+| `route-board.ts`           | route-board.ts                         | 2       |
+| `routing-workflows.ts`     | routing-workflows.ts                   | 9       |
 | `schematic-design-file.ts` | schematic-design-file.ts               | 1       |
 | `stage-placement.ts`       | stage-placement.ts                     | 3       |
 | `toolboxes.ts`             | toolboxes.ts                           | 3       |
 | `worker.ts`                | worker.ts                              | 1       |
-| **Total**                  |                                        | **368** |
+| **Total**                  |                                        | **395** |
 
 ## Summary by discovery category
 
-These are the categories `search_tools` searches. They cover 368 of the 368 registered tools.
+These are the categories `search_tools` searches. They cover 395 of the 395 registered tools.
 
 | Category                   | Tools indexed |
 | -------------------------- | ------------- |
 | `board`                    | 23            |
 | `component`                | 25            |
-| `export`                   | 28            |
-| `drc`                      | 19            |
-| `schematic`                | 41            |
+| `export`                   | 31            |
+| `drc`                      | 20            |
+| `schematic`                | 43            |
 | `library`                  | 9             |
 | `symbol_library`           | 18            |
 | `symbol_pins`              | 3             |
@@ -875,23 +942,23 @@ These are the categories `search_tools` searches. They cover 368 of the 368 regi
 | `routing`                  | 21            |
 | `board_repair`             | 12            |
 | `power`                    | 4             |
-| `inspection`               | 4             |
-| `finishing`                | 5             |
-| `autoroute`                | 5             |
-| `routing_workflows`        | 13            |
-| `placement`                | 12            |
-| `panelization`             | 2             |
-| `jobs`                     | 5             |
+| `inspection`               | 5             |
+| `finishing`                | 10            |
+| `autoroute`                | 6             |
+| `routing_workflows`        | 17            |
+| `placement`                | 17            |
+| `panelization`             | 3             |
+| `jobs`                     | 6             |
 | `variants`                 | 5             |
 | `validation`               | 2             |
-| `footprint`                | 10            |
+| `footprint`                | 11            |
 | `import`                   | 2             |
-| `jlcpcb`                   | 13            |
+| `jlcpcb`                   | 14            |
 | `parts-registry`           | 3             |
 | `digikey`                  | 3             |
 | `gui-driver`               | 12            |
-| `snapshots`                | 5             |
+| `snapshots`                | 6             |
 | `code_mode`                | 2             |
-| **Indexed total**          | **368**       |
+| **Indexed total**          | **395**       |
 | Registered but not indexed | 0             |
-| **Registered total**       | **368**       |
+| **Registered total**       | **395**       |

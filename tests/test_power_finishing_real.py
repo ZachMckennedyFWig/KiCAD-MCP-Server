@@ -454,3 +454,161 @@ def test_move_component_position_unit_defaults_to_mm(pcbnew, board):
     pos = board.FindFootprintByReference("R1").GetPosition()
     assert (pcbnew.ToMM(pos.x), pcbnew.ToMM(pos.y)) == (pytest.approx(12.5), pytest.approx(7.5))
     assert res["component"]["position"]["unit"] == "mm"
+
+
+# ------------------------------------------------------------------ #97 / #103 / speed plan #12
+
+
+def _add_res(pcbnew, board, ref, at, net1, net2="OTHER"):
+    from utils.footprint_swap import load_library_footprint
+
+    fp = load_library_footprint(str(_lib("Resistor_SMD")), "R_1206_3216Metric")
+    fp.SetReference(ref)
+    fp.SetPosition(_v(pcbnew, *at))
+    board.Add(fp)
+    for pad in fp.Pads():
+        pad.SetNet(board.FindNet(net1 if pad.GetNumber() == "1" else net2))
+    return fp
+
+
+def _fine_part(pcbnew, board, ref, at, top_y, bottom_y, net="OTHER"):
+    """4 pads 0.3 x 1.0 (escape along y), 0.65 mm pitch: two above, two below; all on ``net``
+    and unrouted, so each top pad's escape corridor points up (-y)."""
+    fp = pcbnew.FOOTPRINT(board)
+    fp.SetReference(ref)
+    fp.SetPosition(_v(pcbnew, *at))
+    board.Add(fp)
+    k = 0
+    for y in (top_y, bottom_y):
+        for dx in (-0.325, 0.325):
+            k += 1
+            pad = pcbnew.PAD(fp)
+            pad.SetNumber(str(k))
+            pad.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+            pad.SetShape(pcbnew.PAD_SHAPE_RECT)
+            pad.SetSize(_v(pcbnew, 0.3, 1.0))
+            ls = pcbnew.LSET()
+            ls.AddLayer(pcbnew.F_Cu)
+            pad.SetLayerSet(ls)
+            fp.Add(pad)
+            pad.SetPosition(_v(pcbnew, at[0] + dx, y))
+            pad.SetNet(board.FindNet(net))
+    return fp
+
+
+def _trunk_with_sense_branch(pcbnew, board):
+    """+5V trunk R1.2 -> R2.1 on F.Cu (y = 10) and a 0.2 mm branch from (30, 10) to R5.1, a
+    sense divider at (30, 24): not on the R1 -> R2 current path."""
+    a, b = _xy(pcbnew, board, "R1", "2"), _xy(pcbnew, board, "R2", "1")
+    trunk1 = _track(pcbnew, board, "+5V", a, (30, a[1]), pcbnew.F_Cu, 0.2)
+    trunk2 = _track(pcbnew, board, "+5V", (30, a[1]), b, pcbnew.F_Cu, 0.2)
+    _add_res(pcbnew, board, "R5", (30 + 1.475, 24), "+5V")
+    s = _xy(pcbnew, board, "R5", "1")
+    branch = _track(pcbnew, board, "+5V", (30, a[1]), s, pcbnew.F_Cu, 0.2)
+    return trunk1, trunk2, branch
+
+
+def test_path_copper_drops_a_sense_branch(pcbnew, board):
+    from commands import power_paths as pp
+    from commands.power_finishing import read_net_copper
+
+    _t1, _t2, branch = _trunk_with_sense_branch(pcbnew, board)
+    nc = read_net_copper(board, ["+5V"])["+5V"]
+    res = pp.path_copper(nc, _p5v_path())
+    assert res["found"]
+    on = {nc.tracks[i].uuid for i in res["tracks"]}
+    assert branch.m_Uuid.AsString() not in on and len(on) == 2
+    # the ends not joined yet: nothing found
+    res2 = pp.path_copper(nc, [{"net": "+5V", "from": ["R1.2"], "to": ["R5.2"], "amps": 1}])
+    assert not res2["found"]
+
+
+def test_corridors_follow_only_the_from_to_path(pcbnew, board):
+    _trunk_with_sense_branch(pcbnew, board)
+    cmds = _cmds(board)
+    only = cmds.power_corridors({"paths": _p5v_path(1.5), "dryRun": True})
+    assert only["success"], only
+    assert only["offPath"]["+5V"]["segments"] == 1
+    assert only["offPath"]["+5V"]["mm"] == pytest.approx(14.0, abs=0.6)
+    every = cmds.power_corridors({"paths": _p5v_path(1.5), "dryRun": True, "pathsOnly": False})
+    assert "offPath" not in every
+    area = lambda r: sum(c["areaMm2"] for c in r["corridors"])  # noqa: E731
+    assert area(every) - area(only) > 5.0  # the 14 mm branch at 0.525 mm
+    # power_finish's dry run reports the same
+    fin = cmds.power_finish({"paths": _p5v_path(1.5), "dryRun": True})
+    assert fin["corridors"]["offPath"]["+5V"]["segments"] == 1
+
+
+def test_corridors_cut_a_bare_pin_escape_and_escape_reach_is_a_param(pcbnew, board):
+    """#103: a bare fine-pitch pin's escape lane up to the +5V trunk is cut out of the pour."""
+    a, b = _xy(pcbnew, board, "R1", "2"), _xy(pcbnew, board, "R2", "1")
+    _track(pcbnew, board, "+5V", a, b, pcbnew.F_Cu, 0.2)
+    _fine_part(pcbnew, board, "U9", (30, 13.5), 12.5, 15.0)
+    cmds = _cmds(board)
+    off = cmds.power_corridors({"paths": _p5v_path(1.5), "dryRun": True, "escapeReachMm": 0})
+    assert off["zones"] == 1
+    cut = cmds.power_corridors({"paths": _p5v_path(1.5), "dryRun": True, "escapeReachMm": 3})
+    assert cut["zones"] == 2, cut  # the lane splits the corridor
+    assert sum(c["areaMm2"] for c in cut["corridors"]) < sum(c["areaMm2"] for c in off["corridors"])
+    bad = cmds.power_corridors({"paths": _p5v_path(1.5), "dryRun": True, "escapeReachMm": -1})
+    assert bad["success"] is False
+    # written zones carry the cut (two zones, both filled)
+    res = cmds.power_corridors({"paths": _p5v_path(1.5), "escapeReachMm": 3})
+    assert res["zones"] == 2 and res["refilled"]
+
+
+def test_corridor_hole_is_written_as_a_zone_hole(pcbnew, board):
+    """A lane cut fully inside a wide corridor stays a hole of the zone."""
+    from commands.power_finishing import corridor_zones
+
+    a, b = _xy(pcbnew, board, "R1", "2"), _xy(pcbnew, board, "R2", "1")
+    _track(pcbnew, board, "+5V", a, b, pcbnew.F_Cu, 0.2)
+    # pads inside the 6 mm corridor band; corridor width via widths
+    _fine_part(pcbnew, board, "U9", (30, 11.5), 11.0, 13.5)
+    cmds = _cmds(board)
+    res = cmds.power_corridors(
+        {"paths": _p5v_path(1.5), "widths": {"+5V": 8.0}, "escapeReachMm": 0.5}
+    )
+    assert res["success"], res
+    holes = sum(z.Outline().HoleCount(0) for z in corridor_zones(board))
+    assert holes >= 1
+
+
+def test_widen_tracks_paths_only_skips_the_branch(pcbnew, board):
+    from commands.track_cleanup import widen_tracks
+
+    _t1, _t2, branch = _trunk_with_sense_branch(pcbnew, board)
+    res = widen_tracks(
+        board,
+        {
+            "nets": ["+5V"],
+            "targetWidth": 0.5,
+            "pathsOnly": True,
+            "paths": _p5v_path(1.5),
+            "dryRun": True,
+        },
+    )
+    assert res["success"], res
+    assert res["skippedByReason"].get("offPath") == 1
+    assert res["counts"]["widened"] == 2
+    assert res["paths"] == {"nets": 1, "offPathSkipped": 1}
+    every = widen_tracks(board, {"nets": ["+5V"], "targetWidth": 0.5, "dryRun": True})
+    assert every["counts"]["widened"] == 3
+
+
+def test_widen_tracks_stops_at_a_bare_pin_escape_corridor(pcbnew, board):
+    from commands.track_cleanup import widen_tracks
+
+    a, b = _xy(pcbnew, board, "R1", "2"), _xy(pcbnew, board, "R2", "1")
+    _track(pcbnew, board, "+5V", a, b, pcbnew.F_Cu, 0.2)
+    # top pads at y = 12 (h 1.0): escape lane reaches y = 12 - 0.5 - 1.0 = 10.5, r 0.15
+    _fine_part(pcbnew, board, "U9", (30, 13.2), 12.0, 14.4)
+    res = widen_tracks(board, {"nets": ["+5V"], "targetWidth": 1.0, "dryRun": True})
+    assert res["counts"]["limited"] == 1, res
+    assert res["limited"][0]["limitedBy"].startswith("escape U9.")
+    assert res["limited"][0]["newWidth"] <= 0.7 + 1e-6
+    assert res["escapeLimited"] == 1
+    free = widen_tracks(
+        board, {"nets": ["+5V"], "targetWidth": 1.0, "dryRun": True, "escapeReachMm": 0}
+    )
+    assert free["counts"]["widened"] == 1 and "escapeLimited" not in free

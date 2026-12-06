@@ -275,6 +275,10 @@ class Rules:
         self.hole_clearance = _safe_mm(lambda: ds.m_HoleClearance, 0.25)
         self.hole_to_hole = _safe_mm(lambda: ds.m_HoleToHoleMin, 0.25)
         self.min_clearance = _safe_mm(lambda: ds.m_MinClearance, 0.0)
+        # board minimums for new vias (MCP_ISSUES #90, #115): a via below them is a DRC error
+        self.min_via_diameter = _safe_mm(lambda: ds.m_ViasMinSize, 0.0)
+        self.min_through_drill = _safe_mm(lambda: ds.m_MinThroughDrill, 0.0)
+        self.min_via_annular = _safe_mm(lambda: ds.m_ViasMinAnnularWidth, 0.0)
         self.classes: Dict[str, Dict[str, float]] = {}
         self.patterns: List[Tuple[str, str]] = []
         self.assignments: Dict[str, List[str]] = {}
@@ -318,6 +322,12 @@ class Rules:
                 self.hole_clearance = pro_rules["min_hole_clearance"]
             if "min_hole_to_hole" in pro_rules:
                 self.hole_to_hole = pro_rules["min_hole_to_hole"]
+            via_rules = project_via_rules(pro) if pro else {}
+            self.min_via_diameter = via_rules.get("min_via_diameter", self.min_via_diameter)
+            self.min_through_drill = via_rules.get(
+                "min_through_hole_diameter", self.min_through_drill
+            )
+            self.min_via_annular = via_rules.get("min_via_annular_width", self.min_via_annular)
             dru = dru_hole_rules(os.path.splitext(path)[0] + ".kicad_dru")
             self.hole_clearance = max(self.hole_clearance, dru.get("hole_clearance", 0.0))
             self.hole_to_hole = max(self.hole_to_hole, dru.get("hole_to_hole", 0.0))
@@ -378,6 +388,42 @@ def project_hole_rules(pro_path: str) -> Dict[str, float]:
         if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
             out[key] = float(val)
     return out
+
+
+def project_via_rules(pro_path: str) -> Dict[str, float]:
+    """``min_via_diameter`` / ``min_through_hole_diameter`` / ``min_via_annular_width`` (mm)
+    from a ``.kicad_pro``'s board rules (a headless LoadBoard may leave defaults)."""
+    try:
+        with open(pro_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        rules = data["board"]["design_settings"]["rules"]
+    except Exception:
+        return {}
+    out: Dict[str, float] = {}
+    for key in ("min_via_diameter", "min_through_hole_diameter", "min_via_annular_width"):
+        val = rules.get(key) if isinstance(rules, dict) else None
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            out[key] = float(val)
+    return out
+
+
+def clamp_via(rules: Any, size: float, drill: float) -> Tuple[float, float, Optional[str]]:
+    """``(size, drill, note)``: a new via raised to the board's minimum through-hole drill,
+    via diameter and annular ring (MCP_ISSUES #90, #115). ``note`` says what was raised (None
+    when the via already meets the rules)."""
+    min_d = float(getattr(rules, "min_through_drill", 0.0) or 0.0)
+    min_v = float(getattr(rules, "min_via_diameter", 0.0) or 0.0)
+    ann = float(getattr(rules, "min_via_annular", 0.0) or 0.0)
+    d2 = round(max(drill, min_d), 4)
+    s2 = round(max(size, min_v, d2 + 2 * ann), 4)
+    if d2 <= drill + 1e-9 and s2 <= size + 1e-9:
+        return size, drill, None
+    return (
+        s2,
+        d2,
+        f"via {size:g}/{drill:g} mm raised to {s2:g}/{d2:g} mm (board minimum via {min_v:g}, "
+        f"drill {min_d:g}, annular ring {ann:g} mm)",
+    )
 
 
 _DRU_UNITS = {"mm": 1.0, "mil": 0.0254, "mils": 0.0254, "in": 25.4, "um": 0.001}

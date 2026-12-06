@@ -684,3 +684,143 @@ def test_a_reverted_window_is_retried_wider_not_replayed(tmp_path, monkeypatch):
     assert res["success"], res
     # round 2 retries UI_DATA wider; nothing was kept in it, so there is no round 3
     assert seen == [("LED_CS7", 1.25, 3.0), ("UI_DATA", 1.25, 3.0), ("UI_DATA", 1.75, 4.0)]
+
+
+# ------------------------------------------- MCP_ISSUES #81 / #93 / #95, speed plan #4 / #10
+
+
+def _plain(tmp_path, monkeypatch, opens, before=None):
+    """complete_opens with the measure, the neck preflight and the triage stubbed out."""
+    from commands.completion import CompletionCommands
+
+    cmds = CompletionCommands(_FakeIface(tmp_path))
+    bef = before or {"realOpens": len(opens), "drcErrorCount": 0}
+    monkeypatch.setattr(cmds, "_measure", lambda *_a, **_k: (dict(bef), list(opens)))
+    monkeypatch.setattr(cmds, "_neck_warnings", lambda: [])
+    return cmds
+
+
+def _reverted(label, b):
+    return {"record": {"window": label, "kept": False}, "after": b, "opens": None, "kept": False}
+
+
+def test_window_budget_scales_with_the_window_nets(tmp_path):
+    from commands.completion import CompletionCommands
+
+    cfg = {"budget": 900.0, "budgetPerNet": 30.0, "minWindowBudget": 120.0}
+    assert CompletionCommands._window_budget(2, cfg) == 120.0
+    assert CompletionCommands._window_budget(10, cfg) == 300.0
+    assert CompletionCommands._window_budget(100, cfg) == 900.0
+    assert CompletionCommands._window_budget(2, dict(cfg, budgetPerNet=0)) == 900.0
+    import time as _t
+
+    near = dict(cfg, _deadline=_t.time() + 60)
+    assert CompletionCommands._window_budget(10, near) <= 60.0
+
+
+def test_every_retry_escalates_and_reverted_windows_are_shared(tmp_path, monkeypatch):
+    opens = _opens(("A", (0, 0), (1, 0)))
+    skip = tmp_path / "reverted_windows.txt"
+    cmds = _plain(tmp_path, monkeypatch, opens)
+    seen = []
+
+    def window(w, b, cfg, label):
+        seen.append((label, cfg.get("_unlockRadius"), cfg["margin"]))
+        return _reverted(label, b)
+
+    monkeypatch.setattr(cmds, "_window", window)
+    out = cmds.complete_opens({"attempts": 2, "triage": "off", "skipWindowsFile": str(skip)})
+    assert out["success"] and out["kept"] == 0
+    # the second attempt is not a replay: wider margin and the polish may unlock
+    assert seen == [("r0w0a0", None, 3.0), ("r0w0a1", 1.0, 4.0)]
+    assert skip.read_text().strip()
+    # another candidate (same file) skips the window outright
+    cmds2 = _plain(tmp_path, monkeypatch, opens)
+    seen.clear()
+    monkeypatch.setattr(cmds2, "_window", window)
+    out2 = cmds2.complete_opens({"attempts": 2, "triage": "off", "skipWindowsFile": str(skip)})
+    assert seen == [] and out2["log"][0]["skipped"]
+
+
+def test_triage_holds_back_opens_no_router_time_fixes(tmp_path, monkeypatch):
+    opens = _opens(("FAR", (0, 0), (1, 0)), ("BOXED", (30, 30), (31, 30)))
+    cmds = _plain(tmp_path, monkeypatch, opens)
+
+    def triage(todo, **_k):
+        return [
+            {"net": o["net"], "class": "far" if o["net"] == "FAR" else "boxedLocked"} for o in todo
+        ]
+
+    monkeypatch.setattr(cmds, "_triage", triage)
+    nets = []
+
+    def window(w, b, cfg, label):
+        nets.append(w.get("nets") or [w.get("net")])
+        return _reverted(label, b)
+
+    monkeypatch.setattr(cmds, "_window", window)
+    out = cmds.complete_opens({"triage": "skip"})
+    assert nets == [["FAR"]]
+    assert out["triage"]["counts"] == {"far": 1, "boxedLocked": 1}
+    assert "held back by triage" in out["message"]
+    dry = _plain(tmp_path, monkeypatch, opens)
+    monkeypatch.setattr(dry, "_triage", triage)
+    out = dry.complete_opens({"triage": "report", "dryRun": True})
+    assert out["windowCount"] == 2 and "triage" in out
+
+
+def test_a_stop_file_ends_the_run_at_the_next_window(tmp_path, monkeypatch):
+    opens = _opens(("A", (0, 0), (1, 0)), ("B", (30, 30), (31, 30)))
+    cmds = _plain(tmp_path, monkeypatch, opens)
+    stop = tmp_path / "STOP"
+    labels = []
+
+    def window(w, b, cfg, label):
+        labels.append(label)
+        stop.write_text("")  # job_cancel arrives during the first window
+        after = {"realOpens": 1, "drcErrorCount": 0}
+        rec = {"window": label, "kept": True}
+        return {"record": rec, "after": after, "opens": opens[1:], "kept": True}
+
+    monkeypatch.setattr(cmds, "_window", window)
+    monkeypatch.setattr(cmds, "_save_state", lambda *a, **k: str(tmp_path / "s.kicad_pcb"))
+    out = cmds.complete_opens({"triage": "off", "stopFile": str(stop)})
+    assert labels == ["r0w0"] and out["stoppedEarly"] == "cancelled"
+    assert out["after"]["realOpens"] == 1 and out["log"][0]["kept"] is True
+
+
+def test_polish_skips_no_route_nets_and_passes_unlock_radius(tmp_path, monkeypatch):
+    from commands.completion import CompletionCommands
+
+    iface = _FakeIface(tmp_path)
+    replies = {"A": {"success": False, "message": "No route found"}}
+    iface.handle_command = lambda name, p: (
+        iface.calls.append((name, p)) or replies.get(p["net"], {"success": True, "kept": True})
+    )
+    cmds = CompletionCommands(iface)
+    monkeypatch.setattr(CompletionCommands, "_supports", staticmethod(lambda t, p: True))
+    cfg = cmds._cfg({})
+    cfg["polishTries"] = 3
+    cfg["_unlockRadius"] = 1.5
+    out = cmds._polish(["A", "B", "C"], cfg, skip={"C"})
+    nets = [p["net"] for _n, p in iface.calls]
+    assert "C" not in nets  # skipped: A* found no route for it in an earlier window
+    assert nets.count("A") == 1  # one no-route ends the net's polish
+    assert all(p.get("unlockRadius") == 1.5 for _n, p in iface.calls)
+    assert out["noRoute"] == ["A"] and out["skippedNoRoute"] == ["C"]
+
+
+def test_window_autoroute_gets_the_stall_timeout_and_its_budget(tmp_path):
+    """Local patch review (MCP_ISSUES #93): a window's autoroute stops after stallSeconds
+    without a better pass instead of burning the whole budget."""
+    from commands.completion import CompletionCommands
+
+    iface = _FakeIface(tmp_path)
+    cmds = CompletionCommands(iface)
+    cfg = cmds._cfg({"budget": 900, "budgetPerNet": 30, "minWindowBudget": 120})
+    out = cmds._autoroute(["B", "A", "A"], cfg)
+    name, p = iface.calls[-1]
+    assert name == "autoroute" and p["nets"] == ["A", "B"]
+    assert p["stallTimeout"] == 150.0 and p["timeout"] == 120 and out["budget"] == 120
+    cmds._autoroute(["A"], cmds._cfg({"stallSeconds": 0}))
+    assert "stallTimeout" not in iface.calls[-1][1]

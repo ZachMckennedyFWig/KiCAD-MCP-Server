@@ -127,6 +127,10 @@ def group_components(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         "group": {"name": group_name, "created": created, "members": members},
         "added": added,
     }
+    try:
+        result["uuid"] = group.m_Uuid.AsString()
+    except Exception:
+        pass
     if already:
         result["alreadyInGroup"] = already
     if moved:

@@ -110,7 +110,11 @@ const tabParams = {
 };
 
 const boardPlacement = z.object({
-  path: z.string().describe("A .kicad_pcb file"),
+  path: z.string().optional().describe("A .kicad_pcb file (or outline, in split mode)"),
+  outline: z
+    .union([z.number().int(), z.string()])
+    .optional()
+    .describe("Split mode: the piece of split.source to place (index from 1, or its name)"),
   x: z
     .number()
     .optional()
@@ -386,11 +390,50 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
 
   server.tool(
     "find_free_space",
-    "Nearest spot for a width x height rectangle that clears every courtyard on the chosen side by clearanceMm and lies inside zone (or the board outline). Searched on a grid outward from near (a point or a footprint reference; default the zone/board centre). Returns the centre and bbox; allowRotate also tries height x width; count > 1 returns more non-overlapping spots.",
+    "Nearest spot for a width x height rectangle that clears every courtyard on the chosen side by clearanceMm and lies inside zone (or the board outline). Searched on a grid outward from near (a point or a footprint reference; default the zone/board centre). Returns the centre and bbox; allowRotate also tries height x width; count > 1 returns more non-overlapping spots. Exact mode (ref, avoidCopper, keepouts, routableTo or exact): a footprint's own courtyard and pads at each rotation (or the rectangle as a bare pad), clear of courtyards, rule-area keepouts, caller keepouts (panel tab spans) and, with avoidCopper, other-net copper at the net-class clearance (a pad on another net's track is a short); routableTo keeps spots with a relaxed A* path to a pad. Returns spot {x, y, rotation, side, distanceMm, slackMm?, route?}, alternatives and search stats.",
     {
-      width: z.number().describe("Width in mm (X)"),
-      height: z.number().describe("Height in mm (Y)"),
-      near: z.union([z.string(), point]).optional().describe("Footprint reference or {x,y} in mm"),
+      width: z.number().optional().describe("Width in mm (X); not needed with ref"),
+      height: z.number().optional().describe("Height in mm (Y); not needed with ref"),
+      ref: z
+        .string()
+        .optional()
+        .describe("Find a spot for this footprint (its exact courtyard and pads)"),
+      near: z
+        .union([z.string(), point])
+        .optional()
+        .describe("Footprint reference, 'REF.PAD' or {x,y} in mm"),
+      rotations: z
+        .array(z.number())
+        .optional()
+        .describe("Rotations to try for ref (default: the four quarter turns)"),
+      keepouts: z
+        .array(polygonOrBox)
+        .optional()
+        .describe("Extra keep-out areas (e.g. panel tab spans); exact mode"),
+      avoidCopper: z
+        .boolean()
+        .optional()
+        .describe("Keep the pads clear of other-net tracks, vias and pads (exact mode)"),
+      copperClearanceMm: z
+        .number()
+        .optional()
+        .describe("Copper clearance for avoidCopper (default: the net-class clearance)"),
+      net: z
+        .string()
+        .optional()
+        .describe("Net of the bare pad (width x height), or the net routableTo routes"),
+      routableTo: z
+        .union([z.string(), z.object({ ref: z.string(), pad: z.string() })])
+        .optional()
+        .describe("'REF.PAD': keep spots with a relaxed A* path to it (no other-net copper)"),
+      routeSeconds: z.number().optional().describe("A* time per spot (default 5)"),
+      requireRoutable: z
+        .boolean()
+        .optional()
+        .describe("Drop unroutable spots (default true; false lists them after)"),
+      spreadMm: z.number().optional().describe("Minimum distance between returned spots"),
+      maxSeconds: z.number().optional().describe("Search time limit in seconds (default 20)"),
+      exact: z.boolean().optional().describe("Use the exact model for a plain rectangle too"),
       zone: polygonOrBox.optional().describe("Search area (default: board outline)"),
       side: z
         .enum(["top", "bottom", "both"])
@@ -485,12 +528,37 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
 
   server.tool(
     "panelize",
-    "Build a fabrication panel from several board files (mixed designs; BC_Player tools/panelize.py). Each board is rotated about its outline bbox centre and placed so its rotated bbox's top-left corner is at (x, y). Footprints, tracks, zones and drawings are copied (nets that collide with an earlier board's get netPrefix, default B<n>_), the outlines and optional rails are united with mouse-bite tabs into one Edge.Cuts contour, and NPTH mouse-bite holes, fiducials and tooling holes are added. Seams are found automatically between facing edges (or given as lines); tab spots are chosen per seam clear of courtyards and copper near the holes on both sides (as find_panel_tabs), or given explicitly. The first board's .kicad_pro is the panel's; other boards' net classes and .kicad_dru rules are merged in. The loaded board is not changed. Refill zones and run DRC on the panel afterwards.",
+    "Build a fabrication panel from several board files (mixed designs; BC_Player tools/panelize.py), or from one design file holding several outlines (split: each closed Edge.Cuts outline becomes its own board file with only its parts, tracks and zones; boards then place pieces by {outline}; splitOnly writes the pieces and stops). Each board is rotated about its outline bbox centre and placed so its rotated bbox's top-left corner is at (x, y). Footprints, tracks, zones and drawings are copied (nets that collide with an earlier board's get netPrefix, default B<n>_), the outlines and optional rails are united with mouse-bite tabs into one Edge.Cuts contour, and NPTH mouse-bite holes, fiducials and tooling holes are added. Seams are found automatically between the facing outline edges, so a tab or notch past a board's main edge is not mistaken for the seam (bbox seams only as a fallback; seamSource says which), or given as lines; ignoreNets lets tabs cross those nets' tracks/vias (e.g. GND stitching) and removes the ones the chosen tabs hit (removedForTabs); tab spots are chosen per seam clear of courtyards and copper near the holes on both sides (as find_panel_tabs), or given explicitly. The first board's .kicad_pro is the panel's; other boards' net classes and .kicad_dru rules are merged in. The loaded board is not changed. The sources (paths, sha256, part/copper signature) and the recipe are recorded under panel in <panel>.kicad_mcp.json: fab_package and order_check flag a panel older than its sources, rebuild_panel replays it. Refill zones and run DRC on the panel afterwards.",
     {
-      boards: z.array(boardPlacement).describe("Boards in placement order"),
+      boards: z
+        .array(boardPlacement)
+        .optional()
+        .describe("Boards in placement order (split mode: default every piece, stacked)"),
       output: z
         .string()
+        .optional()
         .describe("Panel .kicad_pcb path to write (.kicad_pro/.kicad_dru alongside)"),
+      split: z
+        .object({
+          source: z.string().describe("Design .kicad_pcb with several closed outlines"),
+          outputDir: z
+            .string()
+            .optional()
+            .describe("Folder for the pieces (default: the panel's, or the source's)"),
+          names: z
+            .array(z.string())
+            .optional()
+            .describe("Piece names in outline order (default <source>_1, _2, ...)"),
+        })
+        .optional()
+        .describe("Split one design file into its boards first (MCP_ISSUES #133)"),
+      splitOnly: z.boolean().optional().describe("Write the split pieces and stop"),
+      ignoreNets: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "Nets whose tracks/vias may be crossed by tabs (e.g. ['GND'] stitching vias); the ones the chosen tabs hit are removed",
+        ),
       overwrite: z.boolean().optional().describe("Replace an existing output file"),
       spacingMm: z
         .number()
@@ -558,6 +626,17 @@ export function registerPlacementTools(server: McpServer, callKicadScript: Funct
       ...summaryParams,
     },
     async (args: any) => formatKicadResult(await callKicadScript("panelize", args)),
+  );
+
+  server.tool(
+    "rebuild_panel",
+    "Rebuild a panel from the recipe panelize recorded in <panel>.kicad_mcp.json (MCP_ISSUES #139): re-splits the design file if it was split, then replays the placement, tabs, rails and fiducials into the same file. dryRun reports the staleness (which source changed: part fields, parts added/removed/moved, copper per net) and the recipe without writing. Refill zones and rerun fab_package afterwards.",
+    {
+      boardPath: z.string().describe("The panel .kicad_pcb"),
+      dryRun: z.boolean().optional().describe("Only report staleness and the recipe"),
+      limit: z.number().optional().describe("Items per list in the reply (default 10)"),
+    },
+    async (args: any) => formatKicadResult(await callKicadScript("rebuild_panel", args)),
   );
 
   server.tool(

@@ -84,6 +84,11 @@ def measure(
                 drcErrorCount=sum(errors.values()),
                 openNets=ro["byNet"],
             )
+            if ro.get("capped"):
+                # kicad-cli stopped at 499 unconnected items (#104): realOpens came from the
+                # board connectivity when that was larger
+                out["capped"] = True
+                out["realOpensSource"] = ro.get("realOpensSource")
     wanted = list(nets) if nets is not None else None
     uw = route_audit.under_width(board, wanted, min_len, classes)
     out["underWidthMm"] = uw["mm"]

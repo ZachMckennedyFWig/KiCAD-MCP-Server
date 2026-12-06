@@ -1,7 +1,7 @@
 /**
  * Completion finishing (MCP_UPGRADE_SPEC 3.4, 3.5, section 6; MCP_ISSUES #59, #61, #76;
  * MCP_WISHLIST plan_escapes / reserve_escapes, resolve_hotspot): plan_escapes,
- * complete_opens, resolve_boxed_pins, apply_escape_template and resolve_hotspot.
+ * complete_opens, triage_opens, resolve_boxed_pins, apply_escape_template and resolve_hotspot.
  * Python side: python/commands/completion.py (board, windows, keep rule) and
  * python/commands/escape_planner.py (escape geometry, joint planner).
  *
@@ -68,6 +68,54 @@ const windowParams = {
     .describe(
       "Append one JSON line per window/job (before/after, kept, seconds) to this file (relative: next to the board)",
     ),
+  stallSeconds: z
+    .number()
+    .min(0)
+    .optional()
+    .describe(
+      "Stop a window's Freerouting attempt after this many seconds without a better pass (autoroute stallTimeout; default 150; 0 = off; MCP_ISSUES #93)",
+    ),
+  planeNetsInAutoroute: z
+    .boolean()
+    .optional()
+    .describe(
+      "Let the window autoroute route the inner-plane nets too (default false: they are left to fan-out; MCP_ISSUES #94)",
+    ),
+  budgetPerNet: z
+    .number()
+    .min(0)
+    .optional()
+    .describe(
+      "Freerouting seconds per window net: a window gets budgetPerNet x nets, at least minWindowBudget, at most budget (default 30; 0: always budget; MCP_ISSUES #81)",
+    ),
+  minWindowBudget: z
+    .number()
+    .min(0)
+    .optional()
+    .describe("Smallest Freerouting time of a window in seconds (default 120)"),
+  unlockRadius: z
+    .number()
+    .min(0)
+    .optional()
+    .describe(
+      "route_connection unlockRadius for the A* polish and the boxed-pin fallback (locked other-net copper this close to the endpoints may be ripped; needs a route_connection that offers it, else ignored). Default: none on a window's first attempt, 1 mm per retry after a revert; given: every polish call; 0 = never",
+    ),
+  normalize: z
+    .boolean()
+    .optional()
+    .describe(
+      "normalize_copper on the window's nets before each keep measure (debris, stubs, duplicates; default true; MCP_ISSUES #131)",
+    ),
+  windowLogDir: z
+    .string()
+    .optional()
+    .describe(
+      "Keep each window's Freerouting log as <windowLogDir>/<window>.freerouting.log (MCP_ISSUES #95)",
+    ),
+  stopFile: z
+    .string()
+    .optional()
+    .describe("Stop at the next window boundary once this file exists (route_board's job_cancel)"),
   async: z
     .boolean()
     .optional()
@@ -113,10 +161,60 @@ export function registerCompletionTools(server: McpServer, callKicadScript: Comm
         .min(0)
         .optional()
         .describe("Radius of the joint search around a pin left without an escape (default 1.6)"),
+      proveLanes: z
+        .boolean()
+        .optional()
+        .describe(
+          "Keep an escape only if its end reaches a free lane (a bare stub: 0.8 mm of free track straight on, 45 or 90 degrees off; a signal via: 0.8 mm past its rim on some layer); others count as unplanned with the blocker (byRef.noLane). Default true",
+        ),
       dryRun: z.boolean().optional().describe("Plan only; write nothing"),
       ...listing,
     },
     async (args: any) => formatKicadResult(await callKicadScript("plan_escapes", args)),
+  );
+
+  server.tool(
+    "audit_escapes",
+    "Read-only escape audit for fine-pitch ICs (QFP/QFN/TSSOP, pitch <= maxPitch), meant right after placement or after tier 0 (decaps + plane fan-out), before routing time is spent. Per bare pin (no copper of its net yet; plane pins left out): the free centre-line space on the pin's layer inside the IC pad box + radius (other-net pads/tracks/vias inflated by clearance + width/2) is split into pieces; the pin is 'out' if its piece reaches the region edge or a same-net pad of another part, 'via' if its piece holds a legal via site whose piece on the other outer layer reaches the edge, else 'boxed' with the parts/nets walling it in (blockers). Per package side: cut lines at cuts mm beyond the pad tips; capacity = tracks that fit through the free length per outer layer, demand = the side's bare pins whose net has no pad before the cut; 'short' cuts name what eats the length. Fix boxed pins / short sides by moving the named parts before routing. Returns {boxed, shortSides:['U201:W'], refs:{REF:{pins, audited, out, via, boxed, boxedPins:[{pin, net, blockers, pocketMm2, note}], viaOnly, sides:[{side, bare, cuts:[{d, demand, cap:{F,B}, short?, blockers?}]}]}}}; detail 'summary' (default) keeps only short sides, 'sides' all sides, 'full' adds every pin row.",
+    {
+      refs: z.array(z.string()).optional().describe("ICs to audit (default: every fine-pitch IC)"),
+      region: rectBox
+        .optional()
+        .describe("Only ICs with a pad inside this rectangle {x1,y1,x2,y2} (mm)"),
+      radius: z
+        .number()
+        .positive()
+        .optional()
+        .describe("How far past the pad box a pin must get to count as out, mm (default 3)"),
+      cuts: z
+        .array(z.number())
+        .optional()
+        .describe(
+          "Distances beyond the pad tips for the side capacity cuts, mm (default [0.5, 1, 2, 3])",
+        ),
+      onlyBare: z
+        .boolean()
+        .optional()
+        .describe(
+          "Audit only pins without copper of their net (default true; false: every used pin)",
+        ),
+      maxPitch: z
+        .number()
+        .positive()
+        .optional()
+        .describe("Largest pad pitch counted as fine pitch in mm (default 0.66)"),
+      smallParts: z
+        .boolean()
+        .optional()
+        .describe(
+          "Also audit the pads of parts with <= 3 pads (ESD diodes, decaps, series resistors) inside the audit region: rows marked neighbour, counted in neighbours (default true). Fine-pitch connectors (a USB-C 0.5 mm row) are audited like ICs",
+        ),
+      detail: z
+        .enum(["summary", "sides", "full"])
+        .optional()
+        .describe("summary: short sides only; sides: every side and cut; full: plus every pin row"),
+    },
+    async (args: any) => formatKicadResult(await callKicadScript("audit_escapes", args)),
   );
 
   server.tool(
@@ -182,11 +280,88 @@ export function registerCompletionTools(server: McpServer, callKicadScript: Comm
         .positive()
         .optional()
         .describe("Largest pad pitch counted as fine pitch in mm (default 0.66)"),
-      dryRun: z.boolean().optional().describe("Measure and list the windows; change nothing"),
+      triage: z
+        .enum(["skip", "report", "off"])
+        .optional()
+        .describe(
+          "triage_opens before each round: 'skip' (default) sends only far / rip opens to windows and reports the rest with their fix; 'report' only reports; 'off'",
+        ),
+      triageRadius: z
+        .number()
+        .positive()
+        .optional()
+        .describe("Pad exit radius of the triage in mm (default 1.5)"),
+      polishScope: z
+        .enum(["open", "all"])
+        .optional()
+        .describe(
+          "A* polish only the window's open nets (default 'open') or every net the window ripped ('all')",
+        ),
+      stateDir: z
+        .string()
+        .optional()
+        .describe(
+          "Save the board after every kept window as <stateDir>/<statePrefix>_wNN.kicad_pcb, listed in <stateDir>/windows.jsonl (MCP_ISSUES #95)",
+        ),
+      statePrefix: z
+        .string()
+        .optional()
+        .describe("File name prefix of the saved states (default 'complete_opens')"),
+      skipWindowsFile: z
+        .string()
+        .optional()
+        .describe(
+          "Windows every attempt reverted are appended here; windows already listed are skipped (route_board shares one file between its candidates; MCP_ISSUES #93)",
+        ),
+      dryRun: z
+        .boolean()
+        .optional()
+        .describe("Measure, triage and list the windows; change nothing"),
       ...windowParams,
       ...listing,
     },
     async (args: any) => formatKicadResult(await callKicadScript("complete_opens", args)),
+  );
+
+  server.tool(
+    "triage_opens",
+    "Read-only triage of every open (KiCad connectivity, no DRC; typically under 1 s per open; speed plan #4). Each open is classified: far (a plain route exists: worth autorouter time), rip (a route once the unlocked copper around the pin is ripped), boxedLocked (locked copper of an earlier tier walls the pin: route_connection unlockRadius / ripupLocked or resolve_boxed_pins), boxedCorridor (a power corridor zone covers the pin's way out: rebuild with escapeReachMm), boxedPads (pads wall the pin in: placement or pin swap), walled (no relaxed path between the ends: placement or an unlocked tier), pinOrder (the connection crosses a sibling net between the same two parts: swap pins or the series parts' order). complete_opens runs it before each round and sends only far / rip opens to its windows. Returns {opens, triaged, counts, routable, fixes:{class: fix}, items:[{net, a, b, lengthMm, class, pin?, crossedNets?, why?}], message}.",
+    {
+      nets: z
+        .array(z.string())
+        .optional()
+        .describe("Only these nets (default: every net with an open)"),
+      radius: z
+        .number()
+        .positive()
+        .optional()
+        .describe("Pad exit radius tested in mm (default 1.5)"),
+      probeSeconds: z
+        .number()
+        .positive()
+        .optional()
+        .describe("Time limit of each open's relaxed path probe (default 1.0)"),
+      maxOpens: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe("Triage at most this many opens, shortest first (default 60)"),
+      signalLayers: z
+        .array(z.string())
+        .optional()
+        .describe("Layers of the relaxed path probe (default: the router's layers)"),
+      includePlaneNets: z
+        .boolean()
+        .optional()
+        .describe("Also triage the inner-plane nets (default false)"),
+      detail: z
+        .enum(["summary", "full"])
+        .optional()
+        .describe("'summary' (default): the first `limit` items; 'full': every item"),
+      limit: z.number().int().min(0).optional().describe("Max items listed (default 20)"),
+    },
+    async (args: any) => formatKicadResult(await callKicadScript("triage_opens", args)),
   );
 
   server.tool(

@@ -237,6 +237,39 @@ def real_opens(
     }
     if limit and len(ordered) > limit:
         out["netsOmitted"] = len(ordered) - limit
+    apply_unconnected_cap(out, board)
+    return out
+
+
+#: kicad-cli lists at most this many unconnected items (MCP_ISSUES #104, TOKEN_AUDIT "DRC").
+UNCONNECTED_REPORT_CAP = 499
+
+
+def board_unconnected_count(board: Any) -> Optional[int]:
+    """The board's own count of missing connections (ratsnest edges), or None."""
+    if board is None:
+        return None
+    try:
+        board.BuildConnectivity()
+        return int(board.GetConnectivity().GetUnconnectedCount(False))
+    except Exception:
+        return None
+
+
+def apply_unconnected_cap(out: Dict[str, Any], board: Any) -> Dict[str, Any]:
+    """When the DRC report hit kicad-cli's 499-item cap, ``realOpens`` is a floor, not a
+    count: take the board connectivity count instead and say ``capped: true`` (#104)."""
+    if int(out.get("unconnected") or 0) < UNCONNECTED_REPORT_CAP:
+        return out
+    out["capped"] = True
+    out["reportCap"] = UNCONNECTED_REPORT_CAP
+    count = board_unconnected_count(board)
+    if count is not None and count > int(out.get("realOpens") or 0):
+        out["realOpensReport"] = out.get("realOpens")
+        out["realOpens"] = count - int(out.get("crossesBoards") or 0)
+        out["realOpensSource"] = "board connectivity (DRC report capped at 499)"
+    else:
+        out["realOpensSource"] = "DRC report (capped at 499: a floor, not a count)"
     return out
 
 

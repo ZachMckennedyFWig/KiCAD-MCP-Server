@@ -123,7 +123,13 @@ def test_ripup_radius_routes_through_unlocked_copper(pcbnew, tmp_path, base):
     assert res["success"] is True and res["written"] is True
     assert base._items(board, "SIG")
     # OTHER has no pads: nothing to re-route, reported as done
-    assert res["ripup"]["rerouted"][0] == {"net": "OTHER", "connections": 0, "success": True}
+    row = res["ripup"]["rerouted"][0]
+    assert {k: row[k] for k in ("net", "connections", "success")} == {
+        "net": "OTHER",
+        "connections": 0,
+        "success": True,
+    }
+    assert row["widths"] == [0.25]  # re-routed at the width it had (MCP_ISSUES #98)
     (tmp_path / "l").mkdir()
     locked_board, _ = base._build(pcbnew, tmp_path / "l", wall=(0.5, 29.5))
     for t in base._items(locked_board, "OTHER"):

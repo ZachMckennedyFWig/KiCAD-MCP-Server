@@ -1703,11 +1703,15 @@ edit_schematic_component and set its value to an empty string.`,
       "library ID differs are listed in footprint_changes_pending and swapped only with " +
       "replaceFootprints; parts with no symbol are deleted only with deleteUnusedFootprints, which " +
       "never deletes board-only items (mounting holes, fiducials, logos, hand-placed parts) unless " +
-      "their references are listed. refreshFromLibrary re-loads footprints whose library file " +
-      "changed under the same library ID. " +
+      "their references are listed. Orphans (footprints that still carry a symbol link while " +
+      "their reference and symbol are gone from the schematic) are listed in orphans and deleted " +
+      "by default (deleteOrphans). refreshFootprints re-loads footprints whose library file " +
+      "changed under the same library ID, only those that differ, and says what changed. " +
+      "Pin names and types are copied to the pads (pinfunction/pintype, as F8). " +
       "dryRun=true previews against the board file on disk and writes nothing. The reply is " +
-      "summary-first: counts (<list>_count) plus the first `limit` (default 10) items of each list " +
-      "(detail='full' for all): {success, dryRun, message, boardSource, netSource, " +
+      "summary-first: summary (only the non-zero counters), counts (<list>_count) plus the first " +
+      "`limit` (default 10) items of each list (detail='full' for all): {success, summary, dryRun, " +
+      "message, boardSource, netSource, orphans?, pad_pin_names_set?, " +
       "unmatched_pads (named pads with no pin: the real problems, listed first), " +
       "unnamed_pads_without_pin (paste/thermal/NPTH, counted only), pads_changed, " +
       "pads_changed_by_net, footprints_added, footprints_renamed, footprints_updated, " +
@@ -1748,11 +1752,35 @@ edit_schematic_component and set its value to an empty string.`,
       refreshFromLibrary: z
         .union([z.boolean(), z.array(z.string())])
         .optional()
+        .describe("Older name of refreshFootprints (used when refreshFootprints is omitted)"),
+      refreshFootprints: z
+        .union([z.boolean(), z.array(z.string())])
+        .optional()
         .describe(
-          "Re-load these footprints (true = all) from their library under the same library ID, for " +
-            "a footprint file that changed (pads renamed, geometry fixed) while its lib ID did not. " +
-            "Position, side, rotation, fields and symbol link are kept (KiCad: 'Update footprints " +
-            "from library').",
+          "Update these footprints (true = all) from their library under the same library ID, " +
+            "for a footprint file that changed (pad drill 0.2 -> 0.3, pads renamed) while its lib " +
+            "ID did not. Each board footprint is compared with its library footprint; only those " +
+            "that differ are replaced, keeping position, side, rotation, lock, fields, nets, " +
+            "symbol link and UUID. footprints_refreshed lists each with its changes (pads, drills, " +
+            "sizes, graphics, 3D model); footprints_refresh_unchanged_count the ones that matched.",
+        ),
+      deleteOrphans: z
+        .union([z.boolean(), z.array(z.string())])
+        .optional()
+        .describe(
+          "Orphans: footprints with a symbol link whose reference and symbol no longer exist " +
+            "anywhere in the schematic. Default (omitted): delete the unlocked ones, except while " +
+            "the board is open in KiCad or when more than half the linked footprints look orphaned. " +
+            "false: only report them; true: delete all, locked too; a list: delete those. " +
+            "Board-only items (mounting holes, fiducials, logos: no symbol link or the board-only " +
+            "attribute) are never orphans.",
+        ),
+      copyPinNames: z
+        .boolean()
+        .optional()
+        .describe(
+          "Copy each symbol pin's name and electrical type to its pad (pinfunction/pintype), as " +
+            "KiCad's Update PCB from Schematic does (default true)",
         ),
       limit: z
         .number()
@@ -1780,6 +1808,9 @@ edit_schematic_component and set its value to an empty string.`,
       replaceFootprints?: boolean;
       deleteUnusedFootprints?: boolean | string[];
       refreshFromLibrary?: boolean | string[];
+      refreshFootprints?: boolean | string[];
+      deleteOrphans?: boolean | string[];
+      copyPinNames?: boolean;
       limit?: number;
       detail?: "summary" | "full";
       updateFootprints?: boolean;

@@ -14,6 +14,7 @@ from commands.fanout import FanoutCommands
 from commands.job_commands import JobCommands
 from commands.length_tuning import LengthTuner
 from commands.route_nets import NetsRouter
+from commands.via_site import ViaSiteCommands
 
 # Tools here that change the board in memory (auto-saved by the dispatcher).
 BOARD_MUTATING = (
@@ -42,9 +43,11 @@ def routing_workflow_routes(
         "route_nets": NetsRouter(router).route_nets,
         "route_diff_pair": DiffPairRouter(router).route_diff_pair,
         "length_match": router.length_match,
+        "find_via_site": ViaSiteCommands(board_provider=board_provider).find_via_site,
         "tune_length": tuner.tune_length,
         "job_status": jobs.job_status,
         "job_list": jobs.job_list,
         "job_cancel": jobs.job_cancel,
+        "job_discard": jobs.job_discard,
         "job_apply": jobs.job_apply,
     }

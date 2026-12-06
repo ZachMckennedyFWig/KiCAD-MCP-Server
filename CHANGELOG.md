@@ -6,6 +6,100 @@ All notable changes to the KiCAD MCP Server project are documented here.
 
 ### New Tools
 
+- **`audit_escapes {refs?, region?, radius?, cuts?, onlyBare?, maxPitch?, detail?}`: read-only
+  escape audit for fine-pitch ICs, meant right after placement and after each locked routing
+  tier (MCP_ISSUES "New tool: audit_escapes", wishlist "Router speed plan" #8/#11).** Per bare
+  pin: `out` (its free space reaches the region edge or a same-net pad), `via` (a legal via site
+  whose other-layer space gets out) or `boxed`, with the parts and nets walling it in; per package
+  side, lane capacity against demand at cut lines past the pad tips (`shortSides`). About 20 s for
+  a whole board instead of minutes of dry-run routing; on BC_Player v3gg it found 27 of 40 boxed
+  pins walled by locked tier-3 power copper (#101).
+- **`project_brief` (TOKEN_AUDIT T6)**: the open design on one screen (about 1.5 KB on a
+  570-part board): parts by prefix and key ICs, schematic blocks, nets and net classes with
+  their values, board size/layers/tracks/vias/zones/unrouted, the rules line, the last DRC/ERC
+  and unsaved state. Read-only; also `kicad.project_brief()`.
+- **`net_class {net | nets}` (MCP_ISSUES #108)**: the effective class of a net and its values
+  in mm (track width, clearance, via, micro-via, diff pair) plus `neckDown` from
+  `set_neck_down`, read from the project net settings without touching pcbnew `NETCLASS`
+  objects (bare `SwigPyObject`s in KiCad 10). Read-only.
+- **`restore_state {name, boardPath?, force?, dryRun?}` (MCP_ISSUES #86)**: writes a saved
+  state (a path, a file in `build/states/` or `states/`, or a snapshot) over the project board
+  and reloads it, after a safety snapshot, so the project's rules stay active.
+- **`job_discard {jobId}` (MCP_ISSUES #122)**: drops a job's unapplied result (cancelling it
+  first if it runs); `job_cancel` on a finished, unapplied job now does the same.
+- **`placement_probe`** (read-only): what-if for candidate moves without routing. Reports courtyard, keep-out and copper conflicts, free escape directions per pad, local congestion, and airwires before / after; candidates are ranked. (wishlist "Workflow speed" #1)
+- **`relocate_part`**: copper-aware spots plus trial routing, ported from free_spot.py's `free_spots` / `try_spots`. Spots whose pads short or crowd other-net copper are rejected. The part is moved only when the board gets better, after a checkpoint. (wishlist "Workflow speed" #2, wishlist #17)
+- **`nudge`**: move, rip, re-route (astar or route_nets), check locally (or with a full DRC), and keep only when opens and errors did not rise. Shorts count as errors; otherwise the board is restored exactly. (wishlist "Workflow speed" #1)
+- **`check_crystal`** (read-only):
+  - flags a crystal whose pad order is the reverse of the IC's XI/XO pin order (the links cross) and scores every quarter turn;
+  - reports routed length and vias per XI/XO net and load-cap distances. (wishlist "From BC Player v3": TUSB9261 crystal)
+- **`swap_pins`**: a checked swap of two pins' nets. The check uses the symbol's `alternate` functions (selected alternate, net name, or a caller `need` / `table`; `force` otherwise). It swaps the pads on the board and the labels in the schematic, verifies with kicad-cli's netlist, and reports (or with `ripStubs` removes) the copper left on the pads. (wishlist "Workflow speed" #3)
+- **find_via_site** (read-only): ranked spots for one via of a net near a pad or point. Checks
+  other-net clearance, holes, hole-to-hole, the board edge and no-via rule areas;
+  `connectTo {layer}` keeps only spots that land in the net's copper on that layer; `avoidSmdPads`
+  (default true); the via is raised to the board minimum; shapes are pre-filtered to the
+  search box. Sites carry `stubClear` when `near` is a pad (wishlist #13).
+- `triage_opens`: read-only, fast triage of every open into far / rip (worth router time) or
+  boxedLocked / boxedCorridor / boxedPads / walled / pinOrder (no router time fixes it), each
+  with its fix. `complete_opens` runs it before each round and sends only far / rip opens to
+  windows (MCP_WISHLIST Router speed plan #4).
+- `route_tiers`: route the board tier by tier (nets / classes / globs, routing tool, params).
+  Each tier runs after a checkpoint and is gated by region DRC of its new copper, its opens
+  (`maxOpens`), `maxVias` / `maxLength`, and no new boxed pins (audit_escapes). Failed tiers
+  are reverted (`onFail` stop / revert / keep), `lockEach` locks passed tiers, and `async`
+  is supported (MCP_WISHLIST Workflow speed #4).
+- `audit_copper_geometry` / `normalize_copper`: copper debris audit and repair. Covers
+  off-centre pad entries, missed anchors, near-zero and duplicate segments, overshoots and
+  islands. Repair is per net, with a rollback when a net's connectivity gets worse. Acute
+  corners are reported only (MCP_ISSUES #131).
+- `check_region`: in-process DRC of a box or of named items, in well under a second, with no
+  kicad-cli. The helper `region_violations` is used by route_tiers (MCP_WISHLIST Workflow
+  speed #6).
+- `return_vias`: a ground via next to every signal via that changes layers, at the nearest
+  legal spot over a ground zone (MCP_WISHLIST Workflow speed #5).
+- `net_topology`: driver-to-load trees, branch points, series-termination placement, and
+  coupling between net groups (MCP_WISHLIST #19).
+- `route_power_tree`: a power rail as a trunk plus branches, each edge sized for its current
+  and routed through route_connection (MCP_WISHLIST Workflow speed #8).
+- **`compare_footprints` (MCP_ISSUES #135, wishlist #21/#27).** Compares footprint `b` against `a`
+  pad by pad. Each one is a `Lib:Name`, a `.kicad_mod` path or a board reference (brought back to its
+  library frame). `b` is turned in 90 degree steps and shifted for the best fit; pads are matched by
+  number, else by position. Pads off by more than `thresholdMm` (0.2 mm) are flagged, as are size,
+  drill, shape and type differences. Silk/fab/courtyard outlines and 3D models are compared too.
+  EasyEDA's EC11 encoder (C361165) against KiCad's stock footprint flags the two mounting slots,
+  0.65 mm out.
+- **`pin_map(reference)` (MCP_ISSUES #126).** Maps each pad number to `[pin name, pin type, net]`,
+  read from kicad-cli's netlist. The loaded board's pads are checked against it: pads without a pin,
+  pins without a pad, net differences and stale pad pin names.
+- **`check_variant(reference, newLcsc)` (wishlist #24).** Checks a candidate part before a swap:
+  - the current symbol's pins against the candidate's EasyEDA symbol, by number;
+  - the candidate's EasyEDA footprint, imported into a scratch library and renumbered to the
+    current symbol, against the current footprint, pad by pad;
+  - stock and unit price, live when the fab tools provide a `live_stock` helper, else from the local
+    JLC catalogue with its date (`stockSource`, `cacheDate`);
+  - catalogue attribute differences, such as flash/RAM size.
+- **`swap_part(reference, value?, lcsc?, footprint?)` (wishlist #24, MCP_ISSUES #139).** Writes one
+  part change in one call to:
+  - every unit of the symbol in the schematic;
+  - the design board (the footprint swap keeps place, side, rotation, lock, fields and pad nets);
+  - every board derived from it: split copies and panels whose `<board>.kicad_mcp.json` names the
+    source board, plus `derivedBoards`.
+
+  The reply lists what needs a rebuild (`needsRebuild`). `dryRun` previews the change on copies read
+  from disk.
+- `audit_jlc_preview`: checks screenshots of JLC's placement preview for rotation and
+  polarity errors (pin-1 dots and polarity marks against the board's pads; Pillow + numpy),
+  suggests per-LCSC and per-ref rotation overrides and records the result for `order_check`
+  (MCP_ISSUES #137, wishlist #23).
+- `buy_list`: the parts JLC does not fit (the last package's hand-solder CSV plus the project's
+  `offBoardItems`) with qty x boards + spares, live stock and price, a verdict per line, a
+  `<board>_BUY_LIST.csv` and an LCSC cart CSV (wishlist #26).
+- `order_check`: one order-readiness gate, a PASS/FAIL line per condition: joined outline or
+  fresh panel, package newer than the board without blockers, live stock within 48 h with
+  nothing short, preview audit (or a recorded manual review), every extended line priced,
+  hand-solder list sourced (wishlist #28).
+- `rebuild_panel`: replays the recipe `panelize` recorded for a panel (MCP_ISSUES #139).
+
 - **`route_board` (MCP_UPGRADE_SPEC 3.6 and section 1; lab `tools/finish_chain.sh`,
   `p4_audit.py`)**, with `budgetGlobal`, `attempts`, `signalLayers`, `finish`, `powerPaths`,
   `templateSource`, `finishTopK`, `skipGlobal`, `stages`, `keepStates`, `logFile`, `workDir`,
@@ -273,7 +367,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   `HELPER_VERSION` marker; a copy installed through KiCad's plugin manager is reported under
   `skipped`), clears read-only bits a read-only checkout deployed, and leaves other plugins
   alone. A helper already loaded in a running KiCad keeps running until restart.
-
 - `restart_worker {reopen?, force?}` (MCP_ISSUES #45, BC_Player wishlist): restarts the Python
   KiCad worker from the TypeScript side, so it works when the worker is wedged on a command,
   broken (corrupted SWIG state) or down after the automatic crash-loop budget ran out. It
@@ -337,7 +430,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   keeps EasyEDA's numbers. Same cache, rate limiting and list form as `import_lcsc_footprint`. New
   libraries get the project's format (KiCad 10 header and fields for a KiCad 10 project). Replaces
   parsing the cached EasyEDA JSON by hand for a pinout (GS2022CW-G).
-
 - `check_3d_models` (read-only): audits the 3D models of the board's footprints (the loaded board
   by default, or `boardPath`/`projectPath`). Per footprint: no model, a model that resolves to a
   file the way KiCad resolves it (`${KICAD10_3DMODEL_DIR}` and the older `KICADn_3DMODEL_DIR` /
@@ -355,7 +447,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   files; board mode (`boardPath` + `refs`) computes offset/rotation for placed footprints without
   editing the board. `onlyMissing` (default true), `replaceExisting`, `tolerance`, `dryRun`,
   `modelDir`. Reuses the importer's cache, STEP download and rate limiting.
-
 - `decap_coverage`: read-only audit per IC supply pin (pin type `power_in` from the board pads or
   the project's schematic, else a VCC/VDD/VIN/AVDD/VBAT-like pin name, else a power-like net
   name): the nearest capacitor on the same net and its distance, worst first, pins with no cap on
@@ -371,7 +462,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   `includeLocked`, the `merge_routes` filters, `dryRun`; reports moved parts, parts already in
   place, removed/added copper by kind and track ends the moves left outside the region. A failed
   merge undoes the moves.
-
 - **`dedupe_tracks`: merge the track debris a Freerouting import leaves.** Exact duplicate
   and overlapping collinear fragments of one net on one layer (three identical 0.075 mm
   segments with widths 0.1874/0.125/0.15 plus a chain of 0.03-0.1 mm pieces) become the
@@ -399,7 +489,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   `FOOTPRINT(src)` keeps the source's UUIDs for itself and its pads and graphics (23 mounting
   holes shared six UUIDs), so DRC messages named the wrong hole. The first holder keeps its
   UUID; `dryRun`.
-
 - `kicad_search`: find KiCad operations by words (`query`) or name (`names`) and
   get them as Python signatures; `detail: "full"` documents every parameter, no
   arguments gives the categories and a short guide. New worker commands are
@@ -411,7 +500,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   from view operations. Board changes are saved once per program (and before
   DRC, exports, renders and reloads); `timeoutSec`, `save`, `maxResultChars`,
   `maxImages`. Write mode only. See docs/CODE_MODE.md.
-
 - `route_nets {nets, iterations, patience, maxSeconds, async}`: negotiated-congestion (PathFinder)
   rip-up and reroute of a set of nets on the A* grid. Existing copper is a hard obstacle, the other
   nets' new routes are a soft present-congestion cost (growing x2 per iteration) plus a history
@@ -427,7 +515,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   gap as the P-to-N clearance in the exact check, all-or-nothing write). Reports both lengths, the
   skew, the coupled fraction and the estimated impedance. Retries on a 0.05 mm grid when the
   default grid cannot escape connector pins.
-
 - `transform_group`: rotate/move a group of footprints (refs or region) as one body about its centroid, a footprint (`ref:U1`) or a point, carrying the tracks/vias that only connect inside the group and dragging track ends on group pads; reports new courtyard overlaps, parts pushed off the board, new copper clearance hits, zones to refill and a support-proximity audit. `dryRun` and `rejectOnCollision` restore everything exactly.
 - `place_supporting_parts`: place decoupling, charge-pump (flying) and IC-private support parts next to the IC pin they serve (one decap per power pin, round-robin), spiral search with courtyard (and optional other-net copper) collision checks, all four rotations, optional zone polygon and side; ends with a support-proximity audit.
 - `resolve_overlaps`: move the smaller movable part of each courtyard overlap to the nearest free spot within `maxMoveMm` (both courtyard layers, locked/fixed parts stay, support parts keep their proximity limit, parts never pushed farther off the board, `avoidCopper`); ends with a support-proximity audit.
@@ -438,7 +525,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
 - `add_drc_exclusion` / `list_drc_exclusions`: justified DRC exclusions in KiCad's own `.kicad_pro` `drc_exclusions` (reason = KiCad exclusion comment), with the marker key computed (courtyard / shape collision points) and verified by a second kicad-cli DRC run; mirrored in `drcExclusions`; `verify` finds stale entries. `fab_package` now lists them as `acceptedExclusions`.
 - `panelize`: panel builder for mixed designs: several board files placed with rotation, colliding nets prefixed, outlines + rails united with mouse-bite tabs into one Edge.Cuts contour, NPTH mouse-bite holes, fiducials and tooling holes, net classes and `.kicad_dru` rules merged; warns about parts overhanging the other board.
 - `find_panel_tabs`: spans along a seam where a tab fits (both edges present, clear of courtyards and of copper within the mouse-bite hole clearance on both sides), suggested tab centres and the blocking items; on the loaded board, a panel file or boards merged in memory.
-
 - **`drop_plane_vias`: close leftover plane-net gaps with a stub and a via.** For each pad
   or track end (`items`: `REF.PAD`, uuids or 8-character uuid prefixes, and/or `fromDrc`:
   the DRC's unconnected items of the given `nets`) it searches a spiral of via spots within
@@ -470,7 +556,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   connects, it flags caps lying along the pin row with their pads swapped relative to the
   pins, so each pin's link has to cross the other pin's exit (the C203 case). Fix: rotate
   the cap by 180 degrees.
-
 - **`apply_design_file`**: builds or extends a whole hierarchical schematic from a design file (JSON,
   YAML, or a Python file defining `DESIGN` or `SHEETS`/`ORDER`/`TITLES`) with the same per-sheet
   component + pin→net structure as `batch_add_and_connect`. Parts are shelf-packed, every assigned
@@ -489,7 +574,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   with `track_width`/`clearance` minimums) that KiCad 10 accepts.
 - **`project_file_history`**: lists, diffs and restores the `.kicad_pro` snapshots kept in
   `.mcp-backups/`.
-
 - **`assign_lcsc`: JLC part numbers for the generic parts of a schematic.**
   Picks parts from the local JLC catalog for resistors, MLCCs, chip
   inductors, ferrite beads, indicator LEDs, and diodes given by part number
@@ -540,41 +624,196 @@ All notable changes to the KiCAD MCP Server project are documented here.
   to a file. `pdf` can be a path, a URL (downloaded once into
   `cache/datasheets`) or an LCSC number.
 
-- **`check_schematic_legibility`: what a reader trips over.** ERC and a
-  netlist prove a sheet is connected; they say nothing about whether a person
-  can read it. This boxes every symbol body, visible reference and value,
-  label and free text, and reports: text over text (a symbol's own fields
-  included); text across a drawn line of another symbol (its outline or a
-  pin stub) or in the middle of its outline; a symbol's own field across a
-  drawn line of its body (inside an IC's rectangle or beside a capacitor's
-  plates is fine, as KiCad's own `Device:R` places its value); bodies on top
-  of each other (their drawn lines cross, or one lies inside the other; pin
-  stubs left out, including a stub drawn as a line, as `power:GND` draws
-  it); a wire through a text (a label's own wire only touches its edge);
-  items on KiCad's default title block or outside the frame; and a field
-  stored upside down (at 180 degrees; KiCad draws free text upright at any
-  angle). A free text is boxed along its angle (a note at 90 degrees runs
-  bottom to top). Each problem comes with its box in sheet mm.
-  - Calibrated against renders of a released three-sheet design: text
-    advance 0.95 x size per character; a field's angle and justification are
-    in the symbol's frame and go through its rotation, then its mirror. On
-    that design it reports 16 problems and each was confirmed on the render
-    (a value printed over a label, values struck by body outlines, a riser
-    through a resistor value, a note over a diode);
-    `find_overlapping_elements` reports 0 on the same sheets, since it
-    compares positions, not the space text takes.
-  - Text is measured as KiCad draws it: escapes such as `{slash}` are decoded
-    and `~{...}` overbar, `^{...}` and `_{...}` markup is stripped first
-    (`VPP{slash}MCLR` is 8 characters wide, not 14).
-  - The text-size model (`schematic_text_metrics`) is now shared with
-    `suggest_schematic_declutter` and `autoplace_schematic_fields`, so the
-    three tools agree on how much room a label takes. **Their output
-    changes:** field boxes are about 60 % wider than those tools assumed
-    before, and label boxes taller, so they move fields and labels further
-    apart than they used to.
-  - Read-only; available in `readonly` mode.
-
 ### New Features
+
+- **`route_connection {ripupRadius, ripupLocked: true}`** also rips locked other-net copper
+  (never plane-net copper) for a pin boxed in by an earlier routing tier; ripped nets are
+  re-routed at their original width and re-locked (MCP_ISSUES #98).
+- **`route_nets` pays the pin-escape corridor cost** of other nets' unrouted pins (as
+  route_connection does, `avoidPinEscapes`, default true), and both routers take
+  `escapeReachMm` so the corridor reaches that far past the pad end; power tiers should use
+  1-1.5 mm. On the BC v3gg power tier: 27 newly boxed signal pins without, 9 with, at +24 % run
+  time (MCP_ISSUES #101).
+- **`route_nets {writePartial}`** writes the clean connections of a net whose other connections
+  collide and reports it partial with `rejectedConnections`, instead of dropping the whole net
+  (MCP_ISSUES #116).
+- **`complete_opens` stops a stalled Freerouting window** after `stallSeconds` (default 150)
+  without a better pass, and leaves plane nets (a zone on an inner layer) out of window
+  autoroutes unless `planeNetsInAutoroute` (MCP_ISSUES #93, #94): windows took 841-847 s each
+  with the score unchanged after pass 1.
+- **Power corridors leave bare-pin escapes free**: every corridor polygon is cut by the escape
+  capsules of other nets' unrouted pads (MCP_ISSUES #103).
+- **`kicad_execute {file, args}` (TOKEN_AUDIT T1)**: runs a `.py` program from disk (a
+  relative path is also tried next to the loaded board); the program sees `args` and
+  `__file__`. `code` is now optional; exactly one of them is required.
+- **`kicad.report(name, data, summary)` (T2)**: writes `<project>/.mcp-reports/<name>.json`
+  under a fixed name and returns `{summary, path}`.
+- **Check envelope (MCP_ISSUES #78)**: inside a program every check reply carries `check`,
+  with `ok`, `errors`, `warnings` and `top` (ref, text, x, y), made by per-tool adapters
+  (`python/utils/check_envelope.py`). DRC gives errors by type, opens and warnings as one
+  number. `kicad.check(name)` returns only the envelope.
+- **`kicad.gates([...])` (T3)**: runs several checks (aliases `drc`, `erc`, `courtyard`,
+  `placement`, `mechanical`, `decap`, `route`, `escapes`, `current`, `vias`, `connectivity`)
+  and gives one PASS/FAIL line each with the error count by type and the worst item.
+- **`kicad_search {names, detail: "shape"}` (T9)**: the reply shape of an operation, learned
+  from its replies inside programs (persisted in `~/.kicad-mcp/reply_shapes.json`) and the
+  documented `Returns {...}`.
+- **`kicad_search {since}`**: changelog entries newer than a version or a date, one line each,
+  from `python/schemas/changelog_index.json`, which `npm run build` generates
+  (`scripts/generate-changelog-index.mjs`). `query: "guide"` gives the rest of the guide.
+- `detail: "full"` folds the common parameters (`async`, `notifyFile`, `limit`, `detail`,
+  `allowStale`, `saveFirst`) into one `common:` line.
+- `board_stackup` is an alias of `get_stackup` in Code Mode (MCP_ISSUES #138).
+- **Rules visible (MCP_ISSUES #86, T8)**: `open_board` replies with a `rules` line (board, min
+  track/via/drill/clearance, class count, `.kicad_dru` rule count and hash, source project) and
+  warns in capitals when the board has no `.kicad_pro` (KiCad defaults) or its rules differ
+  from the project the session was on. Worker jobs log the same line first and keep it as
+  `rules` in `job_status`.
+- One exact courtyard / body / pad model (`utils/part_geometry.py`), used by `move_components`, `check_courtyard_overlaps`, `check_placement_clearance`, `find_free_space` and `place_power_stage`:
+  - courtyard polygons per side as KiCad's DRC sees them (no line width), F.Fab/B.Fab bodies, and exact pad copper per layer;
+  - read from the board in memory; touching is not an overlap;
+  - through-hole pins are the obstacle on the other side. (MCP_ISSUES #91, #124, #134, #63)
+- `check_courtyard_overlaps` / `check_placement_clearance`:
+  - `refs` now reports only those parts but keeps every part as an obstacle; `onlyAmong` restores the old filter (MCP_ISSUES #92);
+  - `check_placement_clearance` names the outline it used for body overlaps (`outlines`) and checks pad clearance on exact pad copper between different nets.
+- `move_components` and `find_free_space` take `avoidCopper` / `copperClearanceMm`: pads are kept clear of other-net tracks, vias and pads (a pad on another net's track is a short). (MCP_ISSUES #96)
+- `find_free_space` exact mode: `ref` (a footprint's own courtyard and pads at each rotation), `keepouts` (panel tab spans), rule-area keep-outs, `near: "REF.PAD"`, and `routableTo` (relaxed A\* path to a pad). (wishlist "free-spot finder that knows keepouts and the copper channel")
+- `place_power_stage` hot loop (MCP_ISSUES #77):
+  - measured from the VIN/PVIN-named pin;
+  - a cap more than ~2 mm away is never scored as a zero loop;
+  - new decap-to-power-pin rule term;
+  - courtyards are checked and repaired on the exact model after the optimisation (`courtyardModel: "exact"`, `courtyardRepair`).
+- `place_supporting_parts`: after placing, `check_decap_orientation` is run on the placed caps and a swapped one is turned 180 degrees when legal, so the audit finds 0 by construction (`decapOrientation` in the reply).
+- **route_connection**:
+  - `unlockRadius` / `unlockNets` rip locked other-net copper near a boxed end (never plane
+    nets). Failure diagnostics name the locked blockers (`blockedByLocked {nets, items}`, plus
+    `byKind`) and suggest unlockRadius (MCP_ISSUES #83, #98).
+  - Ripped nets are re-routed at their original widths. `rerouteLayers` gives per-net layer
+    hints.
+  - `ripCrossed` rips exactly the unlocked copper a relaxed path crosses.
+  - `keepIf` gains `noNewUnconnected`. A keepIf / rip attempt no longer writes a rotating file
+    backup (MCP_ISSUES #99).
+  - `gap` takes a why_unconnected gap object. A point `from` never targets its own island
+    (#85, #119).
+  - `direct` makes a straight any-angle link checked exactly (#89).
+  - Vias are raised to the board minimum drill, via and annular ring (#90).
+  - Plane targets run a start-side probe first and fail fast with the blockers (`probe`).
+    ripupRadius works in plane mode, and `maxSeconds` is checked before rip-up.
+  - A plane-net pad with `from` alone tries its inner plane first (`toPlane`) (#105, #125).
+  - The plane-via goal mask skips fill rings and edges that cannot cross the search window
+    (7 s to 2 s on a 4-layer board).
+  - A stuck detector (`stuckAfter`, default 3) reports the blockers seen on repeated failures
+    of the same pin and what to try.
+- **route_nets**:
+  - `restore` reverts the whole write when a listed net ends less connected (#102).
+  - `maxLengthFactor` (#102).
+  - New vias count in the collision map.
+  - `sequentialFallback` (default true) re-routes a net that the exact check rejected, or
+    that was too long or failed, with the accepted routes as hard obstacles (#128).
+  - `groupSize` (auto above 16 nets) negotiates in groups with earlier groups frozen (#118).
+  - `ripRegion` / `ripNets` / `keepEqual` rip and re-route a box, kept only when the opens
+    fall (wishlist #18).
+- **fanout_to_planes**: a small exposed pad gets one centre via, and a pad that the grid
+  cannot serve falls back to one. Vias are raised to the board minimum (#115, #90).
+- **plan_escapes**: `proveLanes` (default true). An escape counts as planned only if its end
+  reaches a free lane; otherwise it is unplanned, and `byRef.noLane` names the blocker (#100).
+- **unroute**: with `nearPads` and no `keepNets`, plane nets are kept, so their drops are not
+  ripped (#100).
+- **audit_escapes**: `smallParts` (default true) also audits pads of parts with up to 3 pads
+  (ESD diodes, decaps) in an IC's or fine-pitch connector's escape region. The reply adds
+  `neighbourPadsBoxed` (#109, wishlist #14).
+- **route_diff_pair**: `usbCJumper` joins each B-row USB-C data pin to its A-row partner.
+  Adjacent pins get a direct track. Otherwise the jumper drops through a via straight out of
+  the B pad, crosses on the other layer, and comes back up in front of the A pin. When the
+  outer side is taken, it uses the inner side. It never wraps round another pin (#109).
+- `route_board`:
+  - finishTopK drops global attempts whose copper or metrics duplicate a better attempt, and
+    says so in `notes`. A warning is given when every attempt returned the same result
+    (MCP_ISSUES #80).
+  - Window stages keep each window's Freerouting log under
+    `<workDir>/candidates/<c>/windows/` and save a state after every kept window.
+  - finishBudget and job_cancel end a stage at the next window boundary, and a stopped
+    candidate adopts its best window state (MCP_ISSUES #95).
+  - Windows one candidate reverted are skipped by the others.
+  - New optional `normalize` stage (MCP_ISSUES #131).
+- `complete_opens`:
+  - The per-window Freerouting time scales with the window's nets (`budgetPerNet`,
+    `minWindowBudget`). Each window reports before / after / kept in the job progress
+    (MCP_ISSUES #81).
+  - The A* polish stops a net after one "no route", and only polishes the window's open nets
+    (`polishScope`; Router speed plan #10).
+  - A reverted window is retried wider, with `unlockRadius` for the polish, instead of being
+    replayed. `skipWindowsFile` shares reverted windows between runs (MCP_ISSUES #93).
+  - New options `windowLogDir`, `stateDir` / `statePrefix` and `stopFile` (MCP_ISSUES #95).
+  - Window nets are normalized before the keep measure (`normalize`; MCP_ISSUES #131).
+  - The local patch options `stallSeconds` and `planeNetsInAutoroute` are now in the tool
+    schema (MCP_ISSUES #93 / #94).
+- `complete_opens` / `resolve_boxed_pins` pass `unlockRadius` to route_connection when the
+  build's route_connection offers it.
+- `route_board` and `complete_opens` run a neck-down preflight: they warn about a net class
+  whose width + 2 x clearance exceeds the pitch of the pins it lands on, with the
+  `set_neck_down` call that would fix it (MCP_ISSUES #84).
+- `power_corridors` / `power_finish` (`pathsOnly`, default true; `escapeReachMm`) and
+  `widen_tracks` (`pathsOnly`, `paths`, `pathsFile`, `escapeReachMm`) follow the power paths
+  only and do not grow into bare-pin escape corridors (`offPath`, `escapeLimited` in the
+  reply; MCP_ISSUES #97, MCP_WISHLIST Router speed plan #12).
+- `merge_routes` checks the merged copper for clashes first (`onClash`: skip (default) /
+  refuse / report; reply `clashes`). `restore_region` therefore skips clashing nets
+  (MCP_ISSUES #88).
+- **`sync_schematic_to_board` `refreshFootprints: true | [refs]` (MCP_ISSUES #79).** Alias of
+  `refreshFromLibrary`. It compares each board footprint with its library footprint. Only footprints
+  that differ are replaced (a pad drill 0.2 -> 0.3 under the same library ID), keeping position,
+  side, rotation, lock, fields, nets, symbol link and UUID. `footprints_refreshed[].changes` says
+  what changed, for example `drill 0.2 -> 0.3 on 4 pads (1, 2, 3, 4)`.
+  `footprints_refresh_unchanged_count` counts the footprints that already match.
+- **`sync_schematic_to_board` orphans (MCP_ISSUES #82).** An orphan is a footprint that still
+  carries a symbol link while its reference and symbol are gone from the whole schematic (JP201
+  replaced by SW203). Orphans are listed in `orphans` and deleted by default. Default deletion is
+  skipped for locked footprints, while the board is open in KiCad, and when more than half of the
+  linked footprints look orphaned. `deleteOrphans: false` only reports them, `true` also deletes
+  locked ones, and a list deletes only those. Board-only items (mounting holes, fiducials, logos)
+  are never orphans. Orphan pads no longer show up as `unmatched_pads`.
+- **`sync_schematic_to_board` copies pin names and types to the pads (MCP_ISSUES #126).** It sets
+  `pinfunction`/`pintype` from kicad-cli's netlist, as KiCad's Update PCB does (`copyPinNames`,
+  default true).
+- **`sync_schematic_to_board` reply (TOKEN_AUDIT).** A `summary` holds only the non-zero
+  counters, and the message lists only non-zero counts. The new keys (`orphans`,
+  `pad_pin_names_set`, `footprints_refresh_unchanged_count`) appear only when non-zero. Existing
+  keys are unchanged.
+- **`import_lcsc_footprint` (wishlist #21/#27, MCP_ISSUES #135).**
+  - An existing footprint is no longer a failure. Without `overwrite` the file is left alone and the
+    new import is compared with it (`written: false`, `existing`).
+  - `compareTo: <Lib:Name | .kicad_mod>` compares the import with a given footprint.
+  - Without `compareTo`, the import is compared with an obvious KiCad stock equivalent with the same
+    pad count (`stockComparison`; `compareStock: false` turns this off). The equivalent is found by
+    package family (R0603, SOT-23, SOIC-8, ...) or by a stock footprint named after the part number.
+  - `courtyard: 'body'` writes a courtyard polygon around the body outline, the pad rows and the
+    tabs, plus the margin. For the EC11 this is 194 mm² instead of a 265 mm² rectangle.
+    `courtyard: 'keep'` (the default) keeps the rectangle and says when the body courtyard would be
+    much smaller.
+- `jlc_bom_report` / `fab_package` `liveStock:true`: stock, price and library type from JLC's
+  live parts search (polite, cached 1 h, offline-safe). Every stock verdict names its source and
+  date; a catalog older than 3 days is never reported as a plain "0 short" (MCP_ISSUES #136,
+  wishlist #22).
+- Fee report: every extended line gets a priced fee-free swap (delta per unit and total, net
+  saving after the fee) matched on package, value and class, or a reason there is none; extended
+  parts used 1-4 times per board are listed as hand-solder candidates (MCP_ISSUES #136,
+  wishlist #22).
+- `fab_package` blocks when Edge.Cuts holds several closed outlines that nothing joins
+  (`options.allowSeparateOutlines` makes it a warning), and when the board is a panel whose
+  sources changed since `panelize`, with a part-field / copper-per-net diff (MCP_ISSUES #132,
+  #139).
+- `fab_package` saves and reuses `handSolder`, `excludeFromAssembly`, `boards` and
+  `offBoardItems` with the other options in `<board>.kicad_mcp.json`, and says which saved
+  options it reused; each run is recorded under `jlcLastPackage` (wishlist #25, #28).
+- `panelize`: seams from the facing outline edges (a tab or notch past a board's main edge no
+  longer misplaces the seam), `ignoreNets` removes those nets' vias/tracks under the chosen
+  tabs, `split` / `splitOnly` turn one design file with several outlines into boards, and the
+  sources (sha256 + part/copper signature) and recipe are recorded under `panel` in
+  `<panel>.kicad_mcp.json` (MCP_ISSUES #133, #139).
+- Seven LCSC parts checked in JLC's preview added to the built-in rotation table (C7519
+  SOT-23-6 -90, C130451, C471871, C140577, C128396, C473398 -90, C506251 QFN-48 0)
+  (MCP_ISSUES #137).
 
 - `complete_opens`: a window that was tried and reverted is retried wider in a later round (the
   corridor 40 % wider and the box 1 mm further out per retry, reported as `widened`) instead of
@@ -772,7 +1011,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   `discard_or_reload` / `save_board`. One `stat`
   per call; the file is hashed only when its mtime or size moved, a content-identical touch is
   absorbed, and a reported change is not hashed again.
-
 - **A worker whose SWIG state is corrupted is restarted automatically** (MCP_ISSUES #45). After
   every command the worker probes the board and the objects it hands back (net list, a
   footprint and its pads, a track) and the reply text (a bare `SwigPyObject` named in an
@@ -864,7 +1102,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   several orientations that pair the pads differently refuse the import with the proposed mapping
   (`unmappedPads`, `pinsWithoutPad`, `stockCandidates`); `padMap` sets any pad explicitly.
   Replaces the hand-written `fix_lcsc_footprints.py` rename table.
-
 - `fab_package`: the JLC BOM has one row per LCSC number (designators joined; parts without an LCSC
   number keep the value/footprint grouping). A number split over several rows ("100nF" vs
   "100nF50V", two footprint variants) showed up on JLC with quantity 0 and was not placed; such
@@ -900,7 +1137,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   waiver to the profile file (YAML edited as text, comments kept; JSON rewritten).
 - `import_lcsc_footprint` accepts a list (`lcsc: ["C1", "C2", ...]`) and imports the parts one
   after another with the rate-limit pacing, reporting each part (`imported`, `failed`, `results`).
-
 - **Async jobs announce their end in a file (`notifyFile`).** The only way to learn that an
   async job had finished was to call `job_status` again and again; each call waited at most
   20 s, so a 20-minute route cost about 60 tool calls. Every tool with `async` (the long
@@ -925,7 +1161,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   call; a long call running inline sends elapsed-seconds heartbeats until it answers or is
   deferred. Best-effort; progress for an `async: true` call is reported through `job_status`
   (the starting request has already been answered).
-
 - `place_supporting_parts`: `pin` anchors the parts to that IC pin (a listed part on a shared rail
   that support inference ties to no IC is anchored too); `respectCurrentOwner` (default true) and
   `ownerRadiusMm`; replies carry `pinName` per placed part, `pinRoles` (board / schematic / none)
@@ -938,7 +1173,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
 - Pads read by the placement tools carry the schematic pin type and name (`pinType` / `pinName`
   from the pads of a synced board, else from the symbols of the board's sibling `.kicad_sch`
   hierarchy; `useSchematic: false` turns the schematic read off).
-
 - `cleanup_dangling` replaces vias connected on one layer only (DRC `via_dangling`: the tracks
   enter and leave on the same layer, no pad, no same-net zone) with a direct track joint
   (`replaceCornerVias`, default true: nothing changes electrically, the via only cost a hole).
@@ -955,7 +1189,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   `crossingNetsBySpeed` and `splitCrossingsBySpeed` (fastest first).
 - `run_drc` and `project_status` warn when items share a UUID (`duplicateUuids`).
 - `delete_trace {position}` takes `tolerance` (mm to the copper edge, default 0.5) and `layer`.
-
 - **`route_connection` accepts `from` alone (MCP_ISSUES #19).** `from` without `to` used to
   answer "Invalid request". It now routes to the nearest copper of the same net that is not on
   the start's own connectivity island: another pad, a track (sampled every 0.5 mm), a via, or a
@@ -984,7 +1217,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   disables): the fan-in/fan-out legs may narrow within `withinMm` of their pads. A pair on
   0.4 mm-pitch pins (0.25 mm pads) that failed with every leg at full width now routes; the reply
   reports `neckDown {width, withinMm, nets}`.
-
 - Code Mode is the default tool layout (`KICAD_MCP_LAYOUT=code`): the client
   sees `kicad_search`, `kicad_execute`, the job tools, `get_board_2d_view`,
   `get_schematic_view`, `check_kicad_ui` and the toolbox controls; every other
@@ -993,7 +1225,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   before. Outside write mode the layout falls back to classic.
 - `npm run build` writes `python/schemas/tool_categories.json` (the registry's
   categories) for `kicad_search`.
-
 - **Fast Freerouting build, installed and kept up to date automatically.** The recommended build
   (`config/freerouting.json`: Freerouting 2.6.1-fast.1 from
   github.com/ZachMckennedyFWig/freerouting) is installed to `~/.kicad-mcp/freerouting.jar` by the
@@ -1026,7 +1257,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   work in orchestrated/async mode too; `stopWhenUnroutedStallsFor: N` stops routing after N passes
   without improvement; net classes with a `neckDown` width (project `.kicad_mcp.json`) pass the
   narrowest one to Freerouting (`neck_width_um`) so fine-pitch pins are reached instead of skipped.
-
 - `route_connection` replies are lean by default (success, net, from/to, length, segments, vias,
   layers, warnings): the path, per-attempt stats and the options echo only with `detail: "full"`
   (68% of the reply text in the BC_Player session was echo).
@@ -1066,7 +1296,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   all-or-nothing write (port of BC_Player `tools/display_bus.py`).
 - Project settings: `netTags` (`{"<net or class>": ["switching", "keepShort"]}`) read support
   (`utils/mcp_project_settings.net_tags`).
-
 - **`unroute` rips up by region, by DRC result and around boxed-in pads, not only by net.**
   `region` (box or polygon, `regionMode` inside/touch, `layers`), `fromDrc` (violation
   types, or `true` for every copper type: saves the board and runs DRC, or reads
@@ -1079,7 +1308,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   returns. A prefix that matches more than one track or via is refused, never guessed.
 - **`fanout_to_planes` takes `exclude: {refs, regions}`** so a re-run leaves parts and
   areas (an antenna keep-out) alone.
-
 - **`.kicad_pro` guard around every command**: the project file is snapshotted before each tool call;
   if the call changed it, the old version goes to `.mcp-backups/` (rotating, 30 kept), and net
   classes, net-class patterns/assignments, board rules, text variables and sheet lists that the call
@@ -1097,7 +1325,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   library ID (MCP_ISSUES Part 4 #1, #2, #11).
 - `create_netclass`: edits the **Default** class, replies with counts only (no per-net echo), and
   takes `neckDown: {width, clearance, withinMm, footprints?}` (MCP_ISSUES Part 4 #6).
-
 - **`run_drc`: a per-type, per-net, per-region summary (the BC_Player
   `drc_sum.py` as tool options).** The default `detail: "summary"` reply now
   carries `byType` (count, severity, message and the first items of each
@@ -1151,7 +1378,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
 - **`list_tool_categories` is compact** (one `name (count): description` line
   per category, unindented: 6.7 KB to 2.7 KB); `detail: "full"` keeps the old
   objects.
-
 - **`autoroute` runs best-of-N attempts in parallel (`parallelAttempts`).**
   Freerouting routes on a single thread (its log says "autorouter pass is
   single-threaded"; only its optimizer has a thread pool), so `attempts: N`
@@ -1176,7 +1402,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   instead of all but one of the logical processors. A single attempt now
   passes `-mt N --router.optimizer.max_threads=N` (N = logical processors
   minus 1) unless `routerSettings` names a thread count.
-
 - **Freerouting no longer opens console windows through Oracle's Java
   launcher.** The Oracle installer puts
   `Common Files\Oracle\Java\javapath\java.exe` on PATH: not Java but a small
@@ -1189,7 +1414,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   installer recorded in the registry (`HKLM\SOFTWARE\JavaSoft\JDK`, current
   version first) without running it, and use the launcher only when no JDK is
   recorded.
-
 - **No console windows on Windows.** Under an MCP client every command-line
   program the server started got its own console window, which flashed up and
   took the focus: the Python worker, `kicad-cli` for DRC and exports, Java for
@@ -1236,134 +1460,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
     in 11 ms and finished in 8 s on a single `job_status` wait. With a 3 s
     threshold, a plain 15 s DRC was deferred and its result arrived through
     `job_status`.
-
-- **Batch labelling tools point to `autoplace_schematic_fields`.** Labels that
-  `batch_add_and_connect` and `batch_connect` put on pins can cover the
-  Reference/Value text placed earlier; both descriptions now say to run
-  `autoplace_schematic_fields` afterwards.
-
-- **`autoroute` passes the board's KiCad rules to Freerouting: `kicadRules`.**
-  A DSN carries only net-class clearances; the board's `.kicad_dru` (custom
-  rules such as isolation between voltage domains) and the `.kicad_pro`'s
-  minimum track width were lost, so the KiCad DRC rejected copper Freerouting
-  thought was legal. Freerouting master after 2.5.0 reads both files given in
-  `-de` (freerouting #1121, #1130). `autoroute` now stages copies beside the
-  DSN and passes them (default on; `kicadRules: false` leaves them out). The
-  reply's `kicad_rules` lists the files `applied`, `ignored` (2.2.0 to 2.5.0
-  log them as unknown and route on) and `unconfirmed` (2.0.x and 2.1.0 skip
-  them without a word, so the log does not mention them), and the rules
-  Freerouting could only approximate. A failed run, single or best-of-N,
-  names the files and how to leave them out, and each failed attempt carries
-  `rules_log`: the first log line naming a rule file. An explicit
-  `routerSettings: {"neck_width_um": ...}` overrides the `.kicad_pro`
-  minimum track width.
-
-- **`autoroute` passes Freerouting settings: `routerSettings`.** An object of
-  setting name to value, by the names in Freerouting's `docs/settings.md` under
-  `router`. Each is passed as `--router.<name>=<value>`; a list is joined with
-  commas. This reaches what the router already offers and `autoroute` had no
-  parameter for, e.g. `autorouter.priority_net_classes` (classes routed first
-  and not ripped by other nets), `autorouter.plane_as_priority` (one via per
-  plane pad into its plane) and `autorouter.ignore_net_classes`; the first two
-  are on Freerouting master only (merged 2026-11-07), not in a v2 release. Keys
-  must be plain setting names; `max_passes` and `job_timeout` are refused in
-  favour of `maxPasses` and `jobTimeout`, and with `attempts` above 1 the thread
-  count (`max_threads`, `autorouter.max_threads`, `optimizer.max_threads`) is
-  refused, since best-of-N runs single-threaded. Freerouting does not refuse a setting
-  it cannot apply (a typo, or one the installed jar lacks): it logs a warning
-  and keeps routing. The result lists the options passed as `router_settings`
-  and the ones Freerouting reported it could not apply as
-  `router_settings_rejected`.
-
-- **`autoroute` keeps what Freerouting routed when time runs out.** Freerouting
-  writes its session file only when it ends, so a run that reached `timeout`
-  was killed and returned nothing, however much it had routed. `autoroute` now
-  passes `--router.job_timeout`, by default `timeout` minus a tenth of it (at
-  least 60 s, at most 120 s; Freerouting waits up to 30 s for the router to stop), and none
-  when `timeout` is under 120 s: the router stops by itself, writes the partial
-  result, and it is imported as usual. The result reports
-  `job_timeout_seconds` and `time_budget_reached`. New parameter `jobTimeout`
-  sets the budget in seconds; `0` passes none. Needs Freerouting 2.4 or later:
-  older versions stop at the budget but write no session file.
-
-- **`add_copper_keepout` creates a copper-fill rule area through live KiCad IPC.**
-  It requires the board to be open in KiCad with the IPC API enabled, keeps
-  zone fills out while allowing tracks, vias, pads, and footprints, and refills
-  the zones after creation. Save the board afterwards with `save_project`.
-- **`sync_schematic_to_board` can replace changed footprints and delete
-  removed ones** (`replaceFootprints`, `deleteUnusedFootprints`), KiCad F8's
-  two opt-in options. Until now a footprint whose library ID changed in the
-  schematic was only reported, and a part deleted from the schematic stayed
-  on the board, so revising an existing board meant finishing the job by
-  hand.
-  - `replaceFootprints` loads the new footprint and keeps the old one's
-    reference, value, fields, symbol link, position, rotation, side and
-    lock, and the board's text layout: each field keeps its position, size,
-    layer and visibility, as KiCad's F8 does (replacing 53 parts on a real
-    board without this reset every reference to the library spot and put
-    every MPN on the silkscreen: 199 silk violations). The new pads get
-    their nets in the same sync.
-  - `deleteUnusedFootprints` removes footprints with no symbol. Board-only
-    footprints (mounting holes, logos) are kept, as KiCad keeps them, and so
-    are locked ones, which are reported.
-  - Footprints are matched to symbols by symbol path (UUID) before
-    reference, as KiCad does: after a re-annotation (R203 renamed to R299,
-    same symbol) the footprint is renamed in place and listed in
-    `footprints_renamed`, instead of being reported missing and, with
-    `deleteUnusedFootprints`, deleted. A footprint whose symbol path is a
-    schematic symbol's is never deleted, nor one whose symbol UUID matches a
-    symbol with no footprint at its own path. The UUID alone is not enough:
-    every instance of a reused sheet shares it, so a deleted instance's
-    footprints are deleted, not kept as the live instance's parts.
-  - Both options are refused while the board is open in KiCad (session
-    pinned to IPC), except under `dryRun`: the tool writes the board file
-    underneath the GUI, and KiCad's next save would overwrite the swaps and
-    deletions.
-  - Both work with `dryRun`, and the reply lists `footprints_replaced` and
-    `footprints_deleted`.
-
-- **`sync_schematic_to_board` can preview (`dryRun: true`).** The sync
-  overwrites board values and fields with the schematic's and moves pads to
-  the schematic's nets, as KiCad's F8 does. On a board edited after its last
-  sync that discards data, and until now the list of changes came back only
-  after they were saved. With `dryRun` the same list comes back and nothing
-  is written (the board file is byte-identical afterwards). The auto-save
-  that follows every board-mutating command is skipped for a preview: it
-  used to write the loaded board, unsaved edits and all, and leave a
-  backup, under a reply that said nothing was saved. A preview of a loaded
-  board that has no file name is refused (save it first, or pass
-  `boardPath`) instead of running the sync on it in memory.
-  - New in every reply: `pads_changed`, only the pads whose net actually
-    changes (for example `U6/1: 'Net-(U6-A)' -> 'unconnected-(U6-NC-Pad1)'`),
-    plus `pads_changed_count` and `dryRun`. `pads_assigned` still
-    counts every matched pad, so an up-to-date board reports many assigned
-    and 0 changed.
-  - On a real 107-part board, the preview showed 39 value changes, 107
-    field updates and one pad that the sync would disconnect from a routed
-    net. The pad came from a symbol that defines pin 1 differently in two
-    units.
-
-- **`find_wires_crossing_symbols`** (#522) — the reply now also lists symbol pins
-  that lie on the middle of a wire without being connected to it, under
-  `pinsOnWireInterior` with `pinsOnWireInteriorCount`. KiCad joins a pin to a
-  wire only where the wire ends or where a junction sits on the pin, so a wire
-  drawn through a pin leaves it unconnected while the drawing suggests
-  otherwise. A label or no-connect flag on the pin does not connect it to the
-  wire and is still reported. Power pins are included. `collisions` and `count`
-  keep their meaning.
-
-- **Schematic rectangles: `list_schematic_rectangles` and
-  `set_schematic_rectangle`** (#525). A titled box around a group of parts is
-  a `(rectangle ...)` on the sheet, and until now the only way to add, move or
-  resize one was editing the file by hand. `list_schematic_rectangles` returns
-  each rectangle's uuid, corners, stroke and fill, and skips the rectangles
-  inside symbol bodies. `set_schematic_rectangle` creates one when no `uuid` is
-  given and returns its uuid, changes only the given fields of an existing one,
-  and with `delete: true` removes it. An unknown uuid is an error that lists the
-  rectangles on the sheet. Edits rewrite only the changed fields, so the rest of
-  the file, including a uuid KiCad left unquoted, keeps its bytes. The corner
-  radius that KiCad 10 can write is read and kept but never written, because
-  KiCad 9 cannot load it. The list tool stays available in read-only mode.
 - **`assert_connectivity`** checks design intent against the netlist that
   `kicad-cli` exports: `{ref: {pin: net}}` in, only mismatches, single-pin nets
   and unexpected no-connects out. Net names match with or without the
@@ -1506,52 +1602,55 @@ All notable changes to the KiCAD MCP Server project are documented here.
 
 ### Bug Fixes
 
-- **`save_board` over IPC no longer lets the stale SWIG copy overwrite the
-  saved file (#598).** After a plain (not Save As) IPC save, `save_board`
-  recorded the new file's signature without reloading the server's own SWIG
-  copy of the board, which still held the pre-IPC state. The overwrite guard
-  then passed, and the next SWIG-path mutation's auto-save wrote that stale
-  copy over the file KiCad had just saved, dropping the IPC edits. The SWIG
-  copy is now reloaded from the saved file before the signature is recorded,
-  as Save As already did; if it cannot be reloaded it is cleared and the
-  reply carries a warning. `save_project` and `ipc_save_board` did not reset
-  the signature after an IPC save and are unchanged.
-
-- **`route_pad_to_pad` and `get_component_pads` use the live KiCad board in
-  realtime mode (#597).** Neither was IPC-capable, so with IPC live they read
-  the server's own SWIG copy of the board: `get_component_pads` returned pad
-  positions from before a `move_component`, and `route_pad_to_pad` drew its
-  track from those positions on that copy only, where KiCad never showed it,
-  while replying `success: true`. Both now read the pads from the live board
-  over IPC, and `route_pad_to_pad` adds its tracks and via through the IPC
-  `route_trace` and `add_via` handlers, with the same parameters and reply
-  fields as before. A cross-layer route whose via or either track KiCad does
-  not add is now an error that names the missing part (the SWIG version
-  ignored the via result). Without a `width` the IPC route uses `route_trace`'s
-  IPC default of 0.25 mm, not the board's current track width. Over IPC a
-  pad's `netCode` is `null` when KiCad does not send one (KiCad 10 deprecates
-  net codes in its API). With no board open in KiCad, `get_component_pads`
-  answers from the board file, as `get_component_properties` does.
-
-- **`export_gerber` reads the `includeDrillFiles` its JSON-RPC schema
-  declares** (#407). The handler read only `generateDrillFiles`, so a
-  JSON-RPC client could not turn the drill files off. `generateDrillFiles`
-  still wins when both are sent.
-
-- **macOS: KiCad is found when installed as `/Applications/KiCad.app`** (#543).
-  Every lookup hard-coded the DMG layout (`/Applications/KiCad/KiCad.app`),
-  so dragging the app straight into `/Applications` broke `kicad-cli`
-  discovery and hid the stock footprint and symbol libraries. A new
-  `macos_kicad_apps()` helper in `utils/kicad_roots.py` returns the installed
-  bundles — the one holding the running interpreter first, then the DMG
-  layout, `/Applications/KiCad.app` and the `~/Applications` variants — and
-  all the call sites use it. Table URIs pointing into a moved bundle are
-  re-rooted onto the installed one, so the global stock tables keep working
-  after the app moves.
+- The exact clearance check accepts a gap exactly on the rule (KiCad's DRC epsilon) and prints
+  five decimals: "gap 0.15 < 0.15 mm" rejections are gone (MCP_ISSUES #110).
+- `route_nets` congestion on the refined half-step grid samples the coarse congestion map
+  instead of ignoring other nets' new routes, and the route footprint margin is 0.3 x grid +
+  5 um (MCP_ISSUES #121).
+- **`via.GetWidth()` without a layer no longer wedges the worker (MCP_ISSUES #112)**: the
+  worker disables wx assertions (the invisible modal assert dialog was the hang) and
+  `PCB_VIA.GetWidth()` without a layer returns the top-layer width; the program's reply says
+  to pass a layer.
+- **Reloads inside a program (MCP_ISSUES #113)**: `reload_board`, `discard_or_reload` and
+  re-opening the same board drop the program's unsaved edits instead of saving them first,
+  clear `mutated` and rebind `board`. A program also starts with every operation on the loaded
+  board, and reloads a board whose file changed on disk while memory had no unsaved edits.
+- **`save: false` is honoured (MCP_ISSUES #114, #123, #107)**: an operation that writes the
+  board file inside a `save: false` program gets the file put back (`boardFileRestored`);
+  operation replies say `saved: false` with `savePending` while the save is deferred; a dry run
+  that rips up and restores no longer counts as a board edit.
+- **`remove_items` is loud about skipped items (MCP_ISSUES #87, #111, #129)**: `skipped` with
+  `locked`, `wrongKind` and `notFound` counts and reasons, `success: false` when nothing was
+  removed, and a program warning.
+- **`restart_worker` refusals are loud (MCP_ISSUES #122)**: the message starts with
+  `NOT RESTARTED:`, the reply has `notRestarted: true` and the unsaved edits, and the next
+  reply of any tool repeats it for 30 minutes.
+- **Rule changes reach the clearance checks (MCP_ISSUES #120)**: after `create_netclass`,
+  `set_board_rules`, `set_neck_down` and the other rule tools the net-class caches are cleared
+  and resynchronised; KiCad's DRC engine keeps the old rules until a reload, so own-clearance
+  lookups use only local overrides and the project files from then on.
+- **Real opens past the 499 cap (MCP_ISSUES #104)**: when kicad-cli stops at 499 unconnected
+  items, `realOpens` falls back to the board's connectivity count with `capped: true`, and
+  `run_drc` reports `unconnectedCapped` and `boardUnconnected`.
+- `move_components`: a move with only `x` (or only `y`) now moves the part along that axis, and `dx`/`dy` add to a given `x`/`y`. A move with nothing to change is an error instead of a silent no-op. (MCP_ISSUES #96)
+- `check_courtyard_overlaps`, `move_components(dryRun)` and the real move no longer disagree about rotated parts: bounding boxes are no longer used. (MCP_ISSUES #91, #134)
+- `place_power_stage` no longer leaves 0.1 mm courtyard overlaps.
+- `cleanup_dangling`:
+  - Removes stale fan-out chains (`staleFanout.chains`).
+  - Rolls back a net whose connectivity gets worse (`netsSkipped`).
+  - `dryRun` always succeeds.
+  - An unsaved result is reported as `saved: false` / `saveDeferred: true` (MCP_ISSUES #127,
+    #106, #123).
+- `power_corridors`: the cut around escape pins is widened by the escape reach. Before this
+  fix, corridors still covered the escapes (MCP_ISSUES #103 review).
+- `search_jlcpcb_parts` / `get_jlcpcb_part` fall back to the jlcparts cache when the server's
+  parts database is empty (C114409 and C9006 were "not found" because the database was empty
+  and the cache keys LCSC numbers as integers), and a database download whose swap is blocked
+  by another server process copies into the live database instead of leaving it empty
+  (MCP_ISSUES #130).
 
 - Schematic field angles that are not a multiple of 90 degrees are rejected (fields are only drawn
   horizontal or vertical) instead of being stored; the reply is the full JSON object.
-
 - **Orchestrated `autoroute` with `forbidRegionsForNets` raised a NameError** while sorting the
   regions into hard and soft keepouts (it read an undefined `entry`); it now reads the region's
   own nets.
@@ -1696,7 +1795,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
 - `fab_option` in `utils/via_in_pad.py` is one function for both callers: the via-in-pad audit
   and `fab_package` pass the counts and hits, `fix_via_in_pad` passes the number of vias left in
   pads; the reply always carries the POFV option, the cost note by layer count and a short note.
-
 - **`board.Remove()` in a `kicad_execute` program no longer breaks the worker for the rest of
   the session** (MCP_ISSUES #45). While a program runs, `Remove` detaches the item with its
   ownership left in KiCad (KiCad's own `Remove` hands it to Python, which frees it); re-adding
@@ -1753,7 +1851,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   `model: written | computed | none | failed`. A footprint `import_lcsc_footprint` wrote whose pads
   were renumbered (MP/SH, stacked pads, symbol pins) no longer fails the number match: it is
   matched by position (`match.method: "position"`).
-
 - **Every rectangle parameter takes both spellings (MCP_ISSUES #34).** `run_drc {region}`,
   `unroute`, `cleanup_dangling`, `place_supporting_parts {zone}` and the other region tools took
   `{x1, y1, x2, y2}`, while `query_region`, `net_report` regions and `get_board_2d_view` took
@@ -1761,7 +1858,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   them now accept either (`utils/rect_params.py`, `src/tools/rect-schema.ts`): the spelling is
   told apart by `x2`/`y2` versus `x0`/`y0`, corners may come in any order, and a mix of the two
   is refused with both spellings named instead of being guessed.
-
 - `import_lcsc_footprint` rate limit: after 6 requests in a minute further requests now wait for a
   free slot (up to `maxWaitSeconds`, default 65 s: one window) instead of failing with "retry in
   44 s"; in a loop of 20 parts 19 used to fail. The MCP timeout of `import_lcsc_footprint` and
@@ -1776,7 +1872,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   DNP refs are marked DNP (and refs excluded from the BOM are noted) instead of being dropped, and
   listed refs that are not in the design are warned about. The hand-solder file has a `Note`
   column.
-
 - **`kicad_execute {save:false}` followed by `autoroute` (or DRC, an export) ran on the stale
   file (MCP_ISSUES #36, #5n).** The program's rip-up stayed in memory, the job read the saved
   board, and only a warning said so afterwards. Commands that read the board file from disk
@@ -1790,7 +1885,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   parameters and pass them to the worker even when their handler builds its own parameters.
   A `save:false` program that saved explicitly and changed nothing afterwards no longer leaves
   the board marked unsaved.
-
 - `place_supporting_parts` anchored a decap to the wrong pin when a strap shared the rail: U803
   (TCA9555) got pin 21 (A0, tied to +3V3_UI) instead of pin 24 (VCC). Decaps now go to the IC's
   supply pins on the net (`power_in`, else supply-like pin names; every pin on the net only when
@@ -1810,7 +1904,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   joined into one Edge.Cuts contour no longer needs `seam`; its tabs count as edge, and the
   panel's own mouse-bite footprints (MB*, MouseBite footprints, BOM-excluded rows of small NPTH
   holes) are no longer courtyard obstacles that blocked every existing tab span (MCP_ISSUES #37).
-
 - `escape_audit` reported pins as boxed although the pad touched a filled same-net zone on its
   own layer; a pad whose edge meets the fill (thermal spokes, a pour edge across the pad) now
   counts as connected, not only one whose centre lies in the fill.
@@ -1822,7 +1915,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   kicad-cli: `boardPath` (or `projectPath`) now names the file, with no board in memory.
 - `run_drc` placed `starved_thermal` (and other zone/pad violations) at the zone's first
   corner, often (0, 0); they are now placed at the pad.
-
 - **`route_connection` ignored hole clearance (MCP_ISSUES #20).** Paths kept the copper
   clearance but ran tracks 0.07-0.2 mm from other nets' via drills, while DRC requires
   `min_hole_clearance` (0.25 mm). The A* grid and the exact check now treat every via and plated
@@ -1840,12 +1932,10 @@ All notable changes to the KiCAD MCP Server project are documented here.
   `alreadyConnected`, or `nothingToRoute` (a single pad, no pads, or connected only through
   locked copper, with a hint to pass `includeLocked`), plus `netsByStatus` naming every net per
   status.
-
 - The A* path straightening no longer cuts back through cells the search avoided because of a
   soft cost (it only treated hard obstacles as blocked).
 - `route_connection` no longer reports "the start side is boxed in" for a whole-board search
   (the window border is never reachable there).
-
 - **`fanout_to_planes` put the stubs of B.Cu pads on F.Cu.** `PAD.GetLayer()` reports F.Cu
   for the pads of a flipped footprint on KiCad 10; the pad's layer is now read with
   `IsOnLayer`.
@@ -1853,14 +1943,12 @@ All notable changes to the KiCAD MCP Server project are documented here.
   not list footprint zones, so `fanout_to_planes` (and the new `drop_plane_vias`) placed
   vias inside a module's own keep-out, such as the BT antenna keep-out of an RF module.
   Footprint rule areas are now included.
-
 - `sync_schematic_to_board` with `deleteUnusedFootprints: true` no longer deletes board-only
   footprints (board-only or exclude-from-BOM attribute, no symbol link, or no pad with a net:
   mounting holes, fiducials, logos); they are listed in `footprints_kept_board_only`. A list of
   references deletes exactly those (MCP_ISSUES Part 4 #10: 23 mounting holes were deleted).
 - `add_drc_rule` measurement no longer reports a valid rule as rejected by KiCad when its condition
   matches more than ~200 items (the probe's assertions crowded the canary out of kicad-cli's report).
-
 - **`tidy_silkscreen` honours `limit` on every list.** It listed 130 hidden
   references even with `limit: 3`; `hidden` and `unresolved` are now cut to
   `limit` (default 10, was 50 for moves only) with `hiddenCount` /
@@ -1868,11 +1956,695 @@ All notable changes to the KiCAD MCP Server project are documented here.
 - **`query_region` default limit 30 (was 60).** A truncated table adds `byNet`
   counts of everything in the window, so the omitted rows are still accounted
   for.
+- **`edit_component` is auto-saved like other board edits.** It was missing
+  from `_BOARD_MUTATING_COMMANDS`, so a footprint swap or value change
+  reported success but reached the board file
+  only on an explicit `save_project`, unlike `place_component` or
+  `delete_component`.
+- **`group_components`: a footprint moved out of an unnamed group is named
+  by its uuid** (from upstream #407). This fork already had its own
+  `group_components` (it extends an existing group of the same name and moves
+  footprints out of another group), so upstream's narrower implementation was
+  not taken; only its uuid labelling for unnamed groups, including KiCad 10's
+  `EDA_GROUP`, was folded into `movedFromOtherGroup`.
+- **`replace_component` treats a blank or whitespace-only `newFootprint` or
+  `newValue` as absent** (from upstream). Upstream turned `replace_component`
+  into an alias of `edit_component`; this fork keeps its own command, which
+  also keeps pad nets, custom fields, side and schematic link, so only the
+  blank-field handling was taken.
+- **Symbols were taken from an older KiCad install.** KiCad 10's global
+  `sym-lib-table` is a single `Table` row; the loader did not follow it and
+  fell back to a KiCad 8 table. Sheets got KiCad 8 symbols, with different pin
+  positions (TPS22917 QOD on the CT row, a shorter solder jumper), renamed
+  pins (USB-C `SH` became `S1`), `lib_symbol_mismatch` on every symbol, and
+  "not found" for symbols new in KiCad 10 (RP2350B, TPS22810DBV). The loader
+  now reads the newest global table and follows nested tables.
+- **Embedded symbols are copied verbatim** from the library, and pin
+  positions are computed from that text.
+- **`extends` chains of any depth are flattened** the way KiCad does on save.
+  Two-level chains (APS6404L-3SQRx-SN, THVD1450D) used to embed flat, without
+  unit sub-symbols, and broke every later call on the sheet.
+- **A failed placement leaves the sheet byte-identical.** Failed placements
+  used to write orphan instances.
+- **`batch_add_and_connect` reports why each component failed.**
+- **KiCad files are read as UTF-8 on Windows**, including inside kicad-skip.
+  Non-ASCII library text no longer raises `UnicodeDecodeError`.
+- **Schematic writes are atomic** (temp file and `os.replace`) and keep the
+  file's line endings.
+- **A command timeout no longer kills the Python worker mid-write.** The
+  worker finishes, its late reply is discarded, and only a worker still busy
+  after the grace period is restarted. A timeout used to leave a
+  `.kicad_sch` at 0 bytes.
+- **`batch_connect(replace=true)` removes global and hierarchical labels**,
+  not just local ones, and the old auto-drawn wire to another pin's label.
+- **`relabel_net` no longer renames unrelated local labels** with the same
+  name on other sheets.
+- **Deleting a component removes the wires left dangling** on its pins
+  (`deleteAttachedWires`), trimming back to the nearest junction.
+- **The PWR_FLAG warning only names nets that need one**: a `power_in` pin and
+  no `power_out` pin anywhere in the hierarchy.
+- **Auto-wiring never draws diagonal wires.** It uses a straight or Z-shaped
+  route, or places a label, and moves labels off reference/value text on
+  two-pin parts.
+- **Tools no longer refuse to save their own board writes.**
+  `sync_schematic_to_board`, `refill_zones`, `import_svg_logo`, `autoroute`,
+  `import_ses`, `set_board_origin` and `hierarchical_place` refresh the
+  in-memory board and its file hash after writing the `.kicad_pcb`.
+- **`create_netclass` takes wildcard `patterns`** besides `nets`, refuses a
+  via whose drill is not smaller than its diameter, and reports which board
+  nets each name or pattern matched, warning with the hierarchical name
+  (`+5V` -> `/Power/+5V`) when one matches nothing. `nets` are written as
+  upstream writes them (literal patterns plus assignments).
+- **`export_dsn` falls back to the saved board** when the in-memory export
+  fails, and reports a reason. The rule-area outlines KiCad's exporter drops
+  are appended on either path, and by the orchestrated autoroute's worker.
+- **`download_jlcpcb_database` no longer fails with `WinError 32`.** The new
+  database is built in a temp file and swapped in with retries. If another
+  process holds the file, the new database is parked and installed on the
+  next open, and the error names the holder.
+- **`export_bom` leaves out footprints marked "Exclude from bill of
+  materials".** Mounting holes, logos, test points and other footprints with
+  that attribute were listed in every format, while KiCad's own BOM leaves them
+  out. They are now skipped before grouping, and the reply's
+  `excludedFromBom` lists their references. On the KiCad 10 demo boards the
+  BOM now matches `kicad-cli sch export bom`.
+- **`export_bom` writes a grouped row's references as text.** With
+  `groupByValue` (the default), the CSV, XML and HTML files held Python list
+  syntax such as `['C2', 'C3']`, which a spreadsheet or a fab-house BOM upload
+  reads as one designator. They now read `C2, C3`. HTML cells are escaped, so a
+  value such as `<1R` no longer breaks the table. JSON keeps `references` as a
+  list.
+- **`set_design_rules` keeps the default track width and via size after a
+  save.** They were written only to the editor's custom track and via size,
+  which KiCad never saves, so a reopened board was back to its old defaults.
+  They now also go to the Default net class, both in the open board and in
+  the `.kicad_pro`, which is what a reopen in KiCad, kicad-cli or a new server
+  process reads. If either half can't be applied, the reply says so in a new
+  `warnings` list.
+- **Board tools refuse layers the board doesn't have.** `add_copper_pour`,
+  `route_trace`, `route_arc_trace`, `route_differential_pair`, `add_board_text`
+  and `set_active_layer` accepted any layer name KiCad knows, so on a
+  two-layer board a pour, track or text on `In1.Cu` reported success and was
+  saved on a layer the board doesn't have. They now refuse a layer that isn't
+  enabled on the board, user layers such as `User.1` included, with an error
+  that says so.
+- **`add_mounting_hole` keeps holes out of the BOM and position files.** Its
+  holes were listed as parts in pick-and-place files and BOMs. They now carry
+  the same "exclude from BOM" and "exclude from position files" attributes
+  as every footprint in KiCad's `MountingHole` library.
+- **`check_courtyard_overlaps`: virtual rotations turned the wrong way.** A
+  `[x, y, rot]` placement rotated the courtyard clockwise on screen, but KiCad
+  turns footprints counter-clockwise, so a courtyard that is not centred on its
+  anchor (a connector with pin 1 at the origin, a fuse clip, an axial part)
+  was checked on the wrong side of the anchor: real overlaps were missed and
+  false ones reported. The comment claimed the direction did not matter.
+- **`create_netclass` / `assign_net_to_class`: bare names find root-sheet
+  nets.** A local label on the root sheet (the `batch_connect` default) gives
+  the board net `/NAME`, so `nets: ["GND"]` assigned nothing ("nets not on the
+  board"). A name that is not on the board now resolves to `/NAME` when that
+  exists; the result lists the board names, each once even when both `GND`
+  and `/GND` were passed.
+- **`autoroute`: tracks along the board edge kept the copper-to-edge
+  clearance.** The exported DSN grew hole keepouts by the board's
+  copper-to-edge clearance but left the outer boundary as is, so Freerouting
+  routed tracks within the track clearance of the outline and DRC reported
+  `copper_edge_clearance`. A convex outline (rectangle, rounded rectangle) is
+  now inset by the difference; a concave one (an L-shaped board), or one with
+  a pad inside that band (card-edge fingers, castellated holes), is left to
+  the DRC as before.
+- **`add_gnd_stitching_vias`: vias next to pad corners and in rounded board
+  corners.** Pads were modelled as a circle of half their longer side, which
+  leaves the corners of a rectangular pad outside it, so vias were placed
+  0.1 mm from them. They now use half the diagonal. The edge guard used only
+  the outline's bounding box, so a via could land inside a rounded corner;
+  candidates are now also checked against the real Edge.Cuts outline.
+  `edgeMargin` is now the gap from the via's copper to the edge (it was
+  measured to the via centre), so both checks use the same distance and the
+  outer grid row is kept on a real outline.
+- **`batch_connect`: PWR_FLAG warning on flagged rails and on signals.** The
+  warning matched flags only against labels of the current batch, so a rail
+  flagged in an earlier batch (or through a stub wire) was reported again by
+  every later batch. A flag now counts wherever it sits on the sheet, joined
+  by wires end to end or through a T-junction. Rails are recognised by name
+  shape (`+12V`, `+3V3_A`, `+5VA`, `GND_ISO`, `VDD_IO`, `VIN`) instead of a
+  substring test that also caught `LED_PWR` or `VIN_SENSE`; a rail name
+  followed by a signal word (`GND_SENSE`, `VCC_EN`, `+5V_PG`) is a signal.
+- **`batch_add_components`: placed power symbols showed their `#PWRnn`.** Field
+  auto-placement moved Reference/Value with `visible=True`, which removed the
+  library's `(hide yes)`; every power symbol's reference appeared on the
+  sheet (79 on one board). Moving a field now keeps its visibility, and power
+  symbols keep the library's field layout.
+- **`add_gnd_stitching_vias`: vias renamed to +12V / +3V3 on a 4-layer board.**
+  A via with no track takes the net of the zone fill it sits in when KiCad
+  rebuilds connectivity, unless it is a "free" via. Placed into the existing
+  fill of an inner power plane, a GND stitching via became a +12V via on the
+  next save (81 of 199 on one board). Stitching vias are now free, as KiCad's
+  own via stitching makes them.
+- **`add_gnd_stitching_vias`: vias inside keep-outs.** Rule areas that forbid
+  vias (antenna or module keep-outs) were ignored, and DRC reported "items not
+  allowed". Candidates inside such an area are skipped, including the rule
+  areas that come with a footprint (such as `RF_Module:ESP-12E`'s antenna
+  keep-out).
+- **`move_component` accepts the flat `x`/`y` its schema declares.** The tool
+  schema sends `x` and `y` at the top level, but the handler only read a
+  nested `position`, so every move made that way was refused, and a `position`
+  without a `unit` failed with `KeyError: 'unit'`. Both forms now work, with
+  `unit` defaulting to millimetres. With KiCad running, a move that gave no
+  position no longer lands the part at (0, 0) and reports success: it is
+  refused.
+- **`export_bom` writes CSV and HTML for a board with nothing to list.** A board
+  whose footprints are all excluded from the BOM, or that has none, failed with
+  "list index out of range". The file is now written with the same column
+  headers a non-empty export has.
+- **`export_pdf` reports a plot that produced nothing.** Asking only for layers
+  that don't exist returned success with an empty PDF. It now fails with "No
+  layer was plotted", and a failed plot step is reported instead of ignored.
+  An output name such as `board.PDF` is no longer turned into `board_PDF.pdf`.
+- **`run_drc` fails when the text report can't be written.** The report step's
+  result was ignored, so a `reportPath` that couldn't be written still came
+  back as success with no report. It now fails with the reason, and the
+  report's folder is created if it doesn't exist.
+- **`connect_to_net` connects a sub-sheet pin to a global net.** It always
+  placed a local label, so a pin on a sub-sheet connected to a net that the
+  project names with a global label ended up alone on a sheet-local net (for
+  example `/RP2040/in2`), and KiCad's ERC reported `same_local_global_label`.
+  When any schematic in the project folder already has a global label of that
+  name, it now places a global label. The reply's new `label_type` field says
+  which kind was used.
+- **`rotate_component`'s JSON-RPC description says the angle is absolute.** It
+  said the rotation was added to the current one, while both backends set the
+  angle outright: a part at 90° with `angle: 45` ends at 45°, not 135°.
+- **`add_board_text` and `place_component` accept the flat `x`/`y` their
+  JSON-RPC schemas declare.** Both handlers only read a nested `position`, so a
+  call with `x` and `y` was refused. `place_component` also reads the
+  `footprint` parameter, and over IPC `componentId` is now the footprint to
+  load, as the tool schema says, instead of being used as the reference. The
+  IPC `add_board_text` refuses an unknown unit instead of reading it as mm.
+- **A `boundingBox` in mil is read as mil.** `query_zones` read any unit other
+  than mm as inch, and the IPC `query_traces` read mil as mm, so the box was
+  1000 or 39.37 times too large.
+- **`set_active_layer` works over IPC and explains itself on SWIG.** The SWIG
+  board has no active layer, so the call always failed with an attribute
+  error. It is now sent to the PCB editor over IPC, and without the editor it
+  says that the board has to be open in KiCad with the IPC API enabled.
+- **The IPC `add_mounting_hole` reads `position: {x, y, unit}`.** It ignored
+  the position's unit and its nested form.
+- **Routing between pads finds the pads.** Pad-based route points called
+  `FindPadByName`, which KiCad's footprints don't have, so they always failed.
+  A missing component or pad is now named in the error.
+- **kipy loads on Linux systems with their own Python packages installed.**
+  The server put `/usr/lib/python3/dist-packages` ahead of its own packages,
+  so on Ubuntu with `python3-zstandard` installed, kipy picked up the system's
+  copy and failed with "No module named 'zstandard.backend_c'", and the IPC
+  backend couldn't load. The system's shared package folders now come last;
+  pcbnew is still found there.
+- **`create_project` with a `template` works, and copies the design
+  rules.** It called `BOARD.SetLayerStack`, which pcbnew doesn't have, so
+  every call with a template failed. MCP clients also couldn't send `template`,
+  because the tool schema didn't declare it. The copper layers, layer names and
+  layer types are now copied from the template board. The design rules and net
+  classes are copied from the `.kicad_pro` next to it, where KiCad keeps them;
+  DRC exclusions and a `.kicad_dru` are not copied.
+- **Symbol search reads folder libraries.** `search_symbols`,
+  `list_library_symbols` and `get_symbol_info` found nothing in a library that
+  is a folder of `.kicad_sym` files (KiCad 10's unpacked `.kicad_symdir`
+  format), because the folder was opened as a file. Each file in the folder is
+  now read, and editing one is picked up on the next call.
+- **The IPC `modify_trace` can pick a trace by `position`.** With KiCad running,
+  only `traceUuid` was accepted, although the JSON-RPC schema also declares
+  `position`. It now takes the nearest track or via within 1 mm, the same as
+  the SWIG handler and `delete_trace`.
+- **The IPC `route_arc_trace` reads each point's unit and draws on the
+  requested layer.** With KiCad running, every point was read as mm, so a
+  point in mil landed 39.37 times too far out. A missing point became (0, 0)
+  and the call still reported success. Any layer other than F.Cu, B.Cu, In1.Cu
+  and In2.Cu was drawn on F.Cu. Points now use their own unit, a missing point
+  or an unknown unit is refused, and In3.Cu to In30.Cu are drawn where asked; a
+  non-copper or unknown layer is refused.
+- **`place_component` and `move_component` work on boards with renamed copper
+  layers.** Both decided the side by comparing names with "F.Cu" and "B.Cu",
+  but a board can rename them (KiCad's `pic_programmer` demo uses `top_layer`
+  and `bottom_layer`). Placing on `bottom_layer` marked the footprint as back
+  but left its pads and silkscreen on the front. Moving a part to `F.Cu` on such
+  a board flipped it to the back, and moving it to `B.Cu` twice flipped it
+  twice. The side is now resolved by layer ID, so either name works. A layer
+  other than the front or back copper is refused, and a refused move leaves
+  the part where it was.
+- **The JLCPCB catalog import reads a table whose name contains `]`.** When
+  choosing which table of a downloaded catalog to import, the name went into
+  the query inside `[...]` without escaping. A table with `]` in its name failed
+  to count and was skipped, and a crafted name could change which table was
+  chosen, though it could not write to the catalog or run a second statement.
+  Table names are now quoted and escaped.
+- **`batch_move_components` works on boards with renamed copper layers.** It
+  had the bug `move_component` had before: it decided the side by comparing
+  layer names with "F.Cu" and "B.Cu". On KiCad's `pic_programmer` demo, which
+  names them `top_layer` and `bottom_layer`, a batch move of a front part to
+  `F.Cu` flipped it to the back, and moving a part to `B.Cu` twice flipped it
+  twice. Any other layer, including the board's own names, was silently
+  ignored. The side is now resolved by layer ID, so either name works. A layer
+  other than the front or back copper refuses the whole batch, `dryRun`
+  included, before anything moves. When a batch fails after a part was flipped,
+  the rollback now restores its rotation too; before, it came back mirrored (30
+  degrees became 150).
+- **The IPC `route_trace` reads each point's unit and draws on the requested
+  layer.** With KiCad running, every point was read as mm, and a missing point
+  or coordinate became 0 while the trace was still drawn. Any layer other than
+  F.Cu, B.Cu, In1.Cu and In2.Cu was drawn on F.Cu. Points now use their own
+  unit, and a missing point or an unknown unit is refused. Any copper layer the
+  board has is drawn where asked, by KiCad's name or the board's own (KiCad
+  10.0.6+). A non-copper layer or one the board doesn't have is refused.
+- **The IPC `move_component` flips the part when `layer` names the other
+  side.** It ignored `layer` and still reported success. It now flips with
+  KiCad's flip command, as the SWIG handler does. That command needs KiCad
+  10.0.6 or later; on older versions the move is refused and the part stays
+  where it was. A layer other than the front or back copper is refused before
+  anything moves.
+- **The IPC `place_component` puts a part on the back when given the board's
+  own name for the back copper.** It compared the layer with "B.Cu", so
+  `bottom_layer` on KiCad's `pic_programmer` demo placed the part on the front.
+  A layer other than the front or back copper is now refused. The placeholder
+  footprint used when the library footprint can't be loaded also failed every
+  time; it now builds the kind of footprint a board holds.
+
+- **After `create_project` with a `template`, the template's design rules stay
+  in effect for the rest of the session.** Once the project was opened again,
+  `get_design_rules` returned KiCad's defaults (minimum clearance 0, minimum
+  via 0.5 mm) and the template's net classes were missing, although the
+  `.kicad_pro` on disk was correct. pcbnew keeps one project per path for the
+  whole process. `create_project` saved the board before writing the project
+  file, so that in-memory project was built from defaults. The project file is
+  now written first and the board is created from it. The files
+  `create_project` writes are unchanged (#655).
+
+### Tooling
+
+- **uv virtual environments on Linux and macOS.** `setup-linux.sh` and
+  `setup-macos.sh` take `--apply --use-uv`, like `setup-windows.ps1 -UseUv`.
+  It builds `.venv` from the Python that imports `pcbnew`, with
+  `--system-site-packages`, and runs `uv sync --no-dev`. If `pcbnew` is
+  outside that interpreter's site-packages, its directory is added through a
+  `.pth` file, which (unlike `PYTHONPATH`) keeps it behind the locked
+  packages. For a uv-managed `.venv` both scripts write an MCP entry without
+  `KICAD_PYTHON` or `PYTHONPATH` (the server finds `.venv` itself), suggest
+  `uv sync` instead of `pip` (uv venvs have no pip), and print the
+  `claude mcp add` command. The macOS script now also finds `.venv` (not only
+  `venv/`) and checks for PyMuPDF. The README describes doing the same by hand
+  on each platform, including why `--python` must be given explicitly.
+- **Every tool has a schema in the Python server's `tools/list`.** 149
+  commands had no entry in `python/schemas/tool_schemas.py` and were listed
+  with an empty input schema. `npm run schemas:python` now saves the TypeScript
+  server's own tool schemas to `python/schemas/generated_tool_schemas.json`,
+  and `tool_schemas.py` uses them for every tool it does not describe itself.
+  A test fails when that file's tool list differs from `src/tools/*.ts`.
+  Internal commands such as `_warmup` are no longer listed as tools.
+
+## [2.10.0] - 2026-12-02
+
+### New Tools
+
+- **KiCad 10 assembly variants: a `variants` toolbox.** No tool could work
+  with KiCad 10's named design variants. Five new tools:
+  - `list_variants` reads the variants named in the `.kicad_pro`;
+    `create_variant` registers one, optionally with a description.
+  - `get_component_variant` shows one reference's override in one variant;
+    `set_component_variant` sets its DNP status or field overrides for that
+    variant only, leaving the base component and other variants alone. A
+    `null` field value removes that override; `reset: true` removes the
+    reference's whole override.
+  - `export_variant_bom` has kicad-cli write a variant's BOM to CSV;
+    `excludeDnp` leaves out unfitted parts.
+  - Overrides belong to the placed instance. The tools edit saved files, so
+    close the schematic in KiCad before an edit and reopen it after; re-save
+    an older schematic in KiCad 10 first. The PCB is not touched (no
+    footprint swaps or per-variant fabrication files). The project-settings
+    guard keeps the variants stored in the `.kicad_pro`. `list_variants` and
+    `get_component_variant` are available in `readonly` mode, and
+    `export_variant_bom` in manufacturing mode. See
+    `docs/DESIGN_VARIANTS.md`.
+
+- **`set_schematic_paper`: sheet paper size.** New schematics were always A4
+  and no tool could change it, so a design that outgrew the sheet ran off the
+  page. Sets size (A5-A0, A-E, USLetter, USLegal, USLedger, any case) and
+  orientation on an existing sheet, rewriting only the root `(paper ...)`
+  token; an unknown size is an error that lists the valid ones and leaves the
+  file unchanged. `create_project` and `create_schematic` take the same
+  `paper` and `portrait` options, checked before any file is written. The
+  paper sizes now live in one table, so `check_schematic_legibility` frames
+  USLetter, USLegal and USLedger sheets at their own size instead of A4.
+
+- **`uninstall_gui_driver`: remove the deployed GUI-driver helper.** The
+  mirror of `install_gui_driver` — deletes
+  `<kicad-data>/<ver>/3rdparty/plugins/com_github_rossvonfange_kicad-gui-driver/`
+  for every KiCad version found where `install_gui_driver` deployed it, and
+  leaves other plugins alone (a copy installed through KiCad's plugin manager,
+  which has no `HELPER_VERSION` marker, is reported as skipped); a helper
+  already loaded in a running KiCad keeps running until restart (#412).
+
+- **`check_schematic_legibility`: what a reader trips over.** ERC and a
+  netlist prove a sheet is connected; they say nothing about whether a person
+  can read it. This boxes every symbol body, visible reference and value,
+  label and free text, and reports: text over text (a symbol's own fields
+  included); text across a drawn line of another symbol (its outline or a
+  pin stub) or in the middle of its outline; a symbol's own field across a
+  drawn line of its body (inside an IC's rectangle or beside a capacitor's
+  plates is fine, as KiCad's own `Device:R` places its value); bodies on top
+  of each other (their drawn lines cross, or one lies inside the other; pin
+  stubs left out, including a stub drawn as a line, as `power:GND` draws
+  it); a wire through a text (a label's own wire only touches its edge);
+  items on KiCad's default title block or outside the frame; and a field
+  stored upside down (at 180 degrees; KiCad draws free text upright at any
+  angle). A free text is boxed along its angle (a note at 90 degrees runs
+  bottom to top). Each problem comes with its box in sheet mm.
+  - Calibrated against renders of a released three-sheet design: text
+    advance 0.95 x size per character; a field's angle and justification are
+    in the symbol's frame and go through its rotation, then its mirror. On
+    that design it reports 16 problems and each was confirmed on the render
+    (a value printed over a label, values struck by body outlines, a riser
+    through a resistor value, a note over a diode);
+    `find_overlapping_elements` reports 0 on the same sheets, since it
+    compares positions, not the space text takes.
+  - Text is measured as KiCad draws it: escapes such as `{slash}` are decoded
+    and `~{...}` overbar, `^{...}` and `_{...}` markup is stripped first
+    (`VPP{slash}MCLR` is 8 characters wide, not 14).
+  - The text-size model (`schematic_text_metrics`) is now shared with
+    `suggest_schematic_declutter` and `autoplace_schematic_fields`, so the
+    three tools agree on how much room a label takes. **Their output
+    changes:** field boxes are about 60 % wider than those tools assumed
+    before, and label boxes taller, so they move fields and labels further
+    apart than they used to.
+  - Read-only; available in `readonly` mode.
+
+### New Features
+
+- **Batch labelling tools point to `autoplace_schematic_fields`.** Labels that
+  `batch_add_and_connect` and `batch_connect` put on pins can cover the
+  Reference/Value text placed earlier; both descriptions now say to run
+  `autoplace_schematic_fields` afterwards.
+
+- **`autoroute` passes the board's KiCad rules to Freerouting: `kicadRules`.**
+  A DSN carries only net-class clearances; the board's `.kicad_dru` (custom
+  rules such as isolation between voltage domains) and the `.kicad_pro`'s
+  minimum track width were lost, so the KiCad DRC rejected copper Freerouting
+  thought was legal. Freerouting master after 2.5.0 reads both files given in
+  `-de` (freerouting #1121, #1130). `autoroute` now stages copies beside the
+  DSN and passes them (default on; `kicadRules: false` leaves them out). The
+  reply's `kicad_rules` lists the files `applied`, `ignored` (2.2.0 to 2.5.0
+  log them as unknown and route on) and `unconfirmed` (2.0.x and 2.1.0 skip
+  them without a word, so the log does not mention them), and the rules
+  Freerouting could only approximate. A failed run, single or best-of-N,
+  names the files and how to leave them out, and each failed attempt carries
+  `rules_log`: the first log line naming a rule file. An explicit
+  `routerSettings: {"neck_width_um": ...}` overrides the `.kicad_pro`
+  minimum track width.
+
+- **`autoroute` passes Freerouting settings: `routerSettings`.** An object of
+  setting name to value, by the names in Freerouting's `docs/settings.md` under
+  `router`. Each is passed as `--router.<name>=<value>`; a list is joined with
+  commas. This reaches what the router already offers and `autoroute` had no
+  parameter for, e.g. `autorouter.priority_net_classes` (classes routed first
+  and not ripped by other nets), `autorouter.plane_as_priority` (one via per
+  plane pad into its plane) and `autorouter.ignore_net_classes`; the first two
+  are on Freerouting master only (merged 2026-11-07), not in a v2 release. Keys
+  must be plain setting names; `max_passes` and `job_timeout` are refused in
+  favour of `maxPasses` and `jobTimeout`, and with `attempts` above 1 the thread
+  count (`max_threads`, `autorouter.max_threads`, `optimizer.max_threads`) is
+  refused, since best-of-N runs single-threaded. Freerouting does not refuse a setting
+  it cannot apply (a typo, or one the installed jar lacks): it logs a warning
+  and keeps routing. The result lists the options passed as `router_settings`
+  and the ones Freerouting reported it could not apply as
+  `router_settings_rejected`.
+
+- **`autoroute` keeps what Freerouting routed when time runs out.** Freerouting
+  writes its session file only when it ends, so a run that reached `timeout`
+  was killed and returned nothing, however much it had routed. `autoroute` now
+  passes `--router.job_timeout`, by default `timeout` minus a tenth of it (at
+  least 60 s, at most 120 s; Freerouting waits up to 30 s for the router to stop), and none
+  when `timeout` is under 120 s: the router stops by itself, writes the partial
+  result, and it is imported as usual. The result reports
+  `job_timeout_seconds` and `time_budget_reached`. New parameter `jobTimeout`
+  sets the budget in seconds; `0` passes none. Needs Freerouting 2.4 or later:
+  older versions stop at the budget but write no session file.
+
+- **`add_copper_keepout` creates a copper-fill rule area through live KiCad IPC.**
+  It requires the board to be open in KiCad with the IPC API enabled, keeps
+  zone fills out while allowing tracks, vias, pads, and footprints, and refills
+  the zones after creation. Save the board afterwards with `save_project`.
+- **`sync_schematic_to_board` can replace changed footprints and delete
+  removed ones** (`replaceFootprints`, `deleteUnusedFootprints`), KiCad F8's
+  two opt-in options. Until now a footprint whose library ID changed in the
+  schematic was only reported, and a part deleted from the schematic stayed
+  on the board, so revising an existing board meant finishing the job by
+  hand.
+  - `replaceFootprints` loads the new footprint and keeps the old one's
+    reference, value, fields, symbol link, position, rotation, side and
+    lock, and the board's text layout: each field keeps its position, size,
+    layer and visibility, as KiCad's F8 does (replacing 53 parts on a real
+    board without this reset every reference to the library spot and put
+    every MPN on the silkscreen: 199 silk violations). The new pads get
+    their nets in the same sync.
+  - `deleteUnusedFootprints` removes footprints with no symbol. Board-only
+    footprints (mounting holes, logos) are kept, as KiCad keeps them, and so
+    are locked ones, which are reported.
+  - Footprints are matched to symbols by symbol path (UUID) before
+    reference, as KiCad does: after a re-annotation (R203 renamed to R299,
+    same symbol) the footprint is renamed in place and listed in
+    `footprints_renamed`, instead of being reported missing and, with
+    `deleteUnusedFootprints`, deleted. A footprint whose symbol path is a
+    schematic symbol's is never deleted, nor one whose symbol UUID matches a
+    symbol with no footprint at its own path. The UUID alone is not enough:
+    every instance of a reused sheet shares it, so a deleted instance's
+    footprints are deleted, not kept as the live instance's parts.
+  - Both options are refused while the board is open in KiCad (session
+    pinned to IPC), except under `dryRun`: the tool writes the board file
+    underneath the GUI, and KiCad's next save would overwrite the swaps and
+    deletions.
+  - Both work with `dryRun`, and the reply lists `footprints_replaced` and
+    `footprints_deleted`.
+
+- **`sync_schematic_to_board` can preview (`dryRun: true`).** The sync
+  overwrites board values and fields with the schematic's and moves pads to
+  the schematic's nets, as KiCad's F8 does. On a board edited after its last
+  sync that discards data, and until now the list of changes came back only
+  after they were saved. With `dryRun` the same list comes back and nothing
+  is written (the board file is byte-identical afterwards). The auto-save
+  that follows every board-mutating command is skipped for a preview: it
+  used to write the loaded board, unsaved edits and all, and leave a
+  backup, under a reply that said nothing was saved. A preview of a loaded
+  board that has no file name is refused (save it first, or pass
+  `boardPath`) instead of running the sync on it in memory.
+  - New in every reply: `pads_changed`, only the pads whose net actually
+    changes (for example `U6/1: 'Net-(U6-A)' -> 'unconnected-(U6-NC-Pad1)'`),
+    plus `pads_changed_count` and `dryRun`. `pads_assigned` still
+    counts every matched pad, so an up-to-date board reports many assigned
+    and 0 changed.
+  - On a real 107-part board, the preview showed 39 value changes, 107
+    field updates and one pad that the sync would disconnect from a routed
+    net. The pad came from a symbol that defines pin 1 differently in two
+    units.
+
+- **`find_wires_crossing_symbols`** (#522) — the reply now also lists symbol pins
+  that lie on the middle of a wire without being connected to it, under
+  `pinsOnWireInterior` with `pinsOnWireInteriorCount`. KiCad joins a pin to a
+  wire only where the wire ends or where a junction sits on the pin, so a wire
+  drawn through a pin leaves it unconnected while the drawing suggests
+  otherwise. A label or no-connect flag on the pin does not connect it to the
+  wire and is still reported. Power pins are included. `collisions` and `count`
+  keep their meaning.
+
+- **Schematic rectangles: `list_schematic_rectangles` and
+  `set_schematic_rectangle`** (#525). A titled box around a group of parts is
+  a `(rectangle ...)` on the sheet, and until now the only way to add, move or
+  resize one was editing the file by hand. `list_schematic_rectangles` returns
+  each rectangle's uuid, corners, stroke and fill, and skips the rectangles
+  inside symbol bodies. `set_schematic_rectangle` creates one when no `uuid` is
+  given and returns its uuid, changes only the given fields of an existing one,
+  and with `delete: true` removes it. An unknown uuid is an error that lists the
+  rectangles on the sheet. Edits rewrite only the changed fields, so the rest of
+  the file, including a uuid KiCad left unquoted, keeps its bytes. The corner
+  radius that KiCad 10 can write is read and kept but never written, because
+  KiCad 9 cannot load it. The list tool stays available in read-only mode.
+
+### Bug Fixes
+
+- **Through-hole pads list only the board's copper layers.** KiCad gives a
+  through-hole pad every copper layer it supports, so `get_pads`,
+  `get_net_pads` and `get_ratsnest` listed `In1.Cu` to `In30.Cu` for it even
+  on a two-layer board. Pad layers are now limited to the layers the board
+  has enabled, as `get_layer_list` and the exporters already did. SMD pads
+  are unchanged.
+
+- **`check_courtyard_overlaps` agrees with KiCad's DRC on touching
+  courtyards.** Courtyard boxes included the courtyard's line width
+  (0.05 mm in the stock libraries) on every side, while KiCad's DRC tests the
+  outline itself. Two courtyards 0.05 mm apart were reported as overlapping,
+  and real overlaps came out 0.1 mm too large. The boxes now follow the
+  outline, so stock footprints at the same gaps give the same answer as
+  `kicad-cli pcb drc`. `suggest_placement` uses the same boxes, so it packs
+  parts up to 0.05 mm per side closer. Courtyards that are not rectangles are
+  still compared as boxes.
+
+- **`find_wires_crossing_symbols` no longer reports a wire that leaves a pin
+  away from the body.** KiCad 10's `Device:LED` draws its emission arrows
+  past pin 1, so its bounding box reached beyond the pin and an LED wired
+  the usual way was reported as crossed, at any rotation or mirroring. A wire
+  that leaves a pin straight away from the symbol body is now treated as a
+  connection; a wire that runs through the body is still reported.
+
+- **`batch_connect` explains PWR_FLAG instead of recommending one (#523).**
+  For a power net with no `PWR_FLAG`, the warning told the caller to add one.
+  On a sheet where a rail is left undriven on purpose, that hides the "power
+  pin not driven" ERC finding the sheet is meant to keep. The warning, and the
+  `batch_connect` description, now say a `PWR_FLAG` belongs only where the
+  rail really comes from off the sheet (a connector or a battery), and that
+  tying a pin to an existing rail takes that rail's power symbol. This also
+  applies to `batch_add_and_connect`.
+
+- **The GUI-driver listener bounds its connections (#412).** A client that
+  connected and sent nothing held a listener thread for as long as KiCad ran,
+  and the number of connections had no limit. Each connection now closes
+  after 300 s idle, and at most 16 are open at once (one more gets
+  `too many simultaneous connections`); both are parameters of `start()`. A
+  rejected token is logged with the peer address only, never the token, and
+  the token file and socket are released when KiCad's Python exits. Normal
+  use by `kicad_gui_*` tools is unchanged.
+
+- **`dirty` is `null`, not `false`, for a live board that was never opened
+  with `open_project` (#606).** With the board open in KiCad and IPC
+  connected but no `open_project` call, the session is not pinned, so
+  `get_backend_state` and `is_dirty` skipped the "live IPC-owned board" case
+  and reported `dirty: false` ("No board is loaded") while KiCad held unsaved
+  edits made over IPC. An agent could read that as safe to close or reload.
+  The dirty check now uses the same "IPC owns the live board" test as the
+  board-command guard, so that state reports `dirty: null` with the existing
+  reason, as a pinned session does. `is_dirty` first connects to a KiCad
+  started after the server, as `get_backend_state` already did.
+
+- **Board commands with no IPC route no longer report success on a board
+  KiCad does not show (#606).** While IPC owned the live board, a board
+  command with no entry in `IPC_CAPABLE_COMMANDS` ran its SWIG handler on the
+  server's own copy of the board (or wrote the board file underneath KiCad)
+  and replied `success: true`, with nothing to say the editor never got the
+  change and KiCad's next save would overwrite it (#553 and #597 were two
+  such commands). IPC owns the live board when the session is pinned to IPC,
+  or when IPC is connected and KiCad has the board open without an
+  `open_project`; unless the session is pinned to SWIG, such a command first
+  connects to a KiCad started after the server, as IPC-capable commands do.
+  In that state such an **edit** is now refused before it runs, so neither
+  the server's copy nor the file changes and no auto-save runs; the reply
+  names the IPC-capable tool for the same job where there is one
+  (`move_component`, `place_component`, `route_trace`), and otherwise says to
+  save the board, close it in KiCad and call `open_project` to work on the
+  file. A preview (`dryRun`, or `suggest_placement` without `apply`) still
+  runs. Such a **read**, exports included, still answers, with a
+  `_backend_note` saying it reflects the board file (or the server's copy of
+  it), not the editor, and that `save_board` first includes the editor's
+  changes. Commands that do not work on the board (schematic, libraries,
+  parts catalogues, project open/save/close, the GUI driver) are unaffected,
+  and so is every command when KiCad is not running or the session is pinned
+  to SWIG. A test fails when a new command is not classified.
+  `sync_schematic_to_board` without `dryRun` is now refused as a whole in that
+  state, not only with `replaceFootprints` or `deleteUnusedFootprints`.
+
+- **`setup-windows-opencode.ps1` no longer stops on a Python check's stderr
+  (#600).** The script runs with `$ErrorActionPreference = 'Stop'`, and in
+  Windows PowerShell 5.1 `& python ... 2>&1` turns each stderr line into an
+  error record, so the first one ended setup with `NativeCommandError`. The
+  IPC connection test prints a traceback whenever KiCad is closed or its API
+  server is off, so setup stopped there instead of warning and carrying on.
+  The five Python checks (pcbnew, user site, dependencies, kipy, IPC) now run
+  through `Invoke-NativeCapture`, which makes the call with `Continue` and
+  returns the exit code and output as plain text.
+
+- **`suggest_placement` rotates parts the way KiCad does (#607).** The
+  optimizer predicted pad and courtyard positions after a rotation with a
+  y-up formula, while KiCad's board Y points down and a positive orientation
+  turns a part counter-clockwise on screen. 180 degrees came out right, but
+  90 and 270 were swapped: a part the optimizer meant to turn toward its
+  partner could be applied facing away, and the overlap check after a
+  quarter turn used a mirrored courtyard centre. Rotation now uses the same
+  sense as KiCad's `RotatePoint`, and the test stub's pad positions match it.
+
+- **IPC component, zone and selection lists return bare UUIDs (#599).**
+  Over IPC, `get_component_list` returned each footprint's `id` as protobuf
+  text (`value: "<uuid>"\n`), since `str()` of a KIID message prints the
+  message, so an agent could not match or pass the id on. The zone list and
+  the selection list did the same. All three now return `id.value`, as tracks
+  and vias have since #515.
+
+- **`save_board` over IPC no longer lets the stale SWIG copy overwrite the
+  saved file (#598).** After a plain (not Save As) IPC save, `save_board`
+  recorded the new file's signature without reloading the server's own SWIG
+  copy of the board, which still held the pre-IPC state. The overwrite guard
+  then passed, and the next SWIG-path mutation's auto-save wrote that stale
+  copy over the file KiCad had just saved, dropping the IPC edits. The SWIG
+  copy is now reloaded from the saved file before the signature is recorded,
+  as Save As already did; if it cannot be reloaded it is cleared and the
+  reply carries a warning. `save_project` and `ipc_save_board` did not reset
+  the signature after an IPC save and are unchanged.
+
+- **`route_pad_to_pad` and `get_component_pads` use the live KiCad board in
+  realtime mode (#597).** Neither was IPC-capable, so with IPC live they read
+  the server's own SWIG copy of the board: `get_component_pads` returned pad
+  positions from before a `move_component`, and `route_pad_to_pad` drew its
+  track from those positions on that copy only, where KiCad never showed it,
+  while replying `success: true`. Both now read the pads from the live board
+  over IPC, and `route_pad_to_pad` adds its tracks and via through the IPC
+  `route_trace` and `add_via` handlers, with the same parameters and reply
+  fields as before. A cross-layer route whose via or either track KiCad does
+  not add is now an error that names the missing part (the SWIG version
+  ignored the via result). Without a `width` the IPC route uses `route_trace`'s
+  IPC default of 0.25 mm, not the board's current track width. Over IPC a
+  pad's `netCode` is `null` when KiCad does not send one (KiCad 10 deprecates
+  net codes in its API). With no board open in KiCad, `get_component_pads`
+  answers from the board file, as `get_component_properties` does.
+
+- **Windows: no console window flashes when the server runs a console program**
+  (#577). The server is started by an MCP client with piped stdio, so neither
+  the Node process nor the Python worker owns a console, and Windows opened a
+  new, visible console window for every child process — most visibly
+  `kicad-cli` during `run_drc`, `run_erc` and the export tools. Python
+  subprocess calls now pass `CREATE_NO_WINDOW` through the new
+  `utils.subprocess_flags.windows_no_console_flags` helper (a no-op off
+  Windows, guarded by a source-scan test), and the Node `spawn`/`exec`/
+  `execSync` calls pass `windowsHide: true`.
+
+- **Destructive-label seed list is now read from its file, not duplicated in
+  code** (#412, item 7). `DESTRUCTIVE_SEED_LABELS` in `gui_driver.py`
+  duplicated `docs/gui_destructive_seed.txt` and the two could drift; the file
+  now lives at `python/resources/gui_destructive_seed.txt`, next to the code,
+  and the list is loaded from it at runtime, so the file is the single source.
+  A test fails if the runtime list and the file ever disagree. A missing or
+  unreadable file no longer stops the Python worker at startup: the error is
+  logged and `kicad_gui_tree` replies with a warning that destructive flagging
+  is unavailable. A UTF-8 BOM in the file is ignored.
+
+- **`export_gerber` reads the `includeDrillFiles` its JSON-RPC schema
+  declares** (#407). The handler read only `generateDrillFiles`, so a
+  JSON-RPC client could not turn the drill files off. `generateDrillFiles`
+  still wins when both are sent.
+
+- **macOS: KiCad is found when installed as `/Applications/KiCad.app`** (#543).
+  Every lookup hard-coded the DMG layout (`/Applications/KiCad/KiCad.app`),
+  so dragging the app straight into `/Applications` broke `kicad-cli`
+  discovery and hid the stock footprint and symbol libraries. A new
+  `macos_kicad_apps()` helper in `utils/kicad_roots.py` returns the installed
+  bundles — the one holding the running interpreter first, then the DMG
+  layout, `/Applications/KiCad.app` and the `~/Applications` variants — and
+  all the call sites use it. Table URIs pointing into a moved bundle are
+  re-rooted onto the installed one, so the global stock tables keep working
+  after the app moves.
 
 - **The test suite no longer runs against a KiCad you have open.** With KiCad
   running, the interface's runtime IPC switch connected to it and tests ran
   against the live session; two failed on macOS. `tests/conftest.py` now
   defaults `KICAD_BACKEND` to `swig`; tests that exercise IPC already patch it.
+
+- **`export_pdf` reads the `colorMode` its JSON-RPC schema declares**
+  (#407). The handler read only `blackAndWhite`, so a JSON-RPC client always
+  got a colour PDF. `colorMode: "black_white"` now plots black and white,
+  any value other than `color` or `black_white` is refused, and
+  `blackAndWhite` still wins when both are sent.
 
 - **`batch_add_components` and `batch_add_and_connect` resolve references like
   `add_schematic_component`.** After #570 the single tool numbered power
@@ -1988,10 +2760,13 @@ All notable changes to the KiCAD MCP Server project are documented here.
   stored angle `0` (and crashed on a missing `text_height` reference).
   `set_schematic_property_position` and `batch_set_schematic_property_positions`
   now interpret `angle` as a sheet-absolute drawn angle (`0` = horizontal,
-  `90` = vertical) and convert it into the symbol's local frame, preserve the
-  existing stored angle when `angle` is omitted (removing the Zod `.default(0)`
-  override too), and return `stored_angle`, `drawn_angle`, `effective_justify`,
-  `stored_justify`, `symbol_rotation`, and `symbol_mirror`.
+  `90` = vertical), reject values that are not multiples of 90° (fields are
+  only drawn horizontal or vertical), convert valid angles into the symbol's
+  local frame, preserve the existing stored angle when `angle` is omitted
+  (removing the Zod `.default(0)` override too), and return the full JSON
+  object with `stored_angle`, `drawn_angle`, `effective_justify`,
+  `stored_justify`, `symbol_rotation`, and `symbol_mirror` instead of a
+  single-line message.
   `autoplace_schematic_fields` now converts its horizontal target (`0°`) per
   symbol rotation so 90°/270° parts store `90` and render horizontally.
 
@@ -2055,7 +2830,10 @@ All notable changes to the KiCAD MCP Server project are documented here.
 
 - **Schematic text edits preserve line endings and are atomic.** Component,
   label, and wire edits now avoid truncated files after an interrupted write
-  and avoid rewriting LF schematics as CRLF on Windows.
+  and avoid rewriting LF schematics as CRLF on Windows. Finding the end of
+  the `lib_symbols` block now skips parentheses inside quoted strings, so a
+  property value containing `(` or `)` no longer cuts the block in the wrong
+  place.
 
 - **The Windows setup scripts no longer stop at "Detecting KiCAD Installation"**
   (#534). `setup-windows-opencode.ps1` runs under `Set-StrictMode`, and it read
@@ -2162,6 +2940,12 @@ All notable changes to the KiCAD MCP Server project are documented here.
   - `batch_move_components` and `batch_set_schematic_property_positions` also
     get the long timeout, so a very large sheet can't be cut off part-way.
 
+- **`run_drc` reads the `includeWarnings` its JSON-RPC schema declares**
+  (#407). It was never read, so warnings were always reported. With
+  `includeWarnings: false`, kicad-cli is run with `--severity-error`, so the
+  counts, the violations file and the text report hold errors only. The
+  default is unchanged.
+
 - **`list_library_footprints` reads the `filter` and `limit` its schema
   declares** (#407). Both were ignored, so a client asking for the first 10
   QFN footprints got the whole library. `filter` keeps names containing the
@@ -2179,10 +2963,15 @@ All notable changes to the KiCAD MCP Server project are documented here.
   board is `add_board_text`.
 
 - **`edit_component` is auto-saved like other board edits.** It was missing
-  from `_BOARD_MUTATING_COMMANDS`, so a footprint swap or value change
-  reported success but reached the board file
+  from `_BOARD_MUTATING_COMMANDS`, so a footprint swap or value change (also
+  through `replace_component`) reported success but reached the board file
   only on an explicit `save_project`, unlike `place_component` or
   `delete_component`.
+
+- **`add_board_text` applies its `style`** (#407). The schema offers
+  `normal` / `italic` / `bold` and the Node tool sends it, but neither the
+  SWIG nor the IPC handler read it, so every text came out regular. It now
+  sets bold or italic on both paths, and any other value is refused.
 
 - **`get_footprint_info` reads the library and footprint both schemas
   declare** (#407). The Node tool sends `library_name` and `footprint_name`,
@@ -2194,12 +2983,13 @@ All notable changes to the KiCAD MCP Server project are documented here.
   error, and a `Library:Footprint` name in another library than `library` is
   refused.
 
-- **`group_components`: a footprint moved out of an unnamed group is named
-  by its uuid** (from upstream #407). This fork already had its own
-  `group_components` (it extends an existing group of the same name and moves
-  footprints out of another group), so upstream's narrower implementation was
-  not taken; only its uuid labelling for unnamed groups, including KiCad 10's
-  `EDA_GROUP`, was folded into `movedFromOtherGroup`.
+- **`group_components` works: it creates a PCB group** (#407). The tool was
+  registered but no Python command answered it, so every call failed with
+  "unknown command". It now creates a `PCB_GROUP` named `groupName` holding
+  the given footprints, and the board is auto-saved like other board edits.
+  Nothing is created when a reference isn't found (the reply names it) or a
+  footprint is already in a group, since KiCad allows only one (an unnamed
+  group is named by its uuid).
 
 - **`search_footprints` reads `+`, `.`, `(` and other characters literally,
   like `list_library_footprints`.** It only turned `*` into a wildcard and
@@ -2215,11 +3005,13 @@ All notable changes to the KiCAD MCP Server project are documented here.
   for `*` and got the first 20 footprints, whatever it asked for. `pattern`
   still takes precedence, then `query`, then `search_term`.
 
-- **`replace_component` treats a blank or whitespace-only `newFootprint` or
-  `newValue` as absent** (from upstream). Upstream turned `replace_component`
-  into an alias of `edit_component`; this fork keeps its own command, which
-  also keeps pad nets, custom fields, side and schematic link, so only the
-  blank-field handling was taken.
+- **`replace_component` works: it is now an alias of `edit_component`**
+  (#407). The tool was registered but no Python command answered it, so every
+  call failed with "unknown command". It now sends `edit_component`: the
+  footprint is `newFootprint`, or `newComponentId` when that is in
+  `Library:Footprint` form, and `newValue` becomes the value. Any other
+  `newComponentId` without `newFootprint` is refused with a message instead
+  of being guessed at. A blank `newFootprint` or `newValue` counts as absent.
 
 - **`add_library_symbol_property` no longer breaks the schematic when it
   updates a property** (#379). The update matched the old property with a
@@ -2231,78 +3023,6 @@ All notable changes to the KiCAD MCP Server project are documented here.
   sets them, ignores same-named properties inside units, adds a new property
   before the symbol's units in every layout, and refuses to write when the
   edit would unbalance the file or leave the property outside the symbol.
-- **Symbols were taken from an older KiCad install.** KiCad 10's global
-  `sym-lib-table` is a single `Table` row; the loader did not follow it and
-  fell back to a KiCad 8 table. Sheets got KiCad 8 symbols, with different pin
-  positions (TPS22917 QOD on the CT row, a shorter solder jumper), renamed
-  pins (USB-C `SH` became `S1`), `lib_symbol_mismatch` on every symbol, and
-  "not found" for symbols new in KiCad 10 (RP2350B, TPS22810DBV). The loader
-  now reads the newest global table and follows nested tables.
-- **Embedded symbols are copied verbatim** from the library, and pin
-  positions are computed from that text.
-- **`extends` chains of any depth are flattened** the way KiCad does on save.
-  Two-level chains (APS6404L-3SQRx-SN, THVD1450D) used to embed flat, without
-  unit sub-symbols, and broke every later call on the sheet.
-- **A failed placement leaves the sheet byte-identical.** Failed placements
-  used to write orphan instances.
-- **`batch_add_and_connect` reports why each component failed.**
-- **KiCad files are read as UTF-8 on Windows**, including inside kicad-skip.
-  Non-ASCII library text no longer raises `UnicodeDecodeError`.
-- **Schematic writes are atomic** (temp file and `os.replace`) and keep the
-  file's line endings.
-- **A command timeout no longer kills the Python worker mid-write.** The
-  worker finishes, its late reply is discarded, and only a worker still busy
-  after the grace period is restarted. A timeout used to leave a
-  `.kicad_sch` at 0 bytes.
-- **`batch_connect(replace=true)` removes global and hierarchical labels**,
-  not just local ones, and the old auto-drawn wire to another pin's label.
-- **`relabel_net` no longer renames unrelated local labels** with the same
-  name on other sheets.
-- **Deleting a component removes the wires left dangling** on its pins
-  (`deleteAttachedWires`), trimming back to the nearest junction.
-- **The PWR_FLAG warning only names nets that need one**: a `power_in` pin and
-  no `power_out` pin anywhere in the hierarchy.
-- **Auto-wiring never draws diagonal wires.** It uses a straight or Z-shaped
-  route, or places a label, and moves labels off reference/value text on
-  two-pin parts.
-- **Tools no longer refuse to save their own board writes.**
-  `sync_schematic_to_board`, `refill_zones`, `import_svg_logo`, `autoroute`,
-  `import_ses`, `set_board_origin` and `hierarchical_place` refresh the
-  in-memory board and its file hash after writing the `.kicad_pcb`.
-- **`create_netclass` takes wildcard `patterns`** besides `nets`, refuses a
-  via whose drill is not smaller than its diameter, and reports which board
-  nets each name or pattern matched, warning with the hierarchical name
-  (`+5V` -> `/Power/+5V`) when one matches nothing. `nets` are written as
-  upstream writes them (literal patterns plus assignments).
-- **`export_dsn` falls back to the saved board** when the in-memory export
-  fails, and reports a reason. The rule-area outlines KiCad's exporter drops
-  are appended on either path, and by the orchestrated autoroute's worker.
-- **`download_jlcpcb_database` no longer fails with `WinError 32`.** The new
-  database is built in a temp file and swapped in with retries. If another
-  process holds the file, the new database is parked and installed on the
-  next open, and the error names the holder.
-
-### Tooling
-
-- **uv virtual environments on Linux and macOS.** `setup-linux.sh` and
-  `setup-macos.sh` take `--apply --use-uv`, like `setup-windows.ps1 -UseUv`.
-  It builds `.venv` from the Python that imports `pcbnew`, with
-  `--system-site-packages`, and runs `uv sync --no-dev`. If `pcbnew` is
-  outside that interpreter's site-packages, its directory is added through a
-  `.pth` file, which (unlike `PYTHONPATH`) keeps it behind the locked
-  packages. For a uv-managed `.venv` both scripts write an MCP entry without
-  `KICAD_PYTHON` or `PYTHONPATH` (the server finds `.venv` itself), suggest
-  `uv sync` instead of `pip` (uv venvs have no pip), and print the
-  `claude mcp add` command. The macOS script now also finds `.venv` (not only
-  `venv/`) and checks for PyMuPDF. The README describes doing the same by hand
-  on each platform, including why `--python` must be given explicitly.
-- **Every tool has a schema in the Python server's `tools/list`.** 149
-  commands had no entry in `python/schemas/tool_schemas.py` and were listed
-  with an empty input schema. `npm run schemas:python` now saves the TypeScript
-  server's own tool schemas to `python/schemas/generated_tool_schemas.json`,
-  and `tool_schemas.py` uses them for every tool it does not describe itself.
-  A test fails when that file's tool list differs from `src/tools/*.ts`.
-  Internal commands such as `_warmup` are no longer listed as tools.
 
 - **macOS: KiCad process detection no longer matches this server.** The server
   runs on KiCad's bundled Python inside `KiCad.app`, so `pgrep -f "KiCad|pcbnew"`

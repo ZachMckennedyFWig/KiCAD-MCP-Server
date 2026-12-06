@@ -42,7 +42,12 @@ export function registerComponentTools(server: McpServer, callKicadScript: Comma
       value: z.string().optional().describe("Optional component value (e.g., '10k')"),
       footprint: z.string().optional().describe("Optional specific footprint name"),
       rotation: z.number().optional().describe("Optional rotation in degrees"),
-      layer: z.string().optional().describe("Optional layer (e.g., 'F.Cu', 'B.SilkS')"),
+      layer: z
+        .string()
+        .optional()
+        .describe(
+          "Optional side: F.Cu (default) or B.Cu. The board's own names for these layers also work.",
+        ),
       boardPath: z
         .string()
         .optional()
@@ -98,7 +103,9 @@ export function registerComponentTools(server: McpServer, callKicadScript: Comma
       layer: z
         .string()
         .optional()
-        .describe("Optional target layer (e.g., 'F.Cu', 'B.Cu') - flips component if needed"),
+        .describe(
+          "Optional target side: F.Cu or B.Cu (the board's own names for these layers also work). Flips the component if needed.",
+        ),
     },
     async ({ reference, position, rotation, layer }) => {
       logger.debug(
@@ -142,7 +149,12 @@ export function registerComponentTools(server: McpServer, callKicadScript: Comma
               .optional(),
             rotation: z.number().optional(),
             rot: z.number().optional(),
-            layer: z.string().optional(),
+            layer: z
+              .string()
+              .optional()
+              .describe(
+                "Target side: F.Cu or B.Cu (the board's own names for these layers also work). Flips the component if needed.",
+              ),
           }),
         )
         .describe("Map of reference designator to placement spec"),
@@ -616,15 +628,23 @@ export function registerComponentTools(server: McpServer, callKicadScript: Comma
 
   server.tool(
     "check_placement_clearance",
-    "Classify placement conflicts as body overlap, courtyard overlap, keepout violation, silk/text overlap or pad clearance. Parts on opposite board sides are compared only through their through-hole pins (which go through the board): a THT pin under the other part's courtyard or pads is reported with throughHole: true.",
+    "Classify placement conflicts as body overlap (F.Fab/B.Fab body polygons; outlines says which outline each part used), courtyard overlap (exact courtyard polygons), keepout violation, silk/text overlap or pad clearance (exact pad copper per layer between different nets). Parts on opposite board sides are compared only through their through-hole pins (which go through the board): a THT pin under the other part's courtyard or pads is reported with throughHole: true.",
     {
-      refs: z.array(z.string()).optional().describe("Optional component reference filter"),
-      margin: z.number().optional().describe("Extra bbox margin in mm for mechanical checks"),
-      padClearance: z.number().optional().describe("Extra pad bbox clearance in mm"),
+      refs: z
+        .array(z.string())
+        .optional()
+        .describe("Report only conflicts involving these refs (every part stays an obstacle)"),
+      onlyAmong: z
+        .boolean()
+        .optional()
+        .describe("Compare the refs only with each other (the old refs filter)"),
+      margin: z.number().optional().describe("Extra margin in mm for mechanical checks"),
+      padClearance: z.number().optional().describe("Extra pad clearance in mm"),
     },
-    async ({ refs, margin, padClearance }) => {
+    async ({ refs, onlyAmong, margin, padClearance }) => {
       const result = await callKicadScript("check_placement_clearance", {
         refs,
+        onlyAmong,
         margin,
         padClearance,
       });
@@ -760,7 +780,7 @@ export function registerComponentTools(server: McpServer, callKicadScript: Comma
   // ------------------------------------------------------
   server.tool(
     "check_courtyard_overlaps",
-    "Detect courtyard overlaps between footprints and (optionally) flag courtyards that extend past the board outline. Accepts a `positions` dict of hypothetical placements so an AI can validate a proposed move_component / place_component before committing it. Courtyards are compared on the same board side only; a through-hole part's pins count on both sides (such an overlap carries throughHole: true). Returns overlap pairs with intersection extents (mm) and per-component boundary violations.",
+    "Detect courtyard overlaps between footprints (exact courtyard polygons of the board in memory, as KiCad's DRC sees them; touching is not an overlap) and (optionally) flag courtyards that extend past the board outline. Accepts a `positions` dict of hypothetical placements so an AI can validate a proposed move_component / place_component before committing it. Courtyards are compared on the same board side only; a through-hole part's pins count on both sides (such an overlap carries throughHole: true). Returns overlap pairs with intersection extents (mm) and per-component boundary violations.",
     {
       positions: z
         .record(z.string(), z.array(z.number()).min(2).max(3))
@@ -771,7 +791,13 @@ export function registerComponentTools(server: McpServer, callKicadScript: Comma
       refs: z
         .array(z.string())
         .optional()
-        .describe("Limit the check to these refs (default: every footprint on the board)."),
+        .describe(
+          "Report only overlaps involving these refs; every other footprint stays an obstacle (default: every footprint).",
+        ),
+      onlyAmong: z
+        .boolean()
+        .optional()
+        .describe("Compare the refs only with each other (the old refs behaviour)"),
       margin: z
         .number()
         .optional()

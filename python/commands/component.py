@@ -13,7 +13,7 @@ import pcbnew
 from commands.library import LibraryManager
 from commands.placement_optimizer import PlacementOptimizerCommands
 from utils.board_items import delete_board_item
-from utils.board_side import box_overlap, fp_side, through_pad_boxes
+from utils.board_side import fp_side, through_pad_boxes
 from utils.footprint_swap import (
     FootprintLoadError,
     footprint_lib_id,
@@ -47,6 +47,22 @@ def _query_box(bbox: Any) -> Tuple[Optional[Tuple[float, float, float, float]], 
 def _point_inside(x: float, y: float, box: Tuple[float, float, float, float]) -> bool:
     x1, y1, x2, y2 = box
     return x1 <= x <= x2 and y1 <= y <= y2
+
+
+def requested_position(params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The ``{x, y, unit}`` a move asks for, or None when it gives no position.
+
+    The zod schema sends ``position: {x, y, unit}``; the JSON-RPC schema in
+    ``tool_schemas.py`` declares flat ``x`` and ``y`` in millimetres. Accept
+    both, and default the unit to mm.
+    """
+    position = params.get("position")
+    if not isinstance(position, dict) or not position:
+        position = params
+    x, y = position.get("x"), position.get("y")
+    if x is None or y is None:
+        return None
+    return {"x": x, "y": y, "unit": position.get("unit", "mm")}
 
 
 def _pad_number_key(number: str) -> Tuple:
@@ -141,9 +157,11 @@ class ComponentCommands(PlacementOptimizerCommands):
                     "errorDetails": "Load or create a board first",
                 }
 
-            # Get parameters
-            component_id = params.get("componentId")
-            position = params.get("position")
+            # Get parameters. The JSON-RPC schema names the footprint to load
+            # "footprint" and gives flat x/y; the zod schema sends componentId
+            # and position.
+            component_id = params.get("componentId") or params.get("footprint")
+            position = requested_position(params)
             reference = params.get("reference")
             value = params.get("value")
             footprint = params.get("footprint")
@@ -154,7 +172,18 @@ class ComponentCommands(PlacementOptimizerCommands):
                 return {
                     "success": False,
                     "message": "Missing parameters",
-                    "errorDetails": "componentId and position are required",
+                    "errorDetails": "componentId (or footprint) and position (or x/y) are required",
+                }
+
+            # The board may have renamed its copper layers (e.g. "bottom_layer"),
+            # so resolve the side by layer ID: GetLayerID() accepts both the
+            # canonical and the board's own name.
+            layer_id = self.board.GetLayerID(layer)
+            if layer_id not in (pcbnew.F_Cu, pcbnew.B_Cu):
+                return {
+                    "success": False,
+                    "message": "Invalid layer",
+                    "errorDetails": f"A footprint can only be on F.Cu or B.Cu, not {layer}",
                 }
 
             # Find footprint using library manager
@@ -241,17 +270,12 @@ class ComponentCommands(PlacementOptimizerCommands):
             angle = pcbnew.EDA_ANGLE(rotation, pcbnew.DEGREES_T)
             module.SetOrientation(angle)
 
-            # Set layer for F.Cu (or non-B.Cu) before adding to board
-            if layer != "B.Cu":
-                layer_id = self.board.GetLayerID(layer)
-                if layer_id >= 0:
-                    module.SetLayer(layer_id)
-
             # Add to board first — Flip() requires board context in KiCAD 9
             self.board.Add(module)
 
-            # Flip to B.Cu after add (board context needed, otherwise hangs 30s)
-            if layer == "B.Cu":
+            # Flip to B.Cu after add (board context needed, otherwise hangs 30s).
+            # SetLayer() alone would leave the pads and graphics on the front.
+            if layer_id == pcbnew.B_Cu:
                 if not module.IsFlipped():
                     module.Flip(module.GetPosition(), False)
 
@@ -275,6 +299,20 @@ class ComponentCommands(PlacementOptimizerCommands):
                 "errorDetails": str(e),
             }
 
+    def _footprint_side(self, layer: str) -> Optional[bool]:
+        """Return True for the back, False for the front, None if a footprint can't go there.
+
+        The board may have renamed its copper layers (e.g. "top_layer"), so the
+        side is resolved by layer ID rather than by comparing names:
+        GetLayerID() accepts both the canonical and the board's own name.
+        """
+        layer_id = self.board.GetLayerID(layer)
+        if layer_id == pcbnew.B_Cu:
+            return True
+        if layer_id == pcbnew.F_Cu:
+            return False
+        return None
+
     def move_component(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Move an existing component to a new position"""
         try:
@@ -286,7 +324,7 @@ class ComponentCommands(PlacementOptimizerCommands):
                 }
 
             reference = params.get("reference")
-            position = params.get("position")
+            position = requested_position(params)
             rotation = params.get("rotation")
             layer = params.get("layer")
 
@@ -294,7 +332,7 @@ class ComponentCommands(PlacementOptimizerCommands):
                 return {
                     "success": False,
                     "message": "Missing parameters",
-                    "errorDetails": "reference and position are required",
+                    "errorDetails": "reference and position (or x and y in mm) are required",
                 }
 
             # Find the component
@@ -305,6 +343,16 @@ class ComponentCommands(PlacementOptimizerCommands):
                     "message": "Component not found",
                     "errorDetails": f"Could not find component: {reference}",
                 }
+
+            to_back = None
+            if layer:
+                to_back = self._footprint_side(layer)
+                if to_back is None:
+                    return {
+                        "success": False,
+                        "message": "Invalid layer",
+                        "errorDetails": f"A footprint can only be on F.Cu or B.Cu, not {layer}",
+                    }
 
             # Set new position
             # position.unit is optional and defaults to mm, as in every other tool (#62)
@@ -321,13 +369,9 @@ class ComponentCommands(PlacementOptimizerCommands):
                 angle = pcbnew.EDA_ANGLE(rotation, pcbnew.DEGREES_T)
                 module.SetOrientation(angle)
 
-            # Flip to target layer if specified
-            if layer:
-                current_layer = self.board.GetLayerName(module.GetLayer())
-                if layer == "B.Cu" and current_layer != "B.Cu":
-                    module.Flip(module.GetPosition(), False)
-                elif layer == "F.Cu" and current_layer != "F.Cu":
-                    module.Flip(module.GetPosition(), False)
+            # Flip to the target side if it isn't already there
+            if to_back is not None and module.IsFlipped() != to_back:
+                module.Flip(module.GetPosition(), False)
 
             return {
                 "success": True,
@@ -398,7 +442,19 @@ class ComponentCommands(PlacementOptimizerCommands):
                 y_nm = int(float(pos_spec["y"]) * scale)
                 rotation = spec.get("rotation", spec.get("rot"))
                 layer = spec.get("layer")
-                prepared.append((ref, module, x_nm, y_nm, rotation, layer, unit))
+                to_back = None
+                if layer:
+                    to_back = self._footprint_side(layer)
+                    if to_back is None:
+                        return {
+                            "success": False,
+                            "message": "Invalid layer",
+                            "errorDetails": (
+                                f"moves['{ref}']: a footprint can only be on F.Cu or B.Cu, "
+                                f"not {layer}"
+                            ),
+                        }
+                prepared.append((ref, module, x_nm, y_nm, rotation, to_back, unit))
 
             if missing:
                 return {
@@ -417,25 +473,24 @@ class ComponentCommands(PlacementOptimizerCommands):
 
             old_states = []
             try:
-                for _ref, module, _x, _y, _rot, _layer, _unit in prepared:
+                for _ref, module, _x, _y, _rot, _to_back, _unit in prepared:
                     old_states.append(
                         (
                             module,
                             module.GetPosition(),
                             module.GetOrientation(),
-                            module.GetLayer(),
+                            module.IsFlipped(),
                         )
                     )
 
                 moved = []
-                for ref, module, x_nm, y_nm, rotation, layer, unit in prepared:
+                for ref, module, x_nm, y_nm, rotation, to_back, unit in prepared:
                     module.SetPosition(pcbnew.VECTOR2I(x_nm, y_nm))
                     if rotation is not None:
                         module.SetOrientation(pcbnew.EDA_ANGLE(float(rotation), pcbnew.DEGREES_T))
-                    if layer:
-                        current_layer = self.board.GetLayerName(module.GetLayer())
-                        if layer in ("F.Cu", "B.Cu") and current_layer != layer:
-                            module.Flip(module.GetPosition(), False)
+                    # Flip to the target side if it isn't already there
+                    if to_back is not None and module.IsFlipped() != to_back:
+                        module.Flip(module.GetPosition(), False)
                     moved.append(
                         {
                             "reference": ref,
@@ -462,12 +517,12 @@ class ComponentCommands(PlacementOptimizerCommands):
                     "saved": save,
                 }
             except Exception:
-                for module, pos, orientation, layer_id in old_states:
+                for module, pos, orientation, was_flipped in old_states:
                     try:
+                        if module.IsFlipped() != was_flipped:
+                            module.Flip(module.GetPosition(), False)
                         module.SetPosition(pos)
                         module.SetOrientation(orientation)
-                        if module.GetLayer() != layer_id:
-                            module.Flip(module.GetPosition(), False)
                     except Exception:
                         logger.warning("Failed to roll back footprint state", exc_info=True)
                 raise
@@ -1486,41 +1541,108 @@ class ComponentCommands(PlacementOptimizerCommands):
 
         This is a fast placement pre-check; copper-rule DRC remains available
         through ``run_drc``. The result separates body, courtyard, keepout,
-        silkscreen/text and pad bbox conflicts so callers can decide whether a
+        silkscreen/text and pad conflicts so callers can decide whether a
         proposed placement is merely untidy or physically illegal.
+
+        Body, courtyard and pad conflicts use the exact polygons of
+        ``utils.part_geometry`` (MCP_ISSUES #124 / #134: bounding boxes reported
+        rotated parts and non-rectangular courtyards as overlaps): bodies are the
+        F.Fab / B.Fab outlines (each violation says which outline it used),
+        courtyards are compared per side with through-hole pins on both sides (#63),
+        pads per copper layer between different nets. Keepout, silkscreen and text
+        stay bounding-box checks (``basis: "bbox"``).
         """
         try:
-            geom_result = self.get_component_geometry({"refs": params.get("refs")})
+            from utils import part_geometry as pgm
+
+            ref_filter = params.get("refs")
+            geom_result = self.get_component_geometry({})
             if not geom_result.get("success"):
                 return geom_result
             geometries = geom_result.get("geometries", [])
             margin = float(params.get("margin", 0.0))
             pad_clearance = float(params.get("padClearance", params.get("pad_clearance", 0.0)))
+            want = set(ref_filter) if ref_filter else None
+            only_among = bool(params.get("onlyAmong"))
+            if want is not None and only_among:
+                geometries = [g for g in geometries if g["reference"] in want]
+            fps = {fp.GetReference(): fp for fp in self.board.GetFootprints()}
+            models = {}
+            for geo in geometries:
+                fp = fps.get(geo["reference"])
+                if fp is not None:
+                    models[geo["reference"]] = pgm.read_part(fp, pads=True, with_body=True)
             violations = []
-            checks = [
-                ("body_overlap", "body_bbox", "body_bbox", margin),
-                ("courtyard_overlap", "courtyard_bbox", "courtyard_bbox", margin),
+            bbox_checks = [
                 ("keepout_violation", "keepout_bbox", "body_bbox", margin),
                 ("silk_overlap", "silk_bbox", "silk_bbox", margin),
                 ("text_overlap", "text_bbox", "text_bbox", margin),
-                ("pad_clearance", "pads_bbox", "pads_bbox", pad_clearance),
             ]
             sides = self._geometry_sides(geometries)
+
+            def as_bbox(region: Any) -> Dict[str, Any]:
+                x0, y0, x1, y1 = region.bounds
+                return {
+                    "min_x": round(x0, 3),
+                    "min_y": round(y0, 3),
+                    "max_x": round(x1, 3),
+                    "max_y": round(y1, 3),
+                    "width": round(x1 - x0, 3),
+                    "height": round(y1 - y0, 3),
+                    "unit": "mm",
+                }
+
             for i in range(len(geometries)):
                 for j in range(i + 1, len(geometries)):
                     a = geometries[i]
                     b = geometries[j]
-                    sa, sb = sides.get(a["reference"]), sides.get(b["reference"])
-                    if sa and sb and sa[0] != sb[0]:
-                        # MCP_ISSUES #63: parts on opposite sides only meet through the
-                        # through-hole pins, which go through the board.
-                        violations += self._through_hole_hits(a, b, sa, sb, margin, pad_clearance)
+                    ra, rb = a["reference"], b["reference"]
+                    if want is not None and ra not in want and rb not in want:
                         continue
-                    for vtype, a_key, b_key, clearance in checks:
+                    ma, mb = models.get(ra), models.get(rb)
+                    sa, sb = sides.get(ra), sides.get(rb)
+                    same_side = not (sa and sb and sa[0] != sb[0])
+                    if ma is not None and mb is not None:
+                        if same_side:
+                            body_a, basis_a = ma.body_or_courtyard()
+                            body_b, basis_b = mb.body_or_courtyard()
+                            region = pgm.conflict(body_a, body_b, 2.0 * margin)
+                            if region is not None:
+                                violations.append(
+                                    {
+                                        "type": "body_overlap",
+                                        "a": ra,
+                                        "b": rb,
+                                        "bbox": as_bbox(region),
+                                        "areaMm2": round(region.area, 4),
+                                        "outlines": {ra: basis_a, rb: basis_b},
+                                    }
+                                )
+                        hit = pgm.pair_conflict(ma, mb, 2.0 * margin)
+                        if hit is not None:
+                            entry = {
+                                "type": "courtyard_overlap",
+                                "a": ra,
+                                "b": rb,
+                                "bbox": as_bbox(hit[1]),
+                                "areaMm2": round(hit[1].area, 4),
+                                "side": hit[0],
+                            }
+                            if hit[2]:
+                                entry["throughHole"] = True
+                            violations.append(entry)
+                        pad_hit = self._pad_conflict(ma, mb, pad_clearance)
+                        if pad_hit is not None:
+                            violations.append(
+                                {"type": "pad_clearance", "a": ra, "b": rb, **pad_hit}
+                            )
+                    if not same_side:
+                        continue
+                    for vtype, a_key, b_key, clearance in bbox_checks:
                         for left, right in ((a, b), (b, a)) if a_key != b_key else ((a, b),):
-                            abox = left.get(a_key)
-                            bbox = right.get(b_key)
-                            overlap = self._bbox_overlap(abox, bbox, clearance)
+                            overlap = self._bbox_overlap(
+                                left.get(a_key), right.get(b_key), clearance
+                            )
                             if overlap:
                                 violations.append(
                                     {
@@ -1528,6 +1650,7 @@ class ComponentCommands(PlacementOptimizerCommands):
                                         "a": left["reference"],
                                         "b": right["reference"],
                                         "bbox": overlap,
+                                        "basis": "bbox",
                                     }
                                 )
             summary: Dict[str, int] = {}
@@ -1539,6 +1662,7 @@ class ComponentCommands(PlacementOptimizerCommands):
                 "violationCount": len(violations),
                 "summary": summary,
                 "violations": violations,
+                "model": "polygon",
             }
         except Exception as e:
             logger.error(f"Error checking placement clearance: {str(e)}")
@@ -1547,6 +1671,45 @@ class ComponentCommands(PlacementOptimizerCommands):
                 "message": "Failed to check placement clearance",
                 "errorDetails": str(e),
             }
+
+    @staticmethod
+    def _pad_conflict(ma: Any, mb: Any, clearance: float) -> Optional[Dict[str, Any]]:
+        """The closest pair of pads of two parts on a shared copper layer (different nets)
+        closer than ``clearance`` (touching or overlapping when it is 0)."""
+        from utils import part_geometry as pgm
+
+        best = None
+        for pa in ma.pads:
+            for pb_ in mb.pads:
+                if pa.net and pa.net == pb_.net:
+                    continue
+                for layer, ga in pa.layers.items():
+                    gb = pb_.layers.get(layer)
+                    if gb is None:
+                        continue
+                    d = ga.distance(gb)
+                    hit = d < clearance - 1e-9 if clearance > 0 else d <= 1e-9
+                    if hit and (best is None or d < best[0]):
+                        best = (d, pa, pb_, layer, ga, gb)
+        if best is None:
+            return None
+        d, pa, pb_, layer, ga, gb = best
+        region = pgm.conflict(ga, gb, max(clearance, 1e-3))
+        x0, y0, x1, y1 = (region or ga.union(gb).envelope).bounds
+        return {
+            "bbox": {
+                "min_x": round(x0, 3),
+                "min_y": round(y0, 3),
+                "max_x": round(x1, 3),
+                "max_y": round(y1, 3),
+                "width": round(x1 - x0, 3),
+                "height": round(y1 - y0, 3),
+                "unit": "mm",
+            },
+            "pads": [f"{ma.ref}.{pa.num}", f"{mb.ref}.{pb_.num}"],
+            "layer": layer,
+            "gapMm": round(d, 3),
+        }
 
     def _geometry_sides(self, geometries: List[Dict[str, Any]]) -> Dict[str, Tuple[str, list]]:
         """Per reference: (side, through-hole pad boxes in mm)."""
@@ -1559,39 +1722,6 @@ class ComponentCommands(PlacementOptimizerCommands):
             fp = fps.get(geo.get("reference"))
             if fp is not None:
                 out[geo["reference"]] = (fp_side(fp), through_pad_boxes(fp))
-        return out
-
-    @staticmethod
-    def _through_hole_hits(a, b, sa, sb, margin: float, pad_clearance: float) -> List[Dict]:
-        """Opposite-side pair: each part's through-hole pins against the other's
-        courtyard (courtyard_overlap) and pads (pad_clearance)."""
-        out: List[Dict[str, Any]] = []
-        for left, right, thru in ((a, b, sa[1]), (b, a, sb[1])):
-            for vtype, key, clr in (
-                ("courtyard_overlap", "courtyard_bbox", margin),
-                ("pad_clearance", "pads_bbox", pad_clearance),
-            ):
-                box = right.get(key)
-                if not box or not thru:
-                    continue
-                rb = (box["min_x"], box["min_y"], box["max_x"], box["max_y"])
-                hit = next((t for t in thru if box_overlap(t, rb, clr)), None)
-                if hit is not None:
-                    out.append(
-                        {
-                            "type": vtype,
-                            "a": left["reference"],
-                            "b": right["reference"],
-                            "throughHole": True,
-                            "bbox": {
-                                "min_x": round(max(hit[0], rb[0]), 3),
-                                "min_y": round(max(hit[1], rb[1]), 3),
-                                "max_x": round(min(hit[2], rb[2]), 3),
-                                "max_y": round(min(hit[3], rb[3]), 3),
-                                "unit": "mm",
-                            },
-                        }
-                    )
         return out
 
     def move_footprint_text(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -2321,72 +2451,44 @@ class ComponentCommands(PlacementOptimizerCommands):
             # Resolve board outline once.
             outline_bbox = self._resolve_outline_bbox(params.get("board_outline"))
 
-            # Gather courtyard bboxes for every footprint we'll consider.
-            entries = []
+            # One model for every placement check (utils.part_geometry, MCP_ISSUES #91 /
+            # #134): exact courtyard polygons per side, through-hole pins on both sides
+            # (#63), virtual positions as exact rotations of the polygons. The board in
+            # memory is read (#92), never the file.
+            from utils import part_geometry as pgm
+
+            parts = {}
             for fp in self.board.GetFootprints():
                 ref = fp.GetReference()
-                if ref_filter is not None and ref not in ref_filter:
+                part = pgm.read_part(fp)
+                if part.basis == "none":
                     continue
-                bbox = self._footprint_courtyard_bbox(fp, virtual.get(ref))
-                if bbox is None:
-                    continue
-                # A courtyard drawn as several disjoint outlines (e.g. one
-                # rectangle per header row, leaving the area under a module
-                # free) is tested one box per outline, so a part placed in
-                # the gap is not reported. The combined bbox is still what
-                # the boundary check uses.
-                boxes = self._footprint_courtyard_outline_boxes(fp, virtual.get(ref)) or [bbox]
-                # Expand by margin
-                if margin_mm:
-                    bbox = self._expand_box(bbox, margin_mm)
-                    boxes = [self._expand_box(b, margin_mm) for b in boxes]
-                # MCP_ISSUES #63: courtyards are compared on the same side only; a
-                # through-hole part's pins go through the board and count on both.
-                thru = [self._reanchor_box(fp, b, virtual.get(ref)) for b in through_pad_boxes(fp)]
-                entries.append((ref, bbox, boxes, fp_side(fp), thru))
+                spec = virtual.get(ref)
+                if spec is not None:
+                    part = part.moved(
+                        float(spec[0]), float(spec[1]), float(spec[2]) if len(spec) == 3 else None
+                    )
+                parts[ref] = part
+            if ref_filter is not None and params.get("onlyAmong"):
+                pool = [p for r, p in parts.items() if r in ref_filter]
+                report = None
+            else:
+                # #92: refs (and the virtually placed parts) are what is reported; every
+                # other part is still an obstacle.
+                pool = list(parts.values())
+                report = None if ref_filter is None else set(ref_filter) | set(virtual)
+            overlaps = pgm.overlaps(pool, gap=2.0 * margin_mm, report=report)
+            for o in overlaps:
+                o["basis"] = "polygon"
 
-            # Pairwise overlap (AABB intersect — matches KiCad DRC's
-            # courtyard-overlap detection model). Two footprints overlap when
-            # any outline box of one overlaps any outline box of the other;
-            # the largest such intersection is reported.
-            overlaps = []
-            entries_sorted = sorted(entries, key=lambda e: e[0])
-            for i in range(len(entries_sorted)):
-                a_ref, _, a_boxes, a_side, a_thru = entries_sorted[i]
-                for j in range(i + 1, len(entries_sorted)):
-                    b_ref, _, b_boxes, b_side, b_thru = entries_sorted[j]
-                    if a_side == b_side:
-                        pairs = [(a, b) for a in a_boxes for b in b_boxes]
-                    else:
-                        # Other side: only through-hole pins against the courtyard.
-                        pairs = [(a, b) for a in a_thru for b in b_boxes]
-                        pairs += [(a, b) for a in a_boxes for b in b_thru]
-                    hit = None
-                    for a, b in pairs:
-                        if a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]:
-                            ox = min(a[2], b[2]) - max(a[0], b[0])
-                            oy = min(a[3], b[3]) - max(a[1], b[1])
-                            if hit is None or ox * oy > hit[2] * hit[3]:
-                                hit = (a, b, ox, oy)
-                    if hit is not None:
-                        a, b, ox, oy = hit
-                        entry = {
-                            "a": a_ref,
-                            "b": b_ref,
-                            "overlap_x_mm": round(ox, 3),
-                            "overlap_y_mm": round(oy, 3),
-                            "overlap_area_mm2": round(ox * oy, 4),
-                            "bbox": {
-                                "x1": round(max(a[0], b[0]), 3),
-                                "y1": round(max(a[1], b[1]), 3),
-                                "x2": round(min(a[2], b[2]), 3),
-                                "y2": round(min(a[3], b[3]), 3),
-                                "unit": "mm",
-                            },
-                        }
-                        if a_side != b_side:
-                            entry["throughHole"] = True
-                        overlaps.append(entry)
+            entries_sorted = []
+            for ref in sorted(parts):
+                if ref_filter is not None and ref not in ref_filter and ref not in virtual:
+                    continue
+                geom = parts[ref].outline()
+                if geom is None:
+                    continue
+                entries_sorted.append((ref, geom.bounds))
 
             # Boundary violations
             boundary_violations = []
@@ -2428,6 +2530,9 @@ class ComponentCommands(PlacementOptimizerCommands):
                     "boundary_violation_count": len(boundary_violations),
                     "margin_mm": margin_mm,
                     "virtual_placements": len(virtual),
+                    # utils.part_geometry: exact polygons of the board in memory (#91 #92)
+                    "model": "polygon",
+                    "boardSource": "memory",
                     "board_outline_mm": (
                         None
                         if outline_bbox is None
@@ -2542,9 +2647,11 @@ class ComponentCommands(PlacementOptimizerCommands):
         drill = pad.GetDrillSize() if hasattr(pad, "GetDrillSize") else None
         layers = []
         try:
+            # A through-hole pad's layer set holds every copper layer KiCad
+            # supports, so keep only the layers this board has.
             layer_set = pad.GetLayerSet()
             for layer_id in range(pcbnew.PCB_LAYER_ID_COUNT):
-                if layer_set.Contains(layer_id):
+                if layer_set.Contains(layer_id) and self.board.IsLayerEnabled(layer_id):
                     layers.append(self.board.GetLayerName(layer_id))
         except Exception:
             try:
@@ -2822,9 +2929,15 @@ class ComponentCommands(PlacementOptimizerCommands):
         for layer in (pcbnew.F_CrtYd, pcbnew.B_CrtYd):
             try:
                 ct = fp.GetCourtyard(layer)
-                if ct is not None and ct.OutlineCount() > 0:
-                    box = ct.BBox()
-                    bbox_nm = (box.GetLeft(), box.GetTop(), box.GetRight(), box.GetBottom())
+                n = ct.OutlineCount() if ct is not None else 0
+                if n > 0:
+                    boxes = [self._courtyard_outline_box_nm(ct.Outline(i)) for i in range(n)]
+                    bbox_nm = (
+                        min(b[0] for b in boxes),
+                        min(b[1] for b in boxes),
+                        max(b[2] for b in boxes),
+                        max(b[3] for b in boxes),
+                    )
                     break
             except Exception:
                 continue
@@ -2858,8 +2971,7 @@ class ComponentCommands(PlacementOptimizerCommands):
                     return None
                 boxes = []
                 for i in range(n):
-                    box = ct.Outline(i).BBox()
-                    nm = (box.GetLeft(), box.GetTop(), box.GetRight(), box.GetBottom())
+                    nm = self._courtyard_outline_box_nm(ct.Outline(i))
                     boxes.append(
                         self._reanchor_box(fp, tuple(self._nm_to_mm(v) for v in nm), override_pos)
                     )
@@ -2867,6 +2979,19 @@ class ComponentCommands(PlacementOptimizerCommands):
             except Exception:
                 continue
         return None
+
+    @staticmethod
+    def _courtyard_outline_box_nm(chain):
+        """Bounding box (nm) of one courtyard outline, without its line width.
+
+        SHAPE_LINE_CHAIN.BBox(clearance) inflates the box by clearance plus
+        the chain's Width(), which for a courtyard is its line width (0.05 mm
+        in the stock libraries). KiCad's DRC tests the polygon itself, so two
+        courtyards 0.05 mm apart do not overlap there, but their BBox() boxes
+        do. Passing -Width() leaves the extent of the outline's points.
+        """
+        box = chain.BBox(-chain.Width())
+        return (box.GetLeft(), box.GetTop(), box.GetRight(), box.GetBottom())
 
     @staticmethod
     def _expand_box(box, margin):
@@ -2913,11 +3038,13 @@ class ComponentCommands(PlacementOptimizerCommands):
 
         rad = math.radians(angle_deg)
         c, s = math.cos(rad), math.sin(rad)
-        # Note: screen Y-down means rotation CCW visually requires the
-        # standard math rotation with y negated; but for AABB extents this
-        # is symmetric — we end up with the same xmin/ymin/xmax/ymax.
+        # KiCad orientations turn counter-clockwise on screen. With Y down
+        # that is x' = x*c + y*s, y' = -x*s + y*c (a pad at +x goes to -y at
+        # 90 degrees). The direction matters: a courtyard that is not centred
+        # on the anchor (connectors with pin 1 at the origin, fuse clips,
+        # axial parts) lands on the other side of the anchor otherwise.
         corners = [(x1, y1), (x2, y1), (x1, y2), (x2, y2)]
-        rotated = [(x * c - y * s, x * s + y * c) for x, y in corners]
+        rotated = [(x * c + y * s, -x * s + y * c) for x, y in corners]
         xs = [p[0] for p in rotated]
         ys = [p[1] for p in rotated]
         return min(xs), min(ys), max(xs), max(ys)

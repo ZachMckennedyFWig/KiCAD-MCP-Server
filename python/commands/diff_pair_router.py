@@ -122,6 +122,69 @@ class DiffPairRouter:
             logger.exception("route_diff_pair failed")
             return _fail("route_diff_pair failed", f"{type(exc).__name__}: {exc}")
 
+        dry = bool(params.get("dryRun", False))
+        locked = bool(params.get("locked", False))
+        jumper_rows: Optional[List[Dict[str, Any]]] = None
+        jumper_written: List[Any] = []
+        jump = params.get("usbCJumper")
+        if jump is not None and jump is not False:
+            jref = (
+                jump
+                if isinstance(jump, str)
+                else (jump.get("ref") if isinstance(jump, dict) else None)
+            )
+            if not jref or not isinstance(jref, str):
+                return _fail(
+                    "Invalid route_diff_pair request",
+                    "usbCJumper must be the connector reference or {ref}",
+                )
+            from commands.usbc_jumper import plan_usbc_jumpers
+
+            try:
+                jplans, jumper_rows = plan_usbc_jumpers(rc, ctx, jref, [pos, neg], params)
+            except ValueError as exc:
+                return _fail("Invalid route_diff_pair request", str(exc))
+            failed = [r for r in jumper_rows if r["status"] == "failed"]
+            if failed:
+                return _fail(
+                    f"USB-C jumper {failed[0]['jumper']} has no legal path; nothing was written",
+                    "the B-row pin drops through a via straight out of its pad and comes back up "
+                    "in front of its A-row partner; clear the area or move the via: "
+                    + str(failed[0].get("violation")),
+                    usbCJumper=jumper_rows,
+                )
+            if not dry:
+                try:
+                    for net, plan, opts in jplans:
+                        jumper_written += rc._write(net, plan, opts, locked)
+                except Exception as exc:
+                    rc._delete(jumper_written)
+                    return _fail(
+                        "Writing the USB-C jumpers failed; the board is unchanged", str(exc)
+                    )
+            if fp is None:
+                done = [r for r in jumper_rows if r["status"] == "planned"]
+                return {
+                    "success": bool(done)
+                    or all(r["status"] == "alreadyConnected" for r in jumper_rows),
+                    "message": (
+                        f"{'Planned' if dry else 'Wrote'} {len(done)} USB-C jumper(s) on {jref}"
+                        + ("" if done else ": nothing to join")
+                    ),
+                    "usbCJumper": jumper_rows,
+                    "written": bool(jumper_written),
+                    "dryRun": dry,
+                    "seconds": round(time.time() - t0, 3),
+                }
+            if jumper_written:
+                ctx = rc._context()
+
+        def bail(res: Dict[str, Any]) -> Dict[str, Any]:
+            rc._delete(jumper_written)
+            if jumper_rows is not None:
+                res["usbCJumper"] = jumper_rows
+            return res
+
         from commands.bus_router import BundleFallback, BundlePlanner
 
         conns: List[Dict[str, Any]] = [{"net": pos}, {"net": neg}]
@@ -179,25 +242,27 @@ class DiffPairRouter:
                     if neck is None
                     else ")"
                 )
-            return _fail(
-                f"Could not route {pos}/{neg} as a coupled pair; nothing was written",
-                str(exc) + hint,
-                seconds=round(time.time() - t0, 3),
+            return bail(
+                _fail(
+                    f"Could not route {pos}/{neg} as a coupled pair; nothing was written",
+                    str(exc) + hint,
+                    seconds=round(time.time() - t0, 3),
+                )
             )
         except ValueError as exc:
-            return _fail("Invalid route_diff_pair request", str(exc))
+            return bail(_fail("Invalid route_diff_pair request", str(exc)))
         except Exception as exc:
             logger.exception("route_diff_pair failed")
-            return _fail("route_diff_pair failed", f"{type(exc).__name__}: {exc}")
+            return bail(_fail("route_diff_pair failed", f"{type(exc).__name__}: {exc}"))
         planned = bundle.pop("planned")
         members = {m["net"]: m for m in bundle["members"]}
         if pos not in members or neg not in members:
-            return _fail(
-                "One of the nets has no missing connection; nothing was written",
-                f"skipped: {bundle.get('skipped')}",
+            return bail(
+                _fail(
+                    "One of the nets has no missing connection; nothing was written",
+                    f"skipped: {bundle.get('skipped')}",
+                )
             )
-        dry = bool(params.get("dryRun", False))
-        locked = bool(params.get("locked", False))
         if not dry:
             written: List[Any] = []
             try:
@@ -205,7 +270,7 @@ class DiffPairRouter:
                     written += rc._write(net, plan, opts, locked)
             except Exception as exc:
                 rc._delete(written)
-                return _fail("Writing the pair failed; the board is unchanged", str(exc))
+                return bail(_fail("Writing the pair failed; the board is unchanged", str(exc)))
         lp, ln = members[pos]["lengthMm"], members[neg]["lengthMm"]
         coupled = None
         for par in bundle.get("parallelism") or []:
@@ -243,6 +308,8 @@ class DiffPairRouter:
         }
         if impedance is not None:
             out["impedance"] = impedance
+        if jumper_rows is not None:
+            out["usbCJumper"] = jumper_rows
         if neck is not None and planner is not None and planner.necked:
             out["neckDown"] = {
                 "width": neck["width"],

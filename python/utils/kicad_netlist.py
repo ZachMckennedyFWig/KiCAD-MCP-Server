@@ -119,6 +119,10 @@ class Netlist:
     pad_nets: Dict[Tuple[str, str], str] = field(default_factory=dict)
     #: Net names in KiCad's order (net code)
     net_names: List[str] = field(default_factory=list)
+    #: (reference, pin number) -> (pin name, pin type) from the symbol, as KiCad's "Update PCB
+    #: from Schematic" writes them to the pads (``pinfunction`` / ``pintype``; the type of an
+    #: unconnected pin carries KiCad's ``+no_connect`` suffix). "" when the netlist has none.
+    pad_pins: Dict[Tuple[str, str], Tuple[str, str]] = field(default_factory=dict)
     #: Sheet paths by name, e.g. "/", "/MCU/"
     sheets: List[str] = field(default_factory=list)
 
@@ -171,7 +175,9 @@ def parse_netlist(text: str) -> Netlist:
         name = _text(net, "name")
         out.net_names.append(name)
         for node in _children(net, "node"):
-            out.pad_nets[(_text(node, "ref"), _text(node, "pin"))] = name
+            key = (_text(node, "ref"), _text(node, "pin"))
+            out.pad_nets[key] = name
+            out.pad_pins[key] = (_text(node, "pinfunction"), _text(node, "pintype"))
     return out
 
 

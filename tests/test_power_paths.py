@@ -224,3 +224,73 @@ def test_corridor_polygons_buffer_the_centrelines():
     assert len(polys) == 1
     assert polys[0].area == pytest.approx(20 * 1.0 + 3.14159 * 0.25, rel=0.03)
     assert pp.corridor_polygons(nc, "B.Cu", 1.0) == []
+
+
+# ------------------------------------------------------------------ path_copper (#97)
+
+
+def _spec(src="R1.1", dst="R2.1"):
+    return [{"net": "+5V", "from": [src], "to": [dst], "amps": 1.0}]
+
+
+def test_path_copper_prunes_a_sense_branch_at_a_junction():
+    # trunk R1 (0,0) -> (10,0) -> R2 (20,0); branch (10,0) -> R5 (10,8)
+    nc = _net(
+        tracks=[
+            ("F.Cu", (0, 0), (10, 0), 0.5),
+            ("F.Cu", (10, 0), (20, 0), 0.5),
+            ("F.Cu", (10, 0), (10, 8), 0.2),
+        ],
+        pads=[_pad("R1", "1", 0, 0), _pad("R2", "1", 20, 0), _pad("R5", "1", 10, 8)],
+    )
+    res = pp.path_copper(nc, _spec())
+    assert res["found"] and res["tracks"] == {0, 1}
+
+
+def test_path_copper_t_junction_splits_the_trunk():
+    # one trunk segment; the branch ends on its middle (a T), then to R5
+    nc = _net(
+        tracks=[("F.Cu", (0, 0), (20, 0), 0.5), ("F.Cu", (10, 0.1), (10, 8), 0.2)],
+        pads=[_pad("R1", "1", 0, 0), _pad("R2", "1", 20, 0), _pad("R5", "1", 10, 8)],
+    )
+    res = pp.path_copper(nc, _spec())
+    assert res["tracks"] == {0}
+    # the branch is the path when R5 is the sink
+    res5 = pp.path_copper(nc, _spec(dst="R5.1"))
+    assert res5["tracks"] == {0, 1}
+
+
+def test_path_copper_follows_vias_and_drops_a_dead_via_stub():
+    nc = _net(
+        tracks=[
+            ("F.Cu", (0, 0), (10, 0), 0.5),
+            ("B.Cu", (10, 0), (20, 0), 0.5),
+            ("F.Cu", (20, 0), (30, 0), 0.5),
+            ("B.Cu", (10, 0), (10, -6), 0.2),  # stub to a stray via
+        ],
+        vias=[(10, 0, 0.6, 0.3), (20, 0, 0.6, 0.3), (10, -6, 0.6, 0.3)],
+        pads=[_pad("R1", "1", 0, 0), _pad("R2", "1", 30, 0)],
+    )
+    res = pp.path_copper(nc, _spec())
+    assert res["tracks"] == {0, 1, 2} and res["vias"] == {0, 1}
+
+
+def test_path_copper_keeps_parallel_routes_and_reports_missing_pads():
+    nc = _net(
+        tracks=[
+            ("F.Cu", (0, 0), (20, 0), 0.5),
+            ("F.Cu", (0, 0), (10, 5), 0.5),
+            ("F.Cu", (10, 5), (20, 0), 0.5),
+        ],
+        pads=[_pad("R1", "1", 0, 0), _pad("R2", "1", 20, 0)],
+    )
+    res = pp.path_copper(nc, _spec())
+    assert res["tracks"] == {0, 1, 2}
+    miss = pp.path_copper(nc, _spec(dst="R9.1"))
+    assert not miss["found"] and miss["missing"] == ["R9.1"]
+    # not joined: no path
+    gap = _net(
+        tracks=[("F.Cu", (0, 0), (8, 0), 0.5), ("F.Cu", (12, 0), (20, 0), 0.5)],
+        pads=[_pad("R1", "1", 0, 0), _pad("R2", "1", 20, 0)],
+    )
+    assert not pp.path_copper(gap, _spec())["found"]

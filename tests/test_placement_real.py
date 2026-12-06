@@ -621,3 +621,37 @@ def test_add_drc_exclusion_courtyard_with_kicad_cli(pcbnew, tmp_path):
     assert len(entries) == 1 and entries[0][1] == "test"
     listed = r["list_drc_exclusions"]({"verify": True})
     assert listed["activeCount"] == 1
+
+
+def test_place_supporting_parts_decaps_are_never_swapped(pcbnew, tmp_path):
+    """Wishlist (place_supporting_parts rules): after placing, check_decap_orientation
+    finds no swapped placed cap; the post-pass turns one it calls swapped by 180."""
+    from commands import placement_geom as pg
+    from commands.pin_audit import check_decap_orientation
+
+    board, _ = _build(pcbnew, tmp_path)
+    u1 = board.FindFootprintByReference("U1")
+    gnd = board.FindNet("GND")
+    for pad in u1.Pads():
+        if pad.GetNumber() == "7":
+            pad.SetNet(gnd)
+    r = _routes(board)
+    res = r["place_supporting_parts"]({"ic": "U1", "kinds": ["decoupling"]})
+    assert res["success"], res
+    audit = check_decap_orientation(board, {})
+    placed = {p["ref"] for p in res["placed"]}
+    assert not [s for s in audit.get("swapped", []) if s["cap"] in placed], audit
+    assert res["decapOrientation"]["checked"] == len(placed)
+    # the post-pass on its own: C1 along pins 7 / 8 the wrong way round
+    c1 = board.FindFootprintByReference("C1")
+    c1.SetPosition(_v(pcbnew, 19.8, 13.73))
+    c1.SetOrientationDegrees(90)
+    assert [s["cap"] for s in check_decap_orientation(board, {})["swapped"]] == ["C1"]
+    cmds = r["place_supporting_parts"].__self__
+    entry = {"ref": "C1", "x": 19.8, "y": 13.73, "rotation": 90.0}
+    out = cmds._decap_orientation_pass(
+        [entry], {"C1": (cmds._local_template(c1), {"+3V3", "GND"})}, pg.SpatialIndex(),
+        0.1, None, None, None,
+    )  # fmt: skip
+    assert out["turned"] == ["C1"] and entry["rotation"] == 270.0, out
+    assert check_decap_orientation(board, {})["counts"]["swapped"] == 0

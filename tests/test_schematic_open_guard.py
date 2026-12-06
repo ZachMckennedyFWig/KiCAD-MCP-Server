@@ -11,6 +11,7 @@ import re
 import sys
 import types
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -364,6 +365,9 @@ _NOT_SCHEMATIC_WRITERS = {
             "add_mounting_holes",
             # Power finishing and the worker pool write boards only (MCP_UPGRADE_SPEC 3.3, 3.7).
             "add_parallel_vias",
+            # What-if placement (commands/placement_whatif.py) moves and re-routes on the board.
+            "nudge",
+            "relocate_part",
             "apply_escape_template",
             "complete_opens",
             "plan_escapes",
@@ -373,6 +377,11 @@ _NOT_SCHEMATIC_WRITERS = {
             "route_board",
             "power_corridors",
             "power_finish",
+            # Finish workstream board tools: copper repair, return vias, power tree, tiers.
+            "normalize_copper",
+            "return_vias",
+            "route_power_tree",
+            "route_tiers",
             "run_parallel",
             "add_zone",
             "add_copper_keepout",
@@ -433,6 +442,8 @@ _NOT_SCHEMATIC_WRITERS = {
             "route_diff_pair",
             "job_apply",
             "job_cancel",
+            "job_discard",
+            "restore_state",
             # board-repair.ts
             "drop_plane_vias",
             "merge_close_vias",
@@ -456,6 +467,7 @@ _NOT_SCHEMATIC_WRITERS = {
         "writes the .kicad_pro / <project>.kicad_mcp.json",
     ),
     "panelize": "writes a new panel board file",
+    "rebuild_panel": "rewrites a panel board file from its recorded recipe",
     **dict.fromkeys(
         [
             "assign_net_to_class",
@@ -586,6 +598,9 @@ def test_guarded_commands_exist():
     start = source.index("self.command_routes = {")
     block = source[start : source.index("\n        }\n", start)]
     routes = set(re.findall(r'^\s+"([a-z_0-9]+)":', block, re.M))
+    # Fork route groups spread into the dict: **part_sync_routes(self), ...
+    for fn_name in re.findall(r"^\s+\*\*([a-z_0-9]+_routes)\(self\)", block, re.M):
+        routes |= set(getattr(kicad_interface, fn_name)(MagicMock()))
 
     assert KiCADInterface._SCHEMATIC_MUTATING_COMMANDS <= routes
     assert set(KiCADInterface._SCHEMATIC_WRITE_CONDITIONS) <= (

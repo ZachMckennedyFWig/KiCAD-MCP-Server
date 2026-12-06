@@ -7,9 +7,14 @@ import math
 from typing import Any, Dict, Optional
 
 import pcbnew
+from commands.component import requested_position
 from utils.board_items import delete_board_item
 
 logger = logging.getLogger("kicad_interface")
+
+
+# The text styles add_board_text accepts (its zod schema's enum).
+TEXT_STYLES = ("normal", "italic", "bold")
 
 
 class BoardOutlineCommands:
@@ -473,6 +478,15 @@ class BoardOutlineCommands:
                 fp_name = footprint_lib_id
             module.SetFPID(pcbnew.LIB_ID(lib_name, fp_name))
 
+            # Like every footprint in KiCad's MountingHole library, a hole is not
+            # a part to buy or place: keep it out of the BOM and the position
+            # (pick-and-place) files.
+            module.SetAttributes(
+                module.GetAttributes()
+                | pcbnew.FP_EXCLUDE_FROM_BOM
+                | pcbnew.FP_EXCLUDE_FROM_POS_FILES
+            )
+
             # Create the pad for the hole
             pad = pcbnew.PAD(module)
             pad.SetNumber(1)
@@ -532,25 +546,32 @@ class BoardOutlineCommands:
                 }
 
             text = params.get("text")
-            position = params.get("position")
+            position = requested_position(params)
             layer = params.get("layer", "F.SilkS")
             size = params.get("size", 1.0)
             thickness = params.get("thickness", 0.15)
             rotation = params.get("rotation", 0)
             mirror = params.get("mirror", False)
+            style = params.get("style") or "normal"
+
+            if style not in TEXT_STYLES:
+                return {
+                    "success": False,
+                    "message": f"style must be one of {', '.join(TEXT_STYLES)}, got {style!r}",
+                }
 
             if not text or not position:
                 return {
                     "success": False,
                     "message": "Missing parameters",
-                    "errorDetails": "text and position are required",
+                    "errorDetails": "text and position (or x and y in mm) are required",
                 }
 
             # Convert to internal units (nanometers)
             scale = (
                 1000000
-                if position.get("unit", "mm") == "mm"
-                else (25400 if position.get("unit", "mm") == "mil" else 25400000)
+                if position["unit"] == "mm"
+                else (25400 if position["unit"] == "mil" else 25400000)
             )  # mm, mil, or inch to nm
             x_nm = int(position["x"] * scale)
             y_nm = int(position["y"] * scale)
@@ -564,6 +585,14 @@ class BoardOutlineCommands:
                     "success": False,
                     "message": "Invalid layer",
                     "errorDetails": f"Layer '{layer}' does not exist",
+                }
+            if not self.board.IsLayerEnabled(layer_id):
+                # GetLayerID knows every layer KiCad supports, In30.Cu included;
+                # only the enabled ones exist on this board.
+                return {
+                    "success": False,
+                    "message": "Invalid layer",
+                    "errorDetails": f"Layer '{layer}' is not enabled on this board",
                 }
 
             # Create text
@@ -584,6 +613,8 @@ class BoardOutlineCommands:
                 pcb_text.SetTextAngle(int(rotation * 10))
 
             pcb_text.SetMirrored(mirror)
+            pcb_text.SetBold(style == "bold")
+            pcb_text.SetItalic(style == "italic")
 
             # Add to board
             self.board.Add(pcb_text)
@@ -599,6 +630,7 @@ class BoardOutlineCommands:
                     "thickness": thickness,
                     "rotation": rotation,
                     "mirror": mirror,
+                    "style": style,
                 },
             }
 

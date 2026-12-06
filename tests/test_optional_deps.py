@@ -28,3 +28,15 @@ def test_the_dispatcher_refuses_before_the_handler_runs(monkeypatch):
     reply = iface.handle_command("complete_opens", {})
     assert reply["success"] is False and "pip install shapely" in reply["message"]
     assert calls == []
+
+
+def test_audit_jlc_preview_needs_pillow_and_numpy(monkeypatch):
+    from utils.optional_deps import NEEDS_PACKAGES
+
+    assert set(NEEDS_PACKAGES) <= set(KiCADInterface().command_routes)
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    reply = refuse_missing_package("audit_jlc_preview")
+    assert reply and "pip install Pillow" in reply["message"]
+    monkeypatch.setitem(sys.modules, "PIL", types.ModuleType("PIL"))
+    monkeypatch.setitem(sys.modules, "numpy", types.ModuleType("numpy"))
+    assert refuse_missing_package("audit_jlc_preview") is None

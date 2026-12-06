@@ -151,9 +151,20 @@ def test_existing_footprint_needs_overwrite(tmp_path):
     pro = _project(tmp_path)
     args = {"lcsc": "C9999001", "projectPath": str(pro), "name": "My Part"}
     assert ee.import_lcsc_footprint(args, fetch=_fake_fetch)["footprint"] == "LCSC:My_Part"
+    path = pro.parent / "LCSC.pretty" / "My_Part.kicad_mod"
+    text = path.read_text()
+    i = text.index("(size ", text.index("(pad "))
+    path.write_text(text[:i] + "(size 9 9" + text[text.index(")", i) :])
+    before = path.read_text()
+    # Not overwritten: the new import is compared with the library copy instead (wishlist #27).
     again = ee.import_lcsc_footprint(args, fetch=_fake_fetch)
-    assert again["success"] is False and "overwrite" in again["message"]
-    assert ee.import_lcsc_footprint(dict(args, overwrite=True), fetch=_fake_fetch)["success"]
+    assert again["success"] is True and again["written"] is False
+    assert "overwrite" in again["message"]
+    assert path.read_text() == before
+    assert again["existing"]["same"] is False
+    again_new = ee.import_lcsc_footprint(dict(args, overwrite=True), fetch=_fake_fetch)
+    assert again_new["success"] and again_new["written"] is True
+    assert path.read_text() != before
 
 
 def test_library_path_and_model3d(tmp_path):

@@ -165,7 +165,7 @@ def _job_summaries() -> List[Dict[str, Any]]:
                     "jobId": snap.get("jobId"),
                     "kind": snap.get("kind"),
                     "state": state,
-                    **({"notApplied": True} if pending_apply else {}),
+                    **({"notApplied": True, "discardWith": "job_discard"} if pending_apply else {}),
                     "elapsedSeconds": snap.get("elapsedSeconds"),
                 }
             )

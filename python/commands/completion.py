@@ -38,6 +38,7 @@ import sys
 import tempfile
 import time
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from utils import completion_geom as cgeom
@@ -85,6 +86,26 @@ def _num(params: Dict[str, Any], key: str, default: float, lo: float, hi: float)
 
 def _int(params: Dict[str, Any], key: str, default: int, lo: int, hi: int) -> int:
     return int(_num(params, key, default, lo, hi))
+
+
+def _choice(params: Dict[str, Any], key: str, allowed: Sequence[str], default: str) -> str:
+    v = params.get(key)
+    if v is None or v is True:
+        return default
+    if v is False:
+        return "off" if "off" in allowed else default
+    if v not in allowed:
+        raise ValueError(f"{key} must be one of {list(allowed)}")
+    return str(v)
+
+
+def _opt_path(params: Dict[str, Any], key: str) -> Optional[str]:
+    v = params.get(key)
+    if v is None or v == "":
+        return None
+    if not isinstance(v, str):
+        raise ValueError(f"{key} must be a path")
+    return os.path.abspath(v)
 
 
 def _is_ground(net: str) -> bool:
@@ -489,6 +510,158 @@ def pad_escape_reachable(
     return {"reachable": False}
 
 
+#: Triage classes (wishlist Router speed plan #4). Only FAR and RIP opens are worth router time:
+#: RIP is boxed by unlocked other-net copper, which a window rips and re-routes.
+TRIAGE_ROUTABLE = ("far", "rip")
+TRIAGE_FIX = {
+    "far": "route it (window autoroute / route_connection)",
+    "rip": "a window rips the unlocked copper around the pin (complete_opens) or route_connection ripupRadius",
+    "boxedLocked": "locked copper of an earlier tier walls the pin: route_connection ripupLocked / "
+    "unlockRadius, or resolve_boxed_pins",
+    "boxedCorridor": "a power corridor zone covers the pin's way out: power_corridors remove / "
+    "rebuild with escapeReachMm",
+    "boxedPads": "pads wall the pin in: a placement fix (move the named part) or a pin swap",
+    "walled": "no relaxed path between the ends (pads / locked copper / keepouts in the way): "
+    "placement or an unlocked tier",
+    "pinOrder": "the connection crosses a sibling net between the same two parts: swap pins "
+    "(plan_pin_swaps) or swap the order of the series parts",
+}
+
+
+def corridor_zone_shapes(board: Any, cu: Dict[int, str]) -> List[cg.Shape]:
+    """Power corridor zones (``PWR_*``) as copper obstacles (poly shapes, net-owned)."""
+    out: List[cg.Shape] = []
+    for z in board.Zones():
+        try:
+            if z.GetIsRuleArea() or not str(z.GetZoneName()).startswith(CORRIDOR_PREFIX):
+                continue
+            layers = [name for lid, name in cu.items() if z.IsOnLayer(lid)]
+            outline = z.Outline()
+            for i in range(outline.OutlineCount()):
+                pts = tuple(cg._poly_points(outline.COutline(i)))
+                if len(pts) >= 3:
+                    out.append(
+                        cg.Shape(
+                            "poly",
+                            (pts,),
+                            layers,
+                            z.GetNetname() or "",
+                            "zone",
+                            meta={"corridor": 1},
+                        )
+                    )
+        except Exception:
+            continue
+    return out
+
+
+def classify_pad_exit(
+    board: Any,
+    pad: Any,
+    radius: float,
+    rules: cg.Rules,
+    shapes: Sequence[cg.Shape],
+    corridors: Sequence[cg.Shape] = (),
+) -> Optional[str]:
+    """Why a pad cannot get out (None: it can). Each test drops one kind of obstacle:
+    power corridors, unlocked other-net copper, every track/via; what is left is pads."""
+
+    def reach(sh: Sequence[cg.Shape]) -> bool:
+        return bool(pad_escape_reachable(board, pad, radius, False, rules, sh).get("reachable"))
+
+    full = list(shapes) + list(corridors)
+    if reach(full):
+        return None
+    if corridors and reach(shapes):
+        return "boxedCorridor"
+    unlocked_free = [
+        s for s in shapes if not (s.role in ("track", "via") and not s.meta.get("locked"))
+    ]
+    if reach(unlocked_free):
+        return "rip"
+    if reach([s for s in shapes if s.role not in ("track", "via")]):
+        return "boxedLocked"
+    return "boxedPads"
+
+
+def board_opens(board: Any, nets: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+    """The missing connections of ``nets`` (default every net with pads) from KiCad's own
+    connectivity, without a DRC run: per net, the pad groups that are not joined, linked
+    nearest-first (Prim over the groups); each link is ``{net, points: [a, b]}`` with the
+    closest anchors (pad centres, track ends, via centres) of the two groups."""
+    import pcbnew
+
+    wanted = set(nets) if nets is not None else None
+    pads: Dict[str, List[Any]] = defaultdict(list)
+    for fp in board.GetFootprints():
+        for pad in fp.Pads():
+            n = pad.GetNetname() or ""
+            if (
+                not n
+                or n.lower().startswith("unconnected")
+                or (wanted is not None and n not in wanted)
+            ):
+                continue
+            pads[n].append(pad)
+    board.BuildConnectivity()
+    conn = board.GetConnectivity()
+    out: List[Dict[str, Any]] = []
+
+    def anchors(item: Any) -> List[Tuple[float, float]]:
+        try:
+            if isinstance(item, pcbnew.PCB_TRACK) and item.GetClass() != "PCB_VIA":
+                a, b = item.GetStart(), item.GetEnd()
+                return [(cg.mm(a.x), cg.mm(a.y)), (cg.mm(b.x), cg.mm(b.y))]
+            p = item.GetPosition()
+            return [(cg.mm(p.x), cg.mm(p.y))]
+        except Exception:
+            return []
+
+    for net, plist in pads.items():
+        if len(plist) < 2:
+            continue
+        seen: Set[str] = set()
+        groups: List[List[Tuple[float, float]]] = []
+        for pad in plist:
+            key = pad.m_Uuid.AsString()
+            if key in seen:
+                continue
+            seen.add(key)
+            pts = anchors(pad)
+            try:
+                for item in conn.GetConnectedItems(pad):
+                    if isinstance(item, pcbnew.PAD):
+                        seen.add(item.m_Uuid.AsString())
+                    pts += anchors(item)
+            except Exception:
+                pass
+            # big groups (a plane net's copper): a stride sample keeps the search small
+            groups.append(pts[:: max(1, len(pts) // 200)])
+        if len(groups) < 2:
+            continue
+        joined = [groups[0]]
+        rest = groups[1:]
+        while rest:
+            best = None
+            for gi, g in enumerate(rest):
+                for a in g:
+                    for j in joined:
+                        for b in j:
+                            d = math.dist(a, b)
+                            if best is None or d < best[0]:
+                                best = (d, gi, a, b)
+            assert best is not None
+            _, gi, a, b = best
+            out.append(
+                {
+                    "net": net,
+                    "points": [(round(b[0], 4), round(b[1], 4)), (round(a[0], 4), round(a[1], 4))],
+                }
+            )
+            joined.append(rest.pop(gi))
+    return out
+
+
 def boxed_test(
     board: Any, pad: Any, radius: float, rules: Optional[cg.Rules] = None
 ) -> Dict[str, Any]:
@@ -738,6 +911,7 @@ class CompletionCommands:
         max_pitch: float = 0.66,
         joint_mm: float = 1.6,
         via_only: Optional[Dict[str, Set[str]]] = None,
+        prove_lanes: bool = True,
     ) -> Dict[str, Dict[str, Any]]:
         from commands.escape_planner import plan_escapes
 
@@ -753,6 +927,7 @@ class CompletionCommands:
             max_pitch=max_pitch,
             joint_mm=joint_mm,
             via_only=via_only,
+            prove_lanes=prove_lanes,
         )
 
     def _fine_pitch_refs(
@@ -818,6 +993,23 @@ class CompletionCommands:
                         nets.add(n)
         return sorted(nets)
 
+    def _inner_plane_nets(self) -> Set[str]:
+        """Nets with a copper zone (not a rule area, not a power corridor) on an inner layer."""
+        import pcbnew
+
+        out: Set[str] = set()
+        for z in self.board.Zones():
+            try:
+                if z.GetIsRuleArea() or not z.GetNetname():
+                    continue
+                if str(z.GetZoneName()).startswith(CORRIDOR_PREFIX):
+                    continue
+                if any(lid not in (pcbnew.F_Cu, pcbnew.B_Cu) for lid in z.GetLayerSet().CuStack()):
+                    out.add(z.GetNetname())
+            except Exception:
+                continue
+        return out
+
     def _fanout(self, box: cgeom.Box) -> Optional[int]:
         nets = self._plane_nets_with_pads_in(box)
         if not nets:
@@ -850,34 +1042,100 @@ class CompletionCommands:
                     out.add(n)
         return out
 
-    def _autoroute(self, nets: Sequence[str], cfg: Dict[str, Any]) -> Dict[str, Any]:
+    @staticmethod
+    def _window_budget(n_nets: int, cfg: Dict[str, Any]) -> float:
+        """MCP_ISSUES #81: a window's Freerouting time scales with its net count (budgetPerNet
+        per net, at least minWindowBudget, at most budget) and never runs past the run's
+        deadline (maxSeconds / route_board's finishBudget)."""
+        cap = float(cfg["budget"])
+        per = float(cfg.get("budgetPerNet") or 0.0)
+        budget = (
+            cap if per <= 0 else min(cap, max(float(cfg.get("minWindowBudget", 0.0)), per * n_nets))
+        )
+        deadline = cfg.get("_deadline")
+        if deadline:
+            budget = min(budget, max(30.0, float(deadline) - time.time()))
+        return max(1.0, budget)
+
+    def _save_window_log(
+        self, reply: Dict[str, Any], cfg: Dict[str, Any], label: str
+    ) -> Optional[str]:
+        """MCP_ISSUES #95: the window's Freerouting output (the autoroute job's log, its last
+        LOG_LINES_KEPT lines) under ``windowLogDir/<label>.freerouting.log``."""
+        folder = cfg.get("windowLogDir")
+        job_id = reply.get("jobId")
+        if not folder or not job_id:
+            return None
+        try:
+            from utils.file_io import write_text_atomic
+            from utils.jobs import JOBS
+
+            job = JOBS.get(str(job_id))
+            if job is None:
+                return None
+            with job.lock:
+                lines = list(job.log)
+            os.makedirs(str(folder), exist_ok=True)
+            safe = re.sub(r"[^\w.\-]+", "_", str(label)) or "window"
+            path = os.path.join(str(folder), f"{safe}.freerouting.log")
+            write_text_atomic(Path(path), "\n".join(lines) + "\n", "\n")
+            return path
+        except Exception as exc:
+            logger.warning(f"completion: could not keep the window log: {exc}")
+            return None
+
+    def _autoroute(
+        self, nets: Sequence[str], cfg: Dict[str, Any], label: Optional[str] = None
+    ) -> Dict[str, Any]:
+        budget = self._window_budget(len(set(nets)), cfg)
         params: Dict[str, Any] = {
             "nets": sorted(set(nets)),
             "signalLayers": list(cfg["signalLayers"]),
-            "timeout": int(cfg["budget"]),
+            "timeout": int(budget),
             "maxPasses": 40,
             "importMode": "always",
             "saveFirst": True,
         }
         if cfg.get("routerSettings"):
             params["routerSettings"] = cfg["routerSettings"]
+        if cfg.get("stallSeconds"):
+            params["stallTimeout"] = float(cfg["stallSeconds"])
+            params["stopWhenUnroutedStallsFor"] = 2  # ignored by 2.6.1-fast.2, harmless elsewhere
         t0 = time.time()
         r = self._call("autoroute", params)
-        return {
+        out = {
             "success": r.get("success", False) is not False,
             "seconds": round(time.time() - t0, 1),
+            "budget": int(budget),
             "message": str(r.get("message") or r.get("errorDetails") or "")[:160],
         }
+        log = self._save_window_log(r, cfg, label) if label else None
+        if log:
+            out["log"] = log
+        return out
 
-    def _polish(self, nets: Sequence[str], cfg: Dict[str, Any]) -> Dict[str, Any]:
+    def _polish(
+        self, nets: Sequence[str], cfg: Dict[str, Any], skip: Iterable[str] = ()
+    ) -> Dict[str, Any]:
         """A* polish (spec 3.4 step 5): route_connection keepIf fewerUnconnected on each net
-        while it has board-local opens."""
+        while it has board-local opens. A net stops at its first failed try; a net that found
+        no route (or ran into the time limit) earlier in the run is in ``skip`` and not tried
+        again (MCP_ISSUES #93). ``cfg['_unlockRadius']`` (an escalated retry) is passed to
+        route_connection as ``unlockRadius`` when this build's route_connection has it."""
         calls = routed = 0
         no_route: List[str] = []
+        skipped = [n for n in nets if n in set(skip)]
         t_end = time.time() + float(cfg.get("polishBudget", 600))
+        extra: Dict[str, Any] = {}
+        unlock = cfg.get("_unlockRadius") or cfg.get("unlockRadius")
+        if unlock and self._supports("route_connection", "unlockRadius"):
+            extra["unlockRadius"] = float(unlock)
+        deadline = cfg.get("_deadline")
         for net in nets:
+            if net in skipped:
+                continue
             for _ in range(int(cfg.get("polishTries", POLISH_TRIES))):
-                if time.time() > t_end:
+                if time.time() > t_end or (deadline and time.time() > float(deadline)):
                     break
                 q = self._call(
                     "route_connection",
@@ -887,6 +1145,7 @@ class CompletionCommands:
                         "maxSeconds": float(cfg.get("polishSeconds", POLISH_SECONDS)),
                         "gridStep": 0.05,
                         "keepIf": "fewerUnconnected",
+                        **extra,
                     },
                 )
                 calls += 1
@@ -894,11 +1153,48 @@ class CompletionCommands:
                 if q.get("alreadyConnected") or "no missing connection" in msg:
                     break
                 if not q.get("success"):
-                    if "No route found" in msg and net not in no_route:
+                    if ("No route found" in msg or "time limit" in msg) and net not in no_route:
                         no_route.append(net)
                     break
                 routed += 1
-        return {"calls": calls, "routed": routed, "noRoute": no_route}
+        out: Dict[str, Any] = {"calls": calls, "routed": routed, "noRoute": no_route}
+        if skipped:
+            out["skippedNoRoute"] = skipped
+        if extra:
+            out["unlockRadius"] = extra["unlockRadius"]
+        return out
+
+    def _nets_with_opens(self, nets: Iterable[str]) -> Optional[Set[str]]:
+        """The nets among ``nets`` whose pads KiCad's connectivity does not see joined (None
+        when it cannot tell)."""
+        try:
+            from commands.copper_normalize import _kicad_groups
+
+            groups = _kicad_groups(self.board, list(nets))
+        except Exception:
+            return None
+        if groups is None:
+            return None
+        return {n for n, g in groups.items() if g > 1}
+
+    def _normalize(self, nets: Iterable[str]) -> Optional[Dict[str, Any]]:
+        """MCP_ISSUES #131: same-net debris of the window's nets (covered duplicates, overshoots,
+        near-misses, off-centre via ends, dead islands) cleaned before the measure, per net
+        rolled back when KiCad's connectivity would see it split."""
+        try:
+            from commands.copper_normalize import normalize_nets
+
+            res = normalize_nets(self.board, sorted(set(nets)), board_path=self._board_path())
+        except Exception as exc:
+            logger.warning(f"completion: normalize_nets failed: {exc}")
+            return {"error": str(exc)[:160]}
+        changed = {k: v for k, v in (res.get("changed") or {}).items() if v}
+        out: Dict[str, Any] = {}
+        if changed:
+            out["changed"] = changed
+        if res.get("netsRolledBack"):
+            out["netsRolledBack"] = sorted(res["netsRolledBack"])[:6]
+        return out or None
 
     # ------------------------------------------------------------------ one window
 
@@ -964,11 +1260,34 @@ class CompletionCommands:
                 nets = sorted(hit | {w["net"]})
                 first = [w["net"]]
             rec["nets"] = len(nets)
-            rec["autoroute"] = self._autoroute(nets, cfg) if cfg["budget"] > 0 else None
-            order = first + [n_ for n_ in nets if n_ not in first]
-            pol = self._polish(order, cfg)
+            # MCP_ISSUES #94: plane nets (GND: 300+ pads) are joined by the fan-out above and the A*
+            # polish below; in Freerouting they are board-wide nets that cannot complete on the
+            # signal layers and made every pass ~1.6x slower (483 vs 48 fan-out pins).
+            auto_nets = list(nets)
+            if not cfg.get("planeNetsInAutoroute"):
+                planes = self._inner_plane_nets()
+                auto_nets = [n_ for n_ in nets if n_ not in planes]
+                left_out = sorted(set(nets) - set(auto_nets))
+                if left_out:
+                    rec["planeNetsLeftOut"] = left_out
+            rec["autoroute"] = (
+                self._autoroute(auto_nets, cfg, label) if cfg["budget"] > 0 and auto_nets else None
+            )
+            rest = [n_ for n_ in nets if n_ not in first]
+            if cfg.get("polishScope", "open") == "open" and rest:
+                # wishlist Router speed plan #10: polish the window's open nets, and of the
+                # other nets only those the window left unjoined
+                still = self._nets_with_opens(rest)
+                if still is not None:
+                    rest = [n_ for n_ in rest if n_ in still]
+            order = first + rest
+            pol = self._polish(order, cfg, skip=set(cfg.get("_noRoute") or ()) - set(first))
             rec["polish"] = {k: v for k, v in pol.items() if v}
             rec["corridorsRebuilt"] = self._rebuild(susp)
+            if cfg.get("normalize", True):
+                norm = self._normalize(nets)
+                if norm:
+                    rec["normalized"] = norm
             after, opens = self._measure(cfg["drcTimeout"])
         except Exception as exc:
             logger.exception("completion window failed")
@@ -1122,6 +1441,12 @@ class CompletionCommands:
             "rounds": _int(params, "rounds", 2, 1, 10),
             "margin": _num(params, "margin", 3.0, 0.0, 50.0),
             "budget": _num(params, "budget", 900.0, 0.0, 14400.0),
+            # MCP_ISSUES #93: a window holds a hard open by construction, so Freerouting never
+            # finishes it early and burned the whole budget (841-847 s per window, score unchanged
+            # after pass 1). Stop an attempt after this many seconds without a better pass
+            # (autoroute stallTimeout: stop file, best result kept). 0 = off.
+            "stallSeconds": _num(params, "stallSeconds", 150.0, 0.0, 14400.0),
+            "planeNetsInAutoroute": params.get("planeNetsInAutoroute") is True,  # #94
             "clusterMm": _num(params, "clusterMm", 6.0, 0.1, 100.0),
             "corridor": params.get("corridor", True) is not False,
             "corridorMm": _num(params, "corridorMm", 1.25, 0.2, 5.0),
@@ -1137,6 +1462,24 @@ class CompletionCommands:
             "drcTimeout": DRC_TIMEOUT_S,
             "routerSettings": params.get("routerSettings"),
             "otherNetCost": _num(params, "otherNetCost", 20.0, 1.0, 10000.0),
+            # MCP_ISSUES #81: per-window Freerouting time = budgetPerNet x nets, at least
+            # minWindowBudget, at most budget (0: always budget)
+            "budgetPerNet": _num(params, "budgetPerNet", 30.0, 0.0, 3600.0),
+            "minWindowBudget": _num(params, "minWindowBudget", 120.0, 0.0, 14400.0),
+            "triage": _choice(params, "triage", ("skip", "report", "off"), "skip"),
+            "triageRadius": _num(params, "triageRadius", 1.5, 0.3, 10.0),
+            "polishScope": _choice(params, "polishScope", ("open", "all"), "open"),
+            "unlockRadius": (
+                _num(params, "unlockRadius", 1.0, 0.0, 20.0)
+                if params.get("unlockRadius") is not None
+                else None
+            ),
+            "normalize": params.get("normalize", True) is not False,
+            "windowLogDir": _opt_path(params, "windowLogDir"),
+            "stateDir": _opt_path(params, "stateDir"),
+            "statePrefix": str(params.get("statePrefix") or "complete_opens"),
+            "stopFile": _opt_path(params, "stopFile"),
+            "skipWindowsFile": _opt_path(params, "skipWindowsFile"),
         }
 
     def _reply_items(
@@ -1296,10 +1639,20 @@ class CompletionCommands:
             lock = params.get("lock", True) is not False
             max_pitch = _num(params, "maxPitch", 0.66, 0.2, 1.5)
             joint_mm = _num(params, "jointMm", 1.6, 0.0, 6.0)
+            prove = params.get("proveLanes", True) is not False
         except ValueError as exc:
             return _fail("Invalid plan_escapes request", str(exc))
         try:
-            plan = self._plan(refs, only_bare, fixed_all, include_plane, pins, max_pitch, joint_mm)
+            plan = self._plan(
+                refs,
+                only_bare,
+                fixed_all,
+                include_plane,
+                pins,
+                max_pitch,
+                joint_mm,
+                prove_lanes=prove,
+            )
         except Exception as exc:
             logger.exception("plan_escapes failed")
             return _fail("plan_escapes failed", f"{type(exc).__name__}: {exc}")
@@ -1317,6 +1670,17 @@ class CompletionCommands:
                     "vias": sum(1 for c in r["commits"] if c.get("via")),
                     "unplanned": [f"{u['pin']}:{u['net']}" for u in r["unplanned"]][:6],
                     **({"joint": r["joint"]} if r.get("joint") else {}),
+                    **(
+                        {
+                            "noLane": [
+                                f"{u['pin']}: {u['blocker']}"
+                                for u in r["unplanned"]
+                                if u.get("reason") == "noLane"
+                            ][:6]
+                        }
+                        if any(u.get("reason") == "noLane" for u in r["unplanned"])
+                        else {}
+                    ),
                 }
                 for ref, r in plan.items()
             },
@@ -1358,6 +1722,257 @@ class CompletionCommands:
         out["seconds"] = round(time.time() - t0, 1)
         return out
 
+    # ================================================================== audit_escapes
+
+    def audit_escapes(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Read-only: can every bare pin of every fine-pitch IC get out, and what walls it in
+        (commands/escape_audit.py)."""
+        if self.board is None:
+            return _fail("No board is loaded", "Load or create a board first")
+        t0 = time.time()
+        try:
+            refs = params.get("refs")
+            if refs is not None and (
+                not isinstance(refs, list) or not all(isinstance(r, str) for r in refs)
+            ):
+                raise ValueError("refs must be a list of references")
+            region = params.get("region")
+            if region is not None:
+                rb = rect_from_mapping(region)
+                if rb is None:
+                    raise ValueError("region must be a rectangle {x1, y1, x2, y2}")
+                in_box = self._fine_pitch_refs(
+                    rb, min_pads=6, max_pitch=_num(params, "maxPitch", 0.66, 0.2, 1.5)
+                )
+                refs = sorted(set(refs) & set(in_box)) if refs else in_box
+                if not refs:
+                    return {
+                        "success": True,
+                        "refs": {},
+                        "message": "no fine-pitch IC in the region",
+                    }
+            radius = _num(params, "radius", 3.0, 0.5, 15.0)
+            cuts = params.get("cuts") or [0.5, 1.0, 2.0, 3.0]
+            if not isinstance(cuts, list) or not all(isinstance(c, (int, float)) for c in cuts):
+                raise ValueError("cuts must be a list of distances in mm")
+            max_pitch = _num(params, "maxPitch", 0.66, 0.2, 1.5)
+            only_bare = params.get("onlyBare", True) is not False
+            small_parts = params.get("smallParts", True) is not False
+            detail = str(params.get("detail") or "summary")
+        except ValueError as exc:
+            return _fail("Invalid audit_escapes request", str(exc))
+        try:
+            from commands.escape_audit import audit_escapes as _audit
+
+            model = BoardModel(self.board, self._board_path(), fixed_all=True)
+            res = _audit(
+                model,
+                refs=refs,
+                max_pitch=max_pitch,
+                radius=radius,
+                cuts=[float(c) for c in cuts],
+                only_bare=only_bare,
+                small_parts=small_parts,
+            )
+        except Exception as exc:
+            logger.exception("audit_escapes failed")
+            return _fail("audit_escapes failed", f"{type(exc).__name__}: {exc}")
+        boxed = sum(r["boxed"] for r in res.values())
+        near_boxed = sum((r.get("neighbours") or {}).get("boxed", 0) for r in res.values())
+        short = [f"{ref}:{s['side']}" for ref, r in res.items() for s in r["sides"] if s["short"]]
+        for r in res.values():
+            rows = r.pop("_rows")
+            if detail == "full":
+                r["pinRows"] = rows
+            if detail == "summary":
+                r["sides"] = [s for s in r["sides"] if s["short"]]
+                for s in r["sides"]:
+                    s["cuts"] = [c for c in s["cuts"] if "short" in c]
+        return {
+            "success": True,
+            "boxed": boxed,
+            **({"neighbourPadsBoxed": near_boxed} if near_boxed else {}),
+            "shortSides": short,
+            "refs": res,
+            "seconds": round(time.time() - t0, 1),
+            "message": (
+                f"{len(res)} IC(s): {boxed} boxed pin(s), {len(short)} side(s) short of lanes"
+                + (f", {near_boxed} small-part pad(s) boxed near them" if near_boxed else "")
+            ),
+        }
+
+    # ================================================================== triage
+
+    def _triage(
+        self,
+        opens: Sequence[Dict[str, Any]],
+        radius: float = 1.5,
+        probe_seconds: float = 1.0,
+        layers: Optional[Sequence[str]] = None,
+        other_net_cost: float = 20.0,
+    ) -> List[Dict[str, Any]]:
+        """Classify each open (wishlist Router speed plan #4): the pad ends' way out
+        (``classify_pad_exit``), then one relaxed A* probe between the ends (other nets'
+        unlocked copper a cost). Returns one row per open: ``{net, a, b, lengthMm, class,
+        why?, blockers?, crossedNets?, seconds}``."""
+        import pcbnew
+
+        board = self.board
+        rules = cg.Rules(board, self._board_path())
+        shapes, cu = cg.collect_copper(board, pcbnew)
+        corridors = corridor_zone_shapes(board, cu)
+        try:
+            from commands import astar_router
+
+            relaxed = getattr(astar_router, "relaxed_path", None)
+        except Exception:
+            relaxed = None
+        # pad -> nets of its footprint, for the pin-order test
+        fp_nets: Dict[str, Set[str]] = {}
+        rows: List[Dict[str, Any]] = []
+        exits: Dict[Tuple[str, str], Optional[str]] = {}
+        for op in opens:
+            t0 = time.time()
+            pts = [tuple(p) for p in (op.get("points") or [])][:2]
+            net = op.get("net") or ""
+            row: Dict[str, Any] = {"net": net}
+            if len(pts) == 2:
+                row.update(
+                    a=[round(pts[0][0], 2), round(pts[0][1], 2)],
+                    b=[round(pts[1][0], 2), round(pts[1][1], 2)],
+                    lengthMm=round(math.dist(pts[0], pts[1]), 1),
+                )
+            ends = []
+            for xy in pts:
+                hit = self._pad_at(net, (float(xy[0]), float(xy[1])), 1)
+                ends.append(hit)
+            cls: Optional[str] = None
+            for hit in ends:
+                if hit is None:
+                    continue
+                fp, pad = hit
+                key = (fp.GetReference(), str(pad.GetNumber()))
+                if key not in exits:
+                    exits[key] = classify_pad_exit(board, pad, radius, rules, shapes, corridors)
+                why = exits[key]
+                if why and why != "rip":
+                    cls = why
+                    row["pin"] = f"{key[0]}.{key[1]}"
+                    break
+                if why == "rip":
+                    cls = "rip"
+                    row["pin"] = f"{key[0]}.{key[1]}"
+            if cls is None or cls == "rip":
+                probe: Optional[Dict[str, Any]] = None
+                if callable(relaxed) and len(pts) == 2:
+                    try:
+                        probe = relaxed(
+                            board,
+                            net,
+                            frm={"x": pts[0][0], "y": pts[0][1]},
+                            to={"x": pts[1][0], "y": pts[1][1]},
+                            other_net_cost=other_net_cost,
+                            layers=list(layers) if layers else None,
+                            max_seconds=probe_seconds,
+                        )
+                    except Exception as exc:
+                        row["probeError"] = str(exc)[:120]
+                if probe is not None and not probe.get("success"):
+                    why = str(probe.get("errorDetails") or probe.get("message") or "")
+                    if "time limit" in why.lower() or "timed out" in why.lower():
+                        row["probe"] = "time limit"
+                        cls = cls or "far"
+                    elif not probe.get("alreadyConnected"):
+                        cls = "walled"
+                        row["why"] = why.strip().splitlines()[0][:140] if why else None
+                elif probe is not None:
+                    crossed = probe.get("crossedNets") or {}
+                    if crossed:
+                        row["crossedNets"] = sorted(crossed)[:6]
+                    refs = [h[0].GetReference() for h in ends if h is not None]
+                    if len(refs) == 2 and refs[0] != refs[1] and crossed:
+                        for r_ in refs:
+                            if r_ not in fp_nets:
+                                fpo = board.FindFootprintByReference(r_)
+                                fp_nets[r_] = {
+                                    p.GetNetname() or "" for p in (fpo.Pads() if fpo else [])
+                                }
+                        both = fp_nets[refs[0]] & fp_nets[refs[1]]
+                        sib = sorted(n for n in crossed if n in both and not _is_ground(n))
+                        if sib:
+                            cls = "pinOrder"
+                            row["siblings"] = sib[:4]
+                    if cls is None:
+                        cls = "rip" if crossed else "far"
+                cls = cls or "far"
+            row["class"] = cls
+            row["seconds"] = round(time.time() - t0, 2)
+            rows.append(row)
+        return rows
+
+    def triage_opens(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Read-only: classify every open (``board_opens``: KiCad's connectivity, no DRC) as
+        far / rip (router work) or boxedLocked / boxedCorridor / boxedPads / walled / pinOrder
+        (no router time fixes them) with the fix for each class."""
+        if self.board is None:
+            return _fail("No board is loaded", "Load or create a board first")
+        t0 = time.time()
+        try:
+            nets = params.get("nets")
+            if nets is not None and (
+                not isinstance(nets, list) or not all(isinstance(n, str) for n in nets)
+            ):
+                raise ValueError("nets must be a list of net names")
+            radius = _num(params, "radius", 1.5, 0.3, 10.0)
+            probe = _num(params, "probeSeconds", 1.0, 0.1, 30.0)
+            max_opens = _int(params, "maxOpens", 60, 1, 2000)
+            layers = params.get("signalLayers")
+            if layers is not None and (
+                not isinstance(layers, list) or not all(isinstance(x, str) for x in layers)
+            ):
+                raise ValueError("signalLayers must be a list of layer names")
+            planes = params.get("includePlaneNets") is True
+        except ValueError as exc:
+            return _fail("Invalid triage_opens request", str(exc))
+        try:
+            opens = board_opens(self.board, nets)
+            if not planes and nets is None:
+                skip = self._inner_plane_nets()
+                opens = [o for o in opens if o["net"] not in skip]
+            total = len(opens)
+            opens = sorted(opens, key=lambda o: cgeom.open_length(o))[:max_opens]
+            rows = self._triage(opens, radius, probe, layers)
+        except Exception as exc:
+            logger.exception("triage_opens failed")
+            return _fail("triage_opens failed", f"{type(exc).__name__}: {exc}")
+        counts: Dict[str, int] = defaultdict(int)
+        for r in rows:
+            counts[r["class"]] += 1
+        order = {c: i for i, c in enumerate(TRIAGE_FIX)}
+        rows.sort(key=lambda r: (order.get(r["class"], 99), r["net"]))
+        detail = str(params.get("detail") or "summary")
+        limit = resolve_limit(params, default=20)
+        out: Dict[str, Any] = {
+            "success": True,
+            "opens": total,
+            "triaged": len(rows),
+            "counts": dict(counts),
+            "routable": sum(counts[c] for c in TRIAGE_ROUTABLE),
+            "fixes": {c: TRIAGE_FIX[c] for c in counts if c in TRIAGE_FIX},
+            "items": rows if detail == "full" else rows[:limit],
+            "seconds": round(time.time() - t0, 1),
+        }
+        if limit is not None and detail != "full" and len(rows) > limit:
+            out["itemsOmitted"] = len(rows) - limit
+        if total > len(rows):
+            out["notTriaged"] = total - len(rows)
+        out["message"] = (
+            f"{len(rows)} open(s) triaged in {out['seconds']} s: "
+            + ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1]))
+            + f"; {out['routable']} worth router time"
+        )
+        return out
+
     # ================================================================== complete_opens
 
     def complete_opens(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -1382,6 +1997,7 @@ class CompletionCommands:
         ):
             return self._parallel(params, cfg)
         t0 = time.time()
+        cfg["_deadline"] = t0 + cfg["maxSeconds"]
         before, opens = self._measure(cfg["drcTimeout"])
         if before.get("realOpens") is None:
             return _fail("complete_opens: the DRC measure failed", before.get("error"))
@@ -1389,14 +2005,22 @@ class CompletionCommands:
         records: List[Dict[str, Any]] = []
         windows_run = kept = 0
         no_route: Set[str] = set()
+        cfg["_noRoute"] = no_route  # the A* polish skips these nets in later windows (#93)
         notes: List[str] = []
+        warnings = self._neck_warnings()
         reverted: Dict[Any, int] = {}  # window -> times it was tried and reverted
+        # MCP_ISSUES #93: windows another candidate (route_board) already reverted
+        skip_keys = _read_window_keys(cfg.get("skipWindowsFile"))
+        triage_rows: Dict[Any, Dict[str, Any]] = {}
+        held: List[Dict[str, Any]] = []  # opens triage kept away from the router
+        stopped: Optional[str] = None
         for rnd in range(cfg["rounds"]):
             if before["realOpens"] == 0:
                 break
-            windows = self._windows(opens, cfg, no_route)
+            route_opens = self._triaged(opens, cfg, triage_rows, held, notes)
+            windows = self._windows(route_opens, cfg, no_route)
             if params.get("dryRun"):
-                return {
+                out_dry: Dict[str, Any] = {
                     "success": True,
                     "dryRun": True,
                     "before": _brief(before),
@@ -1411,17 +2035,39 @@ class CompletionCommands:
                     "windowCount": len(windows),
                     "seconds": round(time.time() - t0, 1),
                 }
+                if triage_rows:
+                    out_dry["triage"] = _triage_summary(triage_rows, held)
+                if warnings:
+                    out_dry["warnings"] = warnings
+                return out_dry
             if not windows:
                 break
             kept_round = False
             for k, w in enumerate(windows):
-                if time.time() - t0 > cfg["maxSeconds"]:
-                    notes.append("stopped at maxSeconds")
+                stopped = self._stop_reason(cfg)
+                if stopped:
+                    notes.append(f"stopped before window {k + 1} of round {rnd + 1}: {stopped}")
                     break
+                fkey = _window_file_key(w)
+                if fkey in skip_keys:
+                    rec = {
+                        "window": f"r{rnd}w{k}",
+                        "kind": w["kind"],
+                        "openNets": list(w.get("nets") or [w.get("net")]),
+                        "kept": False,
+                        "skipped": "reverted with the same nets and box in another candidate",
+                    }
+                    records.append(rec)
+                    self._log({"tool": "complete_opens", **rec})
+                    continue
                 wkey = _window_key(w)
                 widened = reverted.get(wkey, 0)
-                wcfg = _widened(cfg, widened)
                 for att in range(cfg["attempts"]):
+                    if att and self._stop_reason(cfg):
+                        break
+                    # after a revert the same autoroute would give the same result: every
+                    # retry escalates (wider rip, unlockRadius for the polish), #81/#93
+                    wcfg = _widened(cfg, widened + att)
                     label = f"r{rnd}w{k}" + (f"a{att}" if cfg["attempts"] > 1 else "")
                     self._progress(
                         f"round {rnd + 1}/{cfg['rounds']} window {k + 1}/{len(windows)} "
@@ -1432,22 +2078,34 @@ class CompletionCommands:
                     res = self._window(w, before, wcfg, label)
                     windows_run += 1
                     rec = dict(res["record"], round=rnd, attempt=att, t=round(time.time() - t0))
-                    if widened:
-                        rec["widened"] = widened
-                    records.append(rec)
-                    self._log({"tool": "complete_opens", **rec})
+                    if widened + att:
+                        rec["widened"] = widened + att
                     no_route |= set(res.get("noRoute") or [])
                     if res["kept"]:
                         kept += 1
                         kept_round = True
                         before = res["after"]
                         opens = res["opens"] or opens
+                        state = self._save_state(cfg, kept, label, before)
+                        if state:
+                            rec["state"] = state
+                    records.append(rec)
+                    self._log({"tool": "complete_opens", **rec})
+                    b_, a_ = (rec.get("before") or {}), (rec.get("after") or {})
+                    self._progress(
+                        f"window {label}: real opens {b_.get('realOpens')} -> "
+                        f"{a_.get('realOpens')}, DRC {b_.get('drcErrorCount')} -> "
+                        f"{a_.get('drcErrorCount')}, {'kept' if res['kept'] else 'reverted'} "
+                        f"({rec.get('seconds')} s)"
+                    )
+                    if res["kept"]:
                         break
                 else:
-                    reverted[wkey] = widened + 1
+                    reverted[wkey] = widened + cfg["attempts"]
+                    _append_window_key(cfg.get("skipWindowsFile"), fkey)
                 if before["realOpens"] == 0:
                     break
-            if not kept_round:
+            if stopped or not kept_round:
                 break
             # the last kept window's measure holds the endpoints of what is left
         out: Dict[str, Any] = {
@@ -1460,13 +2118,21 @@ class CompletionCommands:
         }
         if before.get("openNets"):
             out["openNets"] = before["openNets"]
+        if triage_rows:
+            out["triage"] = _triage_summary(triage_rows, held)
         out.update(self._reply_items(params, records, "log"))
+        if stopped:
+            out["stoppedEarly"] = stopped
         if notes:
             out["notes"] = notes
+        if warnings:
+            out["warnings"] = warnings
         out["message"] = (
             f"real opens {start['realOpens']} -> {before['realOpens']}, DRC errors "
             f"{start.get('drcErrorCount')} -> {before.get('drcErrorCount')}; {kept} of {windows_run} window(s) kept"
         )
+        if held:
+            out["message"] += f"; {len(held)} open(s) held back by triage (see triage.fixes)"
         self._log(
             {
                 "tool": "complete_opens",
@@ -1478,6 +2144,109 @@ class CompletionCommands:
         if kept == 0:
             out["_skipAutoSave"] = True
         return out
+
+    # ------------------------------------------------------------------ run helpers
+
+    def _neck_warnings(self) -> List[str]:
+        try:
+            from utils.neck_preflight import neck_down_preflight
+
+            return list(neck_down_preflight(self.board, self._board_path()).get("warnings") or [])
+        except Exception as exc:
+            logger.debug(f"completion: neck-down preflight skipped: {exc}")
+            return []
+
+    @staticmethod
+    def _stop_reason(cfg: Dict[str, Any]) -> Optional[str]:
+        """Why no new window may start: job_cancel (route_board's stop file) or the run's
+        deadline (maxSeconds, route_board finishBudget) -- #95."""
+        stop = cfg.get("stopFile")
+        if stop and os.path.exists(str(stop)):
+            return "cancelled"
+        deadline = cfg.get("_deadline")
+        if deadline and time.time() > float(deadline):
+            return "maxSeconds"
+        return None
+
+    def _save_state(
+        self, cfg: Dict[str, Any], n: int, label: str, after: Dict[str, Any]
+    ) -> Optional[str]:
+        """MCP_ISSUES #95: the board after every kept window, ``stateDir/<prefix>_wNN.kicad_pcb``,
+        with a ``windows.jsonl`` line {state, window, after} so a cancelled or killed run can
+        still hand back its best board."""
+        folder = cfg.get("stateDir")
+        if not folder:
+            return None
+        try:
+            from commands.autoroute_pipeline import serialize_board
+
+            os.makedirs(str(folder), exist_ok=True)
+            path = os.path.join(
+                str(folder), f"{cfg.get('statePrefix') or 'complete_opens'}_w{n:02d}.kicad_pcb"
+            )
+            tmp = path + ".tmp"
+            if not serialize_board(self.board, tmp):
+                return None
+            os.replace(tmp, path)
+            with open(
+                os.path.join(str(folder), "windows.jsonl"), "a", encoding="utf-8", newline=""
+            ) as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "state": path,
+                            "window": label,
+                            "after": _brief(after),
+                            "t": round(time.time(), 1),
+                        }
+                    )
+                    + "\n"
+                )
+            return path
+        except Exception as exc:
+            logger.warning(f"completion: could not save the window state: {exc}")
+            return None
+
+    def _triaged(
+        self,
+        opens: List[Dict[str, Any]],
+        cfg: Dict[str, Any],
+        rows: Dict[Any, Dict[str, Any]],
+        held: List[Dict[str, Any]],
+        notes: List[str],
+    ) -> List[Dict[str, Any]]:
+        """Wishlist Router speed plan #4: classify the opens (cached per open) and, with triage
+        'skip', hand only far / rip opens to the windows."""
+        if cfg.get("triage", "skip") == "off" or not opens:
+            return opens
+        todo = [o for o in opens if _open_key(o) not in rows]
+        if todo:
+            try:
+                for op, row in zip(
+                    todo,
+                    self._triage(
+                        todo,
+                        radius=float(cfg.get("triageRadius", 1.5)),
+                        layers=cfg["signalLayers"],
+                        other_net_cost=float(cfg.get("otherNetCost", 20.0)),
+                    ),
+                ):
+                    rows[_open_key(op)] = row
+            except Exception as exc:
+                logger.warning(f"completion: triage failed: {exc}")
+                if "triage failed" not in " ".join(notes):
+                    notes.append(f"triage failed ({type(exc).__name__}); every open was routed")
+                return opens
+        if cfg.get("triage") != "skip":
+            return opens
+        keep = []
+        for op in opens:
+            hit = rows.get(_open_key(op))
+            if hit is None or hit.get("class") in TRIAGE_ROUTABLE:
+                keep.append(op)
+            elif hit not in held:
+                held.append(hit)
+        return keep
 
     def _windows(
         self, opens: List[Dict[str, Any]], cfg: Dict[str, Any], no_route: Set[str]
@@ -2160,7 +2929,8 @@ class CompletionCommands:
             fan_box = (cx - 5, cy - 5, cx + 5, cy + 5)
             rec["fanoutVias"] = self._fanout(fan_box)
             nets = sorted(hit | set(job["nets"]))
-            rec["autoroute"] = self._autoroute(nets, cfg) if cfg["budget"] > 0 else None
+            label = f"boxed_{job['ref']}.{job['pad']}"
+            rec["autoroute"] = self._autoroute(nets, cfg, label) if cfg["budget"] > 0 else None
             order = [job["net"]] + [x for x in nets if x != job["net"]]
             rec["polish"] = {k: v for k, v in self._polish(order, cfg).items() if v}
             rec["corridorsRebuilt"] = self._rebuild(susp)
@@ -2193,6 +2963,9 @@ class CompletionCommands:
             "layersAllowed": list(cfg["signalLayers"]),
             "maxSeconds": max(60.0, float(cfg.get("polishSeconds", POLISH_SECONDS)) * 4),
         }
+        if cfg.get("unlockRadius") and self._supports("route_connection", "unlockRadius"):
+            p["unlockRadius"] = float(cfg["unlockRadius"])
+            rec["unlockRadius"] = p["unlockRadius"]
         if self._supports("route_connection", "rerouteWith"):
             p["rerouteWith"] = "freerouting"
             p["rerouteSeconds"] = int(cfg["budget"]) or 900
@@ -2228,6 +3001,7 @@ class CompletionCommands:
             return self._async("resolve_boxed_pins", params, cfg["maxSeconds"] + cfg["budget"])
         self._setup_log(params)
         t0 = time.time()
+        cfg["_deadline"] = t0 + cfg["maxSeconds"]
         before, opens = self._measure(cfg["drcTimeout"])
         if before.get("realOpens") is None:
             return _fail("resolve_boxed_pins: the DRC measure failed", before.get("error"))
@@ -2248,7 +3022,7 @@ class CompletionCommands:
         records: List[Dict[str, Any]] = []
         kept = 0
         for k, job in enumerate(jobs):
-            if time.time() - t0 > cfg["maxSeconds"] or not before["realOpens"]:
+            if self._stop_reason(cfg) or not before["realOpens"]:
                 break
             self._progress(
                 f"boxed pin {k + 1}/{len(jobs)} {job['ref']}.{job['pad']} ({job['net']}); real opens {before['realOpens']}"
@@ -2261,7 +3035,7 @@ class CompletionCommands:
                 before = res["after"]
         if cfg["unboxed"] == "corridor" and cfg["corridor"]:
             for k, op in enumerate(unboxed):
-                if time.time() - t0 > cfg["maxSeconds"] or not before["realOpens"]:
+                if self._stop_reason(cfg) or not before["realOpens"]:
                     break
                 pts = op.get("points") or []
                 if len(pts) < 2:
@@ -2547,6 +3321,58 @@ def _cone_hit(cone: Dict[str, Any], seg: Sequence[Tuple[float, float]]) -> Optio
     return best
 
 
+def _open_key(op: Dict[str, Any]) -> Any:
+    pts = tuple((round(float(p[0]), 2), round(float(p[1]), 2)) for p in (op.get("points") or []))
+    return (op.get("net"), pts)
+
+
+def _triage_summary(rows: Dict[Any, Dict[str, Any]], held: List[Dict[str, Any]]) -> Dict[str, Any]:
+    counts: Dict[str, int] = defaultdict(int)
+    for r in rows.values():
+        counts[r.get("class") or "?"] += 1
+    out: Dict[str, Any] = {"counts": dict(counts), "heldBack": len(held)}
+    if held:
+        out["held"] = [
+            {k: r[k] for k in ("net", "class", "pin", "siblings", "why") if r.get(k)}
+            for r in held[:8]
+        ]
+        out["fixes"] = {
+            r["class"]: TRIAGE_FIX[r["class"]] for r in held if r.get("class") in TRIAGE_FIX
+        }
+    return out
+
+
+def _window_file_key(w: Dict[str, Any]) -> str:
+    """A window's identity across candidates (#93): kind, nets and the box on a 0.5 mm grid."""
+    nets = sorted(w.get("nets") or [w.get("net") or ""])
+    box = w.get("box")
+    if box is None and w.get("a") and w.get("b"):
+        box = list(w["a"]) + list(w["b"])
+    grid = [round(float(v) * 2) / 2 for v in box] if box else None
+    return json.dumps([w.get("kind"), nets, grid])
+
+
+def _read_window_keys(path: Optional[str]) -> Set[str]:
+    if not path or not os.path.isfile(path):
+        return set()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return {line.strip() for line in fh if line.strip()}
+    except OSError:
+        return set()
+
+
+def _append_window_key(path: Optional[str], key: str) -> None:
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8", newline="") as fh:
+            fh.write(key + "\n")
+    except OSError:
+        pass
+
+
 def _window_key(w: Dict[str, Any]) -> Any:
     """What makes two windows the same try: kind, nets and (rounded) box."""
     nets = tuple(sorted(w.get("nets") or [w.get("net") or ""]))
@@ -2562,10 +3388,14 @@ def _widened(cfg: Dict[str, Any], times: int) -> Dict[str, Any]:
     """
     if times <= 0:
         return cfg
+    unlock = cfg.get("unlockRadius")
     return dict(
         cfg,
         corridorMm=min(5.0, float(cfg["corridorMm"]) * 1.4**times),
         margin=min(50.0, float(cfg["margin"]) + times),
+        # the A* polish may also free locked copper next to the stuck pin (route_connection
+        # unlockRadius, when the build has it); unlockRadius 0 turns that off
+        _unlockRadius=(1.0 * times if unlock is None else float(unlock)) or None,
     )
 
 
@@ -2573,8 +3403,10 @@ def completion_routes(iface: Any) -> Dict[str, Callable[[Dict[str, Any]], Dict[s
     cmds = CompletionCommands(iface)
     return {
         "plan_escapes": cmds.plan_escapes,
+        "audit_escapes": cmds.audit_escapes,
         "complete_opens": cmds.complete_opens,
         "resolve_boxed_pins": cmds.resolve_boxed_pins,
         "apply_escape_template": cmds.apply_escape_template,
         "resolve_hotspot": cmds.resolve_hotspot,
+        "triage_opens": cmds.triage_opens,
     }

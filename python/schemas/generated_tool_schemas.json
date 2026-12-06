@@ -703,7 +703,7 @@
         },
         "edgeMargin": {
           "type": "number",
-          "description": "Keep-out from the board edge in mm (default 0.5)."
+          "description": "Gap between a via's copper and the board edge in mm (default 0.5)."
         },
         "maxVias": {
           "type": "integer",
@@ -2687,6 +2687,365 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "audit_copper_geometry": {
+    "name": "audit_copper_geometry",
+    "description": "Read-only scan for same-net copper debris that DRC and cleanup_dangling do not see (same-net overlap is legal): freeEnds (a track end touching nothing at its exact point), overshoots (a free end whose track runs past a junction, e.g. 0.05-2 mm past a via or pad centre), offCentreVia (a track end inside a via more than 0.03 mm from its centre: the via moved, the end stayed), duplicates (a segment lying on another same-net segment of the same layer and at least its width: doubled routes), nearZero (segments under 0.01 mm), acuteCorners (two ends meeting at under 89 degrees away from pads and vias: V spikes) and islands (same-net copper connected to no pad; plane nets left out). Exact pad shapes, zone fills and KiCad's connectivity rules (track ends by anchor-in-shape, pads/vias by copper overlap). Returns {counts, total, items:{category:[{net, layer, uuid, at, ...}]}, topNets, seconds}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only these nets (default: every net)"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                },
+                "x2": {
+                  "type": "number"
+                },
+                "y2": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x1",
+                "y1",
+                "x2",
+                "y2"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "x0": {
+                  "type": "number"
+                },
+                "y0": {
+                  "type": "number"
+                },
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x0",
+                "y0",
+                "x1",
+                "y1"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "Only copper touching this rectangle {x1,y1,x2,y2} (mm)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "items",
+            "full"
+          ],
+          "description": "'summary' (default): counts + the first `limit` rows; 'full': every row"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max rows listed per category (default 10)"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "audit_escapes": {
+    "name": "audit_escapes",
+    "description": "Read-only escape audit for fine-pitch ICs (QFP/QFN/TSSOP, pitch <= maxPitch), meant right after placement or after tier 0 (decaps + plane fan-out), before routing time is spent. Per bare pin (no copper of its net yet; plane pins left out): the free centre-line space on the pin's layer inside the IC pad box + radius (other-net pads/tracks/vias inflated by clearance + width/2) is split into pieces; the pin is 'out' if its piece reaches the region edge or a same-net pad of another part, 'via' if its piece holds a legal via site whose piece on the other outer layer reaches the edge, else 'boxed' with the parts/nets walling it in (blockers). Per package side: cut lines at cuts mm beyond the pad tips; capacity = tracks that fit through the free length per outer layer, demand = the side's bare pins whose net has no pad before the cut; 'short' cuts name what eats the length. Fix boxed pins / short sides by moving the named parts before routing. Returns {boxed, shortSides:['U201:W'], refs:{REF:{pins, audited, out, via, boxed, boxedPins:[{pin, net, blockers, pocketMm2, note}], viaOnly, sides:[{side, bare, cuts:[{d, demand, cap:{F,B}, short?, blockers?}]}]}}}; detail 'summary' (default) keeps only short sides, 'sides' all sides, 'full' adds every pin row.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "ICs to audit (default: every fine-pitch IC)"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                },
+                "x2": {
+                  "type": "number"
+                },
+                "y2": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x1",
+                "y1",
+                "x2",
+                "y2"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "x0": {
+                  "type": "number"
+                },
+                "y0": {
+                  "type": "number"
+                },
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x0",
+                "y0",
+                "x1",
+                "y1"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "Only ICs with a pad inside this rectangle {x1,y1,x2,y2} (mm)"
+        },
+        "radius": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "How far past the pad box a pin must get to count as out, mm (default 3)"
+        },
+        "cuts": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "description": "Distances beyond the pad tips for the side capacity cuts, mm (default [0.5, 1, 2, 3])"
+        },
+        "onlyBare": {
+          "type": "boolean",
+          "description": "Audit only pins without copper of their net (default true; false: every used pin)"
+        },
+        "maxPitch": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Largest pad pitch counted as fine pitch in mm (default 0.66)"
+        },
+        "smallParts": {
+          "type": "boolean",
+          "description": "Also audit the pads of parts with <= 3 pads (ESD diodes, decaps, series resistors) inside the audit region: rows marked neighbour, counted in neighbours (default true). Fine-pitch connectors (a USB-C 0.5 mm row) are audited like ICs"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "sides",
+            "full"
+          ],
+          "description": "summary: short sides only; sides: every side and cut; full: plus every pin row"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "audit_jlc_preview": {
+    "name": "audit_jlc_preview",
+    "description": "Check JLC's placement-preview screenshots for rotation and polarity errors (MCP_ISSUES #137, wishlist #23). Each image is mapped to board mm (by the board outline found in the image, or two calibration points); the pin-1 dots (default: magenta/pink, dotColor) of JLC's part models are matched to the parts on the board, and each dot's angle about the part centre is compared with the board's pin 1. Polarity marks (markColor) are checked on diodes (cathode = pad 2? -> + mark) and polarised caps. Parts off by more than toleranceDeg get a suggested correction, merged with the CPL's (cplPath) or the rotation rules' current one: suggestedLcscRotationOverrides {LCSC: deg} for fab_package options.lcscRotationOverrides, and per ref. Records the result under jlcPreviewAudit in <board>.kicad_mcp.json (record:false to skip) for order_check. Needs Pillow and numpy. Read-only.\nReturns {counts{parts, matched, ok, off, polarityWrong, noDot}, images[], suggestedLcscRotationOverrides, suggestedRotationOverrides, parts[] (first limit), polarity[]}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "images": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "side": {
+                        "type": "string",
+                        "enum": [
+                          "top",
+                          "bottom"
+                        ]
+                      },
+                      "calibration": {
+                        "type": "object",
+                        "properties": {
+                          "points": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "px": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "number"
+                                  }
+                                },
+                                "mm": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "number"
+                                  }
+                                }
+                              },
+                              "required": [
+                                "px",
+                                "mm"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "description": "Two points: image pixel [x,y] and board mm [x,y]"
+                          }
+                        },
+                        "required": [
+                          "points"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "path"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          ],
+          "description": "Screenshot path(s) of JLC's placement preview (PNG/JPG)"
+        },
+        "boardPath": {
+          "type": "string",
+          "description": "The ordered .kicad_pcb"
+        },
+        "cplPath": {
+          "type": "string",
+          "description": "The uploaded CPL (default: rotations from fab_package's rules and settings)"
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "top",
+            "bottom"
+          ],
+          "description": "Side shown (default top)"
+        },
+        "toleranceDeg": {
+          "type": "number",
+          "description": "Angle error still ok (default 20)"
+        },
+        "refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only these refs"
+        },
+        "dotColor": {
+          "type": "object",
+          "properties": {
+            "rMin": {
+              "type": "number"
+            },
+            "bMin": {
+              "type": "number"
+            },
+            "gMax": {
+              "type": "number"
+            }
+          },
+          "additionalProperties": false,
+          "description": "RGB thresholds of the pin-1 dot (default r>=190, b>=190, g<=110)"
+        },
+        "markColor": {
+          "type": "object",
+          "properties": {
+            "rMin": {
+              "type": "number"
+            },
+            "bMin": {
+              "type": "number"
+            },
+            "gMax": {
+              "type": "number"
+            }
+          },
+          "additionalProperties": false,
+          "description": "RGB thresholds of polarity marks (default: as dotColor)"
+        },
+        "boardBBoxMm": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "description": "[x0, y0, x1, y1] of the board area shown (default: Edge.Cuts bbox)"
+        },
+        "record": {
+          "type": "boolean",
+          "description": "Save the result for order_check (default true)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Parts listed (default 10)"
+        }
+      },
+      "required": [
+        "images",
+        "boardPath"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "audit_via_nets": {
     "name": "audit_via_nets",
     "description": "Compare every via's net in the saved board with a reference board (a .kicad_pcb file or a git revision such as HEAD) and list vias whose net changed, plus vias added, removed or moved. KiCad can silently change a via's net on save (e.g. to a surrounding zone's net, or after an autorouter import), and DRC does not flag it because the board stays self-consistent. Run after saving, autorouting or importing a session.",
@@ -3591,7 +3950,8 @@
                 "type": "number"
               },
               "layer": {
-                "type": "string"
+                "type": "string",
+                "description": "Target side: F.Cu or B.Cu (the board's own names for these layers also work). Flips the component if needed."
               }
             },
             "additionalProperties": false
@@ -3668,6 +4028,101 @@
       "required": [
         "schematicPath",
         "updates"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "buy_list": {
+    "name": "buy_list",
+    "description": "Shopping list of what JLC does not fit (wishlist #26): the hand-solder CSV of the last fab_package run plus the project's offBoardItems (cables, knobs, battery holders: saved under fabPackage in <board>.kicad_mcp.json), with quantity = per board x boards + spares, live JLC/LCSC stock and price (catalog fallback, dated), and a verdict per line (ok / SHORT: buy elsewhere / UNSOURCED / buy at <where>). Writes <board>_BUY_LIST.csv and <board>_LCSC_cart.csv (LCSC cart upload: LCSC Part Number, Quantity, Customer Remarks) into the package folder, and records jlcBuyList for order_check.\nReturns {counts{lines, lcscCart, unsourced, cartCost}, stock{source, checkedAt}, files{buyList, lcscCart}, lines[] (unsourced first, first limit)}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "boardPath": {
+          "type": "string",
+          "description": "The packaged .kicad_pcb"
+        },
+        "handSolderCsv": {
+          "type": "string",
+          "description": "Hand-solder CSV (default: the last fab_package run's)"
+        },
+        "offBoardItems": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "item": {
+                "type": "string"
+              },
+              "lcsc": {
+                "type": "string"
+              },
+              "qtyPerSet": {
+                "type": "integer"
+              },
+              "where": {
+                "type": "string",
+                "description": "Shop when not LCSC, e.g. 'Digikey'"
+              },
+              "note": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "item"
+            ],
+            "additionalProperties": false
+          },
+          "description": "Replaces the saved list (saved unless persist:false)"
+        },
+        "boards": {
+          "type": "integer",
+          "description": "Sets ordered (default: fabPackage.boards or 5)"
+        },
+        "sparesPercent": {
+          "type": "number",
+          "description": "Extra per line in % (default 10)"
+        },
+        "minSpares": {
+          "type": "integer",
+          "description": "At least this many extra (default 1)"
+        },
+        "liveStock": {
+          "type": "boolean",
+          "description": "Live JLC stock/price (default true)"
+        },
+        "outputDir": {
+          "type": "string",
+          "description": "Default: the last package's folder"
+        },
+        "dbPath": {
+          "type": "string",
+          "description": "JLC catalog for the fallback"
+        },
+        "persist": {
+          "type": "boolean",
+          "description": "Save offBoardItems (default true)"
+        },
+        "record": {
+          "type": "boolean",
+          "description": "Record jlcBuyList (default true)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Lines listed (default 15)"
+        }
+      },
+      "required": [
+        "boardPath"
       ],
       "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
@@ -3973,7 +4428,7 @@
   },
   "check_courtyard_overlaps": {
     "name": "check_courtyard_overlaps",
-    "description": "Detect courtyard overlaps between footprints and (optionally) flag courtyards that extend past the board outline. Accepts a `positions` dict of hypothetical placements so an AI can validate a proposed move_component / place_component before committing it. Courtyards are compared on the same board side only; a through-hole part's pins count on both sides (such an overlap carries throughHole: true). Returns overlap pairs with intersection extents (mm) and per-component boundary violations.",
+    "description": "Detect courtyard overlaps between footprints (exact courtyard polygons of the board in memory, as KiCad's DRC sees them; touching is not an overlap) and (optionally) flag courtyards that extend past the board outline. Accepts a `positions` dict of hypothetical placements so an AI can validate a proposed move_component / place_component before committing it. Courtyards are compared on the same board side only; a through-hole part's pins count on both sides (such an overlap carries throughHole: true). Returns overlap pairs with intersection extents (mm) and per-component boundary violations.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3994,7 +4449,11 @@
           "items": {
             "type": "string"
           },
-          "description": "Limit the check to these refs (default: every footprint on the board)."
+          "description": "Report only overlaps involving these refs; every other footprint stays an obstacle (default: every footprint)."
+        },
+        "onlyAmong": {
+          "type": "boolean",
+          "description": "Compare the refs only with each other (the old refs behaviour)"
         },
         "margin": {
           "type": "number",
@@ -4035,6 +4494,48 @@
           ],
           "additionalProperties": false,
           "description": "Optional board outline bbox override. Default: derived from Edge.Cuts."
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "check_crystal": {
+    "name": "check_crystal",
+    "description": "Read-only crystal placement check (BC_Player v3: the TUSB9261 crystal had XI routed 22 mm with two vias until it was turned 180). Per crystal (Y*/X* parts, Crystal/Resonator/Oscillator footprints, or a frequency value): its IC, per XI/XO net the IC pin and crystal pad, straight and routed length and vias, whether the pin order is the reverse of the pad order (the straight links cross), every quarter turn of the crystal scored (crossed, link length) with suggestedRotation, load caps and their distance to their pad, and the ground pad's distance to the IC ground. problems lists what is over maxLengthMm / maxLoadCapMm, vias on XI/XO and crossed links.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Crystals to check (default: all found)"
+        },
+        "ic": {
+          "type": "string",
+          "description": "The IC the crystal serves (default: found)"
+        },
+        "maxLengthMm": {
+          "type": "number",
+          "description": "Routed XI/XO length limit (default 10)"
+        },
+        "maxLoadCapMm": {
+          "type": "number",
+          "description": "Load cap to pad limit in mm (default 3)"
+        },
+        "limit": {
+          "type": "number",
+          "description": "Items per list in the reply (default 10)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "full: every item of every list"
         }
       },
       "additionalProperties": false,
@@ -4354,7 +4855,7 @@
   },
   "check_placement_clearance": {
     "name": "check_placement_clearance",
-    "description": "Classify placement conflicts as body overlap, courtyard overlap, keepout violation, silk/text overlap or pad clearance. Parts on opposite board sides are compared only through their through-hole pins (which go through the board): a THT pin under the other part's courtyard or pads is reported with throughHole: true.",
+    "description": "Classify placement conflicts as body overlap (F.Fab/B.Fab body polygons; outlines says which outline each part used), courtyard overlap (exact courtyard polygons), keepout violation, silk/text overlap or pad clearance (exact pad copper per layer between different nets). Parts on opposite board sides are compared only through their through-hole pins (which go through the board): a THT pin under the other part's courtyard or pads is reported with throughHole: true.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4363,15 +4864,124 @@
           "items": {
             "type": "string"
           },
-          "description": "Optional component reference filter"
+          "description": "Report only conflicts involving these refs (every part stays an obstacle)"
+        },
+        "onlyAmong": {
+          "type": "boolean",
+          "description": "Compare the refs only with each other (the old refs filter)"
         },
         "margin": {
           "type": "number",
-          "description": "Extra bbox margin in mm for mechanical checks"
+          "description": "Extra margin in mm for mechanical checks"
         },
         "padClearance": {
           "type": "number",
-          "description": "Extra pad bbox clearance in mm"
+          "description": "Extra pad clearance in mm"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "check_region": {
+    "name": "check_region",
+    "description": "Fast in-memory clearance / short check of the copper in a box (a region DRC in well under a second, so a transaction can check itself without a 15-20 s kicad-cli DRC). Subjects: the tracks, arcs and vias touching region (or the listed items, or the copper of nets in the region); each is measured against every copper item around it with exact shapes (rounded-rectangle pads on KiCad's polygon) and the clearance KiCad's DRC requires (net classes, the project's .kicad_dru clearance rules, pads' own clearances, the board minimum). Kinds: short (other-net copper overlaps), clearance, hole (drill to other-net copper), holeToHole, edge (copper to board edge), keepout (track/via in a rule area forbidding it). Not checked: pad-to-pad clearance and zone fills (run_drc). Read-only. Returns {clean, violations, byKind, byNet, checked:{tracks, vias}, items:[{kind, net, other, layer, at, gapMm, requiredMm, item, uuids}], seconds}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "region": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                },
+                "x2": {
+                  "type": "number"
+                },
+                "y2": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x1",
+                "y1",
+                "x2",
+                "y2"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "x0": {
+                  "type": "number"
+                },
+                "y0": {
+                  "type": "number"
+                },
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x0",
+                "y0",
+                "x1",
+                "y1"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "Rectangle {x1,y1,x2,y2} (mm) whose copper is checked"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Track/via uuids (or 8+ character prefixes) to check instead of / within region"
+        },
+        "nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only the copper of these nets is checked"
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only copper on these layers is checked"
+        },
+        "margin": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 20,
+          "description": "How far around the box neighbours are collected, mm (default 2)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "items",
+            "full"
+          ],
+          "description": "'summary' (default): counts + the first `limit` rows; 'full': every row"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max rows listed (default 10)"
         }
       },
       "additionalProperties": false,
@@ -4646,9 +5256,56 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "check_variant": {
+    "name": "check_variant",
+    "description": "Check a candidate LCSC part before swapping it in for an out-of-stock one (wishlist #24): the current symbol's pins against the candidate's EasyEDA symbol pin by pin (pins{same, onlyCurrent, onlyCandidate, nameDiffers}); the candidate's EasyEDA footprint, imported into a scratch library (renumbered to the current symbol), against the current footprint pad by pad (footprint{same, pads, flagged}); stock and unit price (live when the fab tools provide a live stock helper, else the local JLC catalogue with its date: stockSource, cacheDate); and the catalogue attributes that differ (attributeDifferences, e.g. flash/RAM of an MCU). Writes nothing to the project.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "reference": {
+          "type": "string",
+          "description": "Reference of the part to replace, e.g. 'U201'"
+        },
+        "newLcsc": {
+          "type": "string",
+          "description": "Candidate LCSC number, e.g. 'C114410'"
+        },
+        "currentLcsc": {
+          "type": "string",
+          "description": "Current LCSC number (default: the symbol's LCSC field)"
+        },
+        "quantity": {
+          "type": "number",
+          "description": "Order quantity for the unit price (default 1)"
+        },
+        "liveStock": {
+          "type": "boolean",
+          "description": "Use a live stock helper when available (default true)"
+        },
+        "refresh": {
+          "type": "boolean",
+          "description": "Fetch the candidate from EasyEDA again"
+        },
+        "schematicPath": {
+          "type": "string",
+          "description": "Root schematic (default: the loaded board's)"
+        },
+        "boardPath": {
+          "type": "string",
+          "description": "Board whose project to use (default: loaded)"
+        }
+      },
+      "required": [
+        "reference",
+        "newLcsc"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "cleanup_dangling": {
     "name": "cleanup_dangling",
-    "description": "Trim dangling track stubs back to their last junction (pad, via, track or zone contact) instead of deleting whole segments, repeating along a stub chain, and remove vias that connect to nothing or only to one stub track (stitching vias inside a same-net zone are kept). Vias connected on one layer only (DRC via_dangling: the tracks enter and leave on the same layer, no pad, no same-net zone) are replaced by a plain joint of those tracks (replaceCornerVias, default true: nothing changes electrically and the via only cost a hole); each joined track is first checked against other-net copper with the exact clearance checker (net-class, .kicad_dru and own clearances, holes, board edge) and the via is kept when a joint would come too close (cornerViasKept, keptCornerVias). Stale fan-out (staleFanout): tracks/vias, often locked, that overlap another net's pad and touch no pad of their own net (their pad moved away; KiCad does not call them dangling because the end sits in pad copper, yet they are a short) are listed by default ('report'); 'remove' deletes the fan-out ones (vias, and tracks ending on a same-net via or at most 2 mm long), 'ignore' skips the check. Dangling ends are the ones KiCad's DRC reports (track_dangling). The result is checked against KiCad connectivity: if any net has more separate pad groups or the unconnected count rose, every change is rolled back (success=false, rolledBack=true). Units mm. Returns {removedTracks, trimmedTracks, removedVias, replacedCornerVias, keptCornerVias, unresolved, clearanceNew:{count, items} (moved tracks now closer to other-net copper than allowed), staleFanout:{count, removed, items}, connectivity:{unconnectedBefore,unconnectedAfter,netsWorse}, actions (first `limit`), saved, drc (with drcDelta)}.",
+    "description": "Trim dangling track stubs back to their last junction (pad, via, track or zone contact) instead of deleting whole segments, repeating along a stub chain, and remove vias that connect to nothing or only to one stub track (stitching vias inside a same-net zone are kept). Vias connected on one layer only (DRC via_dangling: the tracks enter and leave on the same layer, no pad, no same-net zone) are replaced by a plain joint of those tracks (replaceCornerVias, default true: nothing changes electrically and the via only cost a hole); each joined track is first checked against other-net copper with the exact clearance checker (net-class, .kicad_dru and own clearances, holes, board edge) and the via is kept when a joint would come too close (cornerViasKept, keptCornerVias). Stale fan-out (staleFanout): tracks/vias, often locked, that overlap another net's pad and touch no pad of their own net (their pad moved away; KiCad does not call them dangling because the end sits in pad copper, yet they are a short) are listed by default ('report'); 'remove' deletes the fan-out ones (vias, and tracks ending on a same-net via or at most 2 mm long), 'ignore' skips the check. Whole stale chains (MCP_ISSUES #127): a connected group of same-net tracks/vias with no pad or zone of its own net whose only pad contact is other nets' pads (e.g. after a re-net) is listed in staleFanout.chains and, with 'remove', removed whole, however long. Dangling ends are the ones KiCad's DRC reports (track_dangling). The result is checked against KiCad connectivity per net: a net with more separate pad groups (or, failing that, whose change raised the board's unconnected count) keeps its copper as it was and is listed in netsSkipped / connectivity.netsWorse; the other nets' changes stand (MCP_ISSUES #106). Only when every touched net is skipped: success=false, rolledBack=true. dryRun returns the plan (actions of the nets it would change, netsSkipped with the nets it would keep because they carry connectivity) with success=true and changes nothing. Inside a kicad_execute program the save is deferred: saved=false, saveDeferred=true (a save:false program never writes it). Units mm. Returns {removedTracks, trimmedTracks, removedVias, replacedCornerVias, keptCornerVias, unresolved, clearanceNew:{count, items} (moved tracks now closer to other-net copper than allowed), staleFanout:{count, removed, items, chains?:{count, items:[{net, count, lengthMm, overlaps, locked, uuids}]}}, connectivity:{unconnectedBefore,unconnectedAfter,netsWorse}, netsSkipped?, actions (first `limit`), saved, drc (with drcDelta)}.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4782,6 +5439,53 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "compare_footprints": {
+    "name": "compare_footprints",
+    "description": "Compare footprint b against a pad by pad (MCP_ISSUES #135, wishlist #21/#27). Each is 'Lib:Name', a .kicad_mod path, or a board reference ('board:J1' or 'J1', brought back to its library frame). b is turned in 90 degree steps and shifted for the best fit (pads matched by number when they share numbers, else by position); pads off by more than thresholdMm and size/drill/shape/type differences are flagged, graphics (silk/fab/courtyard outline sizes) and 3D models compared. Reply: {same, message, alignment{rotation, shiftMm, matchedBy}, pads{a, b, matched, onlyInA, onlyInB, maxOffsetMm, renumbered?}, flaggedCount, flagged[{pad, offset, offsetMm, differences}], layers (changed only), models?}; pairs with detail='full'.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string",
+          "description": "Reference footprint: 'Lib:Name', .kicad_mod path or board reference"
+        },
+        "b": {
+          "type": "string",
+          "description": "Footprint to check against a (same forms)"
+        },
+        "thresholdMm": {
+          "type": "number",
+          "description": "Pad offset that is flagged, mm (default 0.2)"
+        },
+        "align": {
+          "type": "boolean",
+          "description": "Find the best rotation/shift first (default true); false compares in place"
+        },
+        "projectPath": {
+          "type": "string",
+          "description": ".kicad_pro or project directory for the fp-lib-table (default: loaded board's)"
+        },
+        "limit": {
+          "type": "number",
+          "description": "Flagged pads listed (default 10)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "'full' adds every pad pair"
+        }
+      },
+      "required": [
+        "a",
+        "b"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "complete_opens": {
     "name": "complete_opens",
     "description": "Escape-first completion windows (spec 3.4; Long-running: use async). Measures the real opens (kicad-cli DRC, zones refilled, cable gaps between board outlines left out), clusters their endpoints (single linkage, clusterMm), and per cluster, one window at a time with a checkpoint: rips every unlocked track/via meeting the cluster box + margin (segments that only cross the box too; Freerouting never rips copper it did not create, #59), suspends power corridors in the box, plans escapes for the bare pins of fine-pitch ICs there (plan_escapes onlyBare/fixedAll, locked during the window), plane fan-out in the box, autoroute on the ripped nets + the box's pad nets (F/B, budget seconds), an A* polish (route_connection keepIf fewerUnconnected while the nets have opens), rebuilds the corridors, then keeps the window only if the real opens fell and DRC errors did not rise, else reverts. Long opens (ends more than clusterMm apart, or A* 'No route found' in an endpoint window) get a corridor window (corridor): a relaxed path along the connection, the unlocked copper of the nets it crosses ripped within corridorMm of it, the stuck net + those nets window-routed, A* polish, keep rule. attempts retries a reverted window; parallel runs a round's windows (x attempts) on board copies in the worker pool and merges the kept ones in sequence, each measured again. Windows are never batched. dryRun lists the windows. Returns {before:{realOpens, drcErrorCount}, after, windows, kept, seconds, log:[{window, kind, openNets|net, before, after, kept, reason, seconds}], openNets} or {jobId} with async. Long-running (can take minutes): pass async:true to get a jobId at once, then follow it with job_status (waitSeconds) or wait for notifyFile.",
@@ -4842,9 +5546,43 @@
           "exclusiveMinimum": 0,
           "description": "Largest pad pitch counted as fine pitch in mm (default 0.66)"
         },
+        "triage": {
+          "type": "string",
+          "enum": [
+            "skip",
+            "report",
+            "off"
+          ],
+          "description": "triage_opens before each round: 'skip' (default) sends only far / rip opens to windows and reports the rest with their fix; 'report' only reports; 'off'"
+        },
+        "triageRadius": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Pad exit radius of the triage in mm (default 1.5)"
+        },
+        "polishScope": {
+          "type": "string",
+          "enum": [
+            "open",
+            "all"
+          ],
+          "description": "A* polish only the window's open nets (default 'open') or every net the window ripped ('all')"
+        },
+        "stateDir": {
+          "type": "string",
+          "description": "Save the board after every kept window as <stateDir>/<statePrefix>_wNN.kicad_pcb, listed in <stateDir>/windows.jsonl (MCP_ISSUES #95)"
+        },
+        "statePrefix": {
+          "type": "string",
+          "description": "File name prefix of the saved states (default 'complete_opens')"
+        },
+        "skipWindowsFile": {
+          "type": "string",
+          "description": "Windows every attempt reverted are appended here; windows already listed are skipped (route_board shares one file between its candidates; MCP_ISSUES #93)"
+        },
         "dryRun": {
           "type": "boolean",
-          "description": "Measure and list the windows; change nothing"
+          "description": "Measure, triage and list the windows; change nothing"
         },
         "budget": {
           "type": "number",
@@ -4885,6 +5623,42 @@
         "logFile": {
           "type": "string",
           "description": "Append one JSON line per window/job (before/after, kept, seconds) to this file (relative: next to the board)"
+        },
+        "stallSeconds": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Stop a window's Freerouting attempt after this many seconds without a better pass (autoroute stallTimeout; default 150; 0 = off; MCP_ISSUES #93)"
+        },
+        "planeNetsInAutoroute": {
+          "type": "boolean",
+          "description": "Let the window autoroute route the inner-plane nets too (default false: they are left to fan-out; MCP_ISSUES #94)"
+        },
+        "budgetPerNet": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Freerouting seconds per window net: a window gets budgetPerNet x nets, at least minWindowBudget, at most budget (default 30; 0: always budget; MCP_ISSUES #81)"
+        },
+        "minWindowBudget": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Smallest Freerouting time of a window in seconds (default 120)"
+        },
+        "unlockRadius": {
+          "type": "number",
+          "minimum": 0,
+          "description": "route_connection unlockRadius for the A* polish and the boxed-pin fallback (locked other-net copper this close to the endpoints may be ripped; needs a route_connection that offers it, else ignored). Default: none on a window's first attempt, 1 mm per retry after a revert; given: every polish call; 0 = never"
+        },
+        "normalize": {
+          "type": "boolean",
+          "description": "normalize_copper on the window's nets before each keep measure (debris, stubs, duplicates; default true; MCP_ISSUES #131)"
+        },
+        "windowLogDir": {
+          "type": "string",
+          "description": "Keep each window's Freerouting log as <windowLogDir>/<window>.freerouting.log (MCP_ISSUES #95)"
+        },
+        "stopFile": {
+          "type": "string",
+          "description": "Stop at the next window boundary once this file exists (route_board's job_cancel)"
         },
         "async": {
           "type": "boolean",
@@ -5558,6 +6332,10 @@
         "portrait": {
           "type": "boolean",
           "description": "Portrait schematic sheet (default: landscape)"
+        },
+        "template": {
+          "type": "string",
+          "description": "Optional path to a template .kicad_pcb. Its copper layers, layer names and types are copied, and the design rules and net classes from the .kicad_pro next to it. Custom rules in a .kicad_dru are not copied."
         }
       },
       "required": [
@@ -9410,7 +10188,7 @@
   },
   "fab_package": {
     "name": "fab_package",
-    "description": "One-call JLCPCB fabrication package (MCP_ISSUES F3). Writes into outputDir: gerbers/ (all copper, mask, paste, silk, Edge.Cuts, job file, Excellon PTH/NPTH + Gerber X2 drill maps) and <board>_gerbers_JLCPCB.zip (only this run's plot files: files earlier runs wrote into gerbers/ are replaced, any other file there is named in a warning and never zipped or counted); <board>_BOM_JLCPCB.csv (Comment, Designator, Footprint, LCSC Part #; one row per LCSC number, with a warning when one number appears under several values/footprints); <board>_CPL_JLCPCB.csv (Designator, Mid X, Mid Y, Layer, Rotation, from kicad-cli pos, mm) with the JLC rotation-correction table applied (SOT-23 +180, QFN/SOIC/TSSOP +270, ...; configurable, every correction is listed; footprints imported from EasyEDA/LCSC are already in JLC orientation and get no table correction); <board>_HAND_SOLDER_parts.csv (every handSolder ref: not assembled, still listed with LCSC; DNP ones marked DNP; unknown refs warned about); <board>-pos.csv; <board>_fab_report.json.\nWarnings list every QFN/DFN/BGA/QFP/LGA and polarised 2-pin part (diodes, LEDs, polarised caps, marked inductors) to verify in JLC's placement preview (rotationVerify), and parts Economic PCBA refuses (SMD aluminium electrolytics, THT; parts on both sides). Parts the footprint-name table turned are listed there too (the right correction depends on the LCSC part, MCP_ISSUES #9), each with applied{degrees, rule}. Rotation per part, first that applies: rotationOverrides {ref}, lcscRotationOverrides {LCSC} (the project's table), EasyEDA footprints (none), a small built-in table of parts checked in JLC's preview (rule 'known C...'), easyedaPolarity:'apply' (a diode/polarised cap whose cached EasyEDA symbol numbers the cathode/+ pin 2: +180; by default only suggested in rotationVerify[].suggest), the footprint-name table. rotationOverrides, lcscRotationOverrides, expectedUnconnected, crossBoardNets and parityIgnorePrefixes are saved in <project>.kicad_mcp.json and reused on later runs (persist:false to not save). Vias left in SMD pads get a fab-option note (checks.viaInPad.fabOption: JLC POFV, filled & capped, with its cost impact for the layer count).\nAlso runs the fee/stock report (jlc_bom_report), DRC (project rules, schematic parity, saved zone fills) and ERC, re-checks stored assert_connectivity sets and schematic/board parity. Unconnected items on cross-board nets and parity findings on mechanical footprints (exclude_from_bom + exclude_from_pos_files, or parityIgnorePrefixes) are reported as accepted, not blockers. Counts vias inside SMD pads (counts.viaInPad, checks.viaInPad; a warning, not a blocker; exposed/thermal pads exempt). An explicit boardPath is always the board packaged (e.g. a panel), even with projectPath; the message names it. Reads the SAVED board and schematic; never modifies the design. Takes up to a few minutes on large boards.\nReturns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerberFiles, bom, cpl, handSolder, pos, report}, counts{bomLines, assembledParts, cplRows, handSolderLines, gerberFiles, drillFiles, viaInPad, missingLcsc, lcscConflicts, standardOnlyLines, rotationVerify, easyedaFootprints}, rotationCorrections[{ref, package, kicad, jlc, rule}] (first limit), rotationVerify[{ref, package, reason}], rotationOverrides, settings, fees{totals, byStatus, lines}, checks{drc{..., accepted, crossBoardNets}, erc, connectivity, parity{..., ignoredMechanical}, viaInPad{flagged, drillInside, touching, sameNet, otherNet}}, assembly (counts)}; detail:'full' for the whole report.",
+    "description": "One-call JLCPCB fabrication package (MCP_ISSUES F3). Writes into outputDir: gerbers/ (all copper, mask, paste, silk, Edge.Cuts, job file, Excellon PTH/NPTH + Gerber X2 drill maps) and <board>_gerbers_JLCPCB.zip (only this run's plot files: files earlier runs wrote into gerbers/ are replaced, any other file there is named in a warning and never zipped or counted); <board>_BOM_JLCPCB.csv (Comment, Designator, Footprint, LCSC Part #; one row per LCSC number, with a warning when one number appears under several values/footprints); <board>_CPL_JLCPCB.csv (Designator, Mid X, Mid Y, Layer, Rotation, from kicad-cli pos, mm) with the JLC rotation-correction table applied (SOT-23 +180, QFN/SOIC/TSSOP +270, ...; configurable, every correction is listed; footprints imported from EasyEDA/LCSC are already in JLC orientation and get no table correction); <board>_HAND_SOLDER_parts.csv (every handSolder ref: not assembled, still listed with LCSC; DNP ones marked DNP; unknown refs warned about); <board>-pos.csv; <board>_fab_report.json.\nWarnings list every QFN/DFN/BGA/QFP/LGA and polarised 2-pin part (diodes, LEDs, polarised caps, marked inductors) to verify in JLC's placement preview (rotationVerify), and parts Economic PCBA refuses (SMD aluminium electrolytics, THT; parts on both sides). Parts the footprint-name table turned are listed there too (the right correction depends on the LCSC part, MCP_ISSUES #9), each with applied{degrees, rule}. Rotation per part, first that applies: rotationOverrides {ref}, lcscRotationOverrides {LCSC} (the project's table), EasyEDA footprints (none), a small built-in table of parts checked in JLC's preview (rule 'known C...'), easyedaPolarity:'apply' (a diode/polarised cap whose cached EasyEDA symbol numbers the cathode/+ pin 2: +180; by default only suggested in rotationVerify[].suggest), the footprint-name table. rotationOverrides, lcscRotationOverrides, expectedUnconnected, crossBoardNets, parityIgnorePrefixes, handSolder, excludeFromAssembly, boards and offBoardItems are saved in <project>.kicad_mcp.json and reused on later runs; a warning names every saved option reused (persist:false to not save). Blocks when Edge.Cuts holds two or more closed outlines that nothing joins (panelize first; allowSeparateOutlines downgrades it to a warning), and when the board is a panel whose recorded sources changed since panelize (checks.panel with a field/copper diff; rebuild_panel). The stock verdict names its source and date (liveStock:true checks JLC live). Each run is recorded under jlcLastPackage for order_check. Vias left in SMD pads get a fab-option note (checks.viaInPad.fabOption: JLC POFV, filled & capped, with its cost impact for the layer count).\nAlso runs the fee/stock report (jlc_bom_report), DRC (project rules, schematic parity, saved zone fills) and ERC, re-checks stored assert_connectivity sets and schematic/board parity. Unconnected items on cross-board nets and parity findings on mechanical footprints (exclude_from_bom + exclude_from_pos_files, or parityIgnorePrefixes) are reported as accepted, not blockers. Counts vias inside SMD pads (counts.viaInPad, checks.viaInPad; a warning, not a blocker; exposed/thermal pads exempt). An explicit boardPath is always the board packaged (e.g. a panel), even with projectPath; the message names it. Reads the SAVED board and schematic; never modifies the design. Takes up to a few minutes on large boards.\nReturns {readyToOrder, blockers[], warnings[], files{gerberZip, gerberDir, gerberFiles, bom, cpl, handSolder, pos, report}, counts{bomLines, assembledParts, cplRows, handSolderLines, gerberFiles, drillFiles, viaInPad, missingLcsc, lcscConflicts, standardOnlyLines, rotationVerify, easyedaFootprints}, rotationCorrections[{ref, package, kicad, jlc, rule}] (first limit), rotationVerify[{ref, package, reason}], rotationOverrides, settings, fees{totals, byStatus, lines}, checks{drc{..., accepted, crossBoardNets}, erc, connectivity, parity{..., ignoredMechanical}, viaInPad{flagged, drillInside, touching, sameNet, otherNet}}, assembly (counts)}; detail:'full' for the whole report.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -9526,7 +10304,7 @@
             },
             "persist": {
               "type": "boolean",
-              "description": "Save rotationOverrides / lcscRotationOverrides / expectedUnconnected / crossBoardNets / parityIgnorePrefixes into <project>.kicad_mcp.json (default true)"
+              "description": "Save rotationOverrides / lcscRotationOverrides / expectedUnconnected / crossBoardNets / parityIgnorePrefixes / handSolder / excludeFromAssembly / boards / offBoardItems into <project>.kicad_mcp.json, and record the run for order_check (default true)"
             },
             "rotationTable": {
               "anyOf": [
@@ -9582,6 +10360,42 @@
             "dbPath": {
               "type": "string",
               "description": "JLC catalog file to use"
+            },
+            "liveStock": {
+              "type": "boolean",
+              "description": "Check stock/price live at JLC for every BOM line (default false: the catalog, with its date; order_check wants a live check)"
+            },
+            "allowSeparateOutlines": {
+              "type": "boolean",
+              "description": "Several unjoined board outlines are a warning, not a blocker (e.g. ordered as separate designs)"
+            },
+            "offBoardItems": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "item": {
+                    "type": "string"
+                  },
+                  "lcsc": {
+                    "type": "string"
+                  },
+                  "qtyPerSet": {
+                    "type": "integer"
+                  },
+                  "where": {
+                    "type": "string"
+                  },
+                  "note": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "item"
+                ],
+                "additionalProperties": false
+              },
+              "description": "Parts bought with the order but not on the board (cables, knobs, battery holders) for buy_list. Saved for later runs"
             },
             "useBoardPlotParams": {
               "type": "boolean",
@@ -9901,17 +10715,21 @@
   },
   "find_free_space": {
     "name": "find_free_space",
-    "description": "Nearest spot for a width x height rectangle that clears every courtyard on the chosen side by clearanceMm and lies inside zone (or the board outline). Searched on a grid outward from near (a point or a footprint reference; default the zone/board centre). Returns the centre and bbox; allowRotate also tries height x width; count > 1 returns more non-overlapping spots.",
+    "description": "Nearest spot for a width x height rectangle that clears every courtyard on the chosen side by clearanceMm and lies inside zone (or the board outline). Searched on a grid outward from near (a point or a footprint reference; default the zone/board centre). Returns the centre and bbox; allowRotate also tries height x width; count > 1 returns more non-overlapping spots. Exact mode (ref, avoidCopper, keepouts, routableTo or exact): a footprint's own courtyard and pads at each rotation (or the rectangle as a bare pad), clear of courtyards, rule-area keepouts, caller keepouts (panel tab spans) and, with avoidCopper, other-net copper at the net-class clearance (a pad on another net's track is a short); routableTo keeps spots with a relaxed A* path to a pad. Returns spot {x, y, rotation, side, distanceMm, slackMm?, route?}, alternatives and search stats.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "width": {
           "type": "number",
-          "description": "Width in mm (X)"
+          "description": "Width in mm (X); not needed with ref"
         },
         "height": {
           "type": "number",
-          "description": "Height in mm (Y)"
+          "description": "Height in mm (Y); not needed with ref"
+        },
+        "ref": {
+          "type": "string",
+          "description": "Find a spot for this footprint (its exact courtyard and pads)"
         },
         "near": {
           "anyOf": [
@@ -9936,69 +10754,140 @@
               "description": "Point in mm"
             }
           ],
-          "description": "Footprint reference or {x,y} in mm"
+          "description": "Footprint reference, 'REF.PAD' or {x,y} in mm"
         },
-        "zone": {
+        "rotations": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "description": "Rotations to try for ref (default: the four quarter turns)"
+        },
+        "keepouts": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "x1": {
+                        "type": "number"
+                      },
+                      "y1": {
+                        "type": "number"
+                      },
+                      "x2": {
+                        "type": "number"
+                      },
+                      "y2": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "x1",
+                      "y1",
+                      "x2",
+                      "y2"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "x0": {
+                        "type": "number"
+                      },
+                      "y0": {
+                        "type": "number"
+                      },
+                      "x1": {
+                        "type": "number"
+                      },
+                      "y1": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "x0",
+                      "y0",
+                      "x1",
+                      "y1"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/properties/near/anyOf/1"
+                }
+              }
+            ],
+            "description": "Box {x1, y1, x2, y2} or {x0, y0, x1, y1} (mm, any two opposite corners) or polygon [{x,y},...] in mm"
+          },
+          "description": "Extra keep-out areas (e.g. panel tab spans); exact mode"
+        },
+        "avoidCopper": {
+          "type": "boolean",
+          "description": "Keep the pads clear of other-net tracks, vias and pads (exact mode)"
+        },
+        "copperClearanceMm": {
+          "type": "number",
+          "description": "Copper clearance for avoidCopper (default: the net-class clearance)"
+        },
+        "net": {
+          "type": "string",
+          "description": "Net of the bare pad (width x height), or the net routableTo routes"
+        },
+        "routableTo": {
           "anyOf": [
             {
-              "anyOf": [
-                {
-                  "type": "object",
-                  "properties": {
-                    "x1": {
-                      "type": "number"
-                    },
-                    "y1": {
-                      "type": "number"
-                    },
-                    "x2": {
-                      "type": "number"
-                    },
-                    "y2": {
-                      "type": "number"
-                    }
-                  },
-                  "required": [
-                    "x1",
-                    "y1",
-                    "x2",
-                    "y2"
-                  ],
-                  "additionalProperties": false
-                },
-                {
-                  "type": "object",
-                  "properties": {
-                    "x0": {
-                      "type": "number"
-                    },
-                    "y0": {
-                      "type": "number"
-                    },
-                    "x1": {
-                      "type": "number"
-                    },
-                    "y1": {
-                      "type": "number"
-                    }
-                  },
-                  "required": [
-                    "x0",
-                    "y0",
-                    "x1",
-                    "y1"
-                  ],
-                  "additionalProperties": false
-                }
-              ]
+              "type": "string"
             },
             {
-              "type": "array",
-              "items": {
-                "$ref": "#/properties/near/anyOf/1"
-              }
+              "type": "object",
+              "properties": {
+                "ref": {
+                  "type": "string"
+                },
+                "pad": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref",
+                "pad"
+              ],
+              "additionalProperties": false
             }
           ],
+          "description": "'REF.PAD': keep spots with a relaxed A* path to it (no other-net copper)"
+        },
+        "routeSeconds": {
+          "type": "number",
+          "description": "A* time per spot (default 5)"
+        },
+        "requireRoutable": {
+          "type": "boolean",
+          "description": "Drop unroutable spots (default true; false lists them after)"
+        },
+        "spreadMm": {
+          "type": "number",
+          "description": "Minimum distance between returned spots"
+        },
+        "maxSeconds": {
+          "type": "number",
+          "description": "Search time limit in seconds (default 20)"
+        },
+        "exact": {
+          "type": "boolean",
+          "description": "Use the exact model for a plain rectangle too"
+        },
+        "zone": {
+          "$ref": "#/properties/keepouts/items",
           "description": "Search area (default: board outline)"
         },
         "side": {
@@ -10031,10 +10920,6 @@
           "description": "Number of spots (default 1)"
         }
       },
-      "required": [
-        "width",
-        "height"
-      ],
       "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
@@ -10121,7 +11006,18 @@
             "properties": {
               "path": {
                 "type": "string",
-                "description": "A .kicad_pcb file"
+                "description": "A .kicad_pcb file (or outline, in split mode)"
+              },
+              "outline": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "description": "Split mode: the piece of split.source to place (index from 1, or its name)"
               },
               "x": {
                 "type": "number",
@@ -10144,9 +11040,6 @@
                 "description": "Prefix for this board's references (default none)"
               }
             },
-            "required": [
-              "path"
-            ],
             "additionalProperties": false
           },
           "description": "Boards to merge in memory first"
@@ -10211,6 +11104,103 @@
           "description": "full: every item of every list"
         }
       },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "find_via_site": {
+    "name": "find_via_site",
+    "description": "Read-only: ranked spots for one via of a net near a pad or point. Candidates on a grid within radius of near are kept when a via of the net's size (raised to the board minimum) clears other nets, holes, hole-to-hole, the board edge and no-via rule areas; avoidSmdPads (default true) also keeps it off the net's own SMD pads. connectTo {layer} keeps only spots where the via lands in the net's copper on that layer (filled zone or a track/pad/via). When near is a pad each site says whether a straight stub from the pad is clear (stubClear); clear stubs rank first, then distance; sites are at least one via diameter apart. Returns {sites:[{x, y, distMm, stubClear?, fillMarginMm?}], via:{size, drill}, checked, rejected:{reason: count}, connectTo?, notes?}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "net": {
+          "type": "string",
+          "description": "Net of the via (default: the near pad's net)"
+        },
+        "near": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "ref": {
+                  "type": "string"
+                },
+                "pad": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref",
+                "pad"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x",
+                "y"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "{ref, pad} or {x, y} (mm)"
+        },
+        "radius": {
+          "type": "number",
+          "description": "Search radius in mm (default 2, max 10)"
+        },
+        "step": {
+          "type": "number",
+          "description": "Candidate grid step in mm (default 0.1)"
+        },
+        "connectTo": {
+          "type": "object",
+          "properties": {
+            "layer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "layer"
+          ],
+          "additionalProperties": false,
+          "description": "Only spots where the via lands in the net's copper on this layer (a plane)"
+        },
+        "avoidSmdPads": {
+          "type": "boolean",
+          "description": "Never on the net's own SMD pads (default true; false allows via-in-pad)"
+        },
+        "via": {
+          "type": "object",
+          "properties": {
+            "size": {
+              "type": "number"
+            },
+            "drill": {
+              "type": "number"
+            }
+          },
+          "additionalProperties": false,
+          "description": "Via size/drill in mm (default: the net class, raised to the board minimum)"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Most sites returned (default 5)"
+        }
+      },
+      "required": [
+        "near"
+      ],
       "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
@@ -11641,7 +12631,27 @@
         },
         "overwrite": {
           "type": "boolean",
-          "description": "Replace an existing footprint of the same name"
+          "description": "Replace an existing footprint of the same name. Without it an existing footprint is not written over: the reply has written:false and existing{} compares the new import with the library copy pad by pad"
+        },
+        "compareTo": {
+          "type": "string",
+          "description": "Footprint ('Lib:Name' or .kicad_mod path) to compare the import with pad by pad after aligning them (rotation in 90 degree steps and best-fit shift); pads off by more than thresholdMm and size/drill/shape differences are flagged (reply.compareTo)"
+        },
+        "compareStock": {
+          "type": "boolean",
+          "description": "Without compareTo: compare with an obvious KiCad stock equivalent (package family such as R0603/SOT-23/SOIC-8, or a stock footprint named after the part number) with the same pad count, as reply.stockComparison (default true)"
+        },
+        "thresholdMm": {
+          "type": "number",
+          "description": "Pad offset flagged by the comparisons, mm (default 0.2)"
+        },
+        "courtyard": {
+          "type": "string",
+          "enum": [
+            "keep",
+            "body"
+          ],
+          "description": "'body': a courtyard polygon hugging the body outline, pad rows and tabs (+courtyardMargin) instead of one rectangle around everything; 'keep' (default) keeps the rectangle and says when the body courtyard would be much smaller (summary.courtyardBody)"
         },
         "refresh": {
           "type": "boolean",
@@ -11981,7 +12991,7 @@
   },
   "jlc_bom_report": {
     "name": "jlc_bom_report",
-    "description": "JLCPCB assembly cost/stock review of a BOM (MCP_ISSUES S5). Groups parts by LCSC number and, per line, reports basic / preferred / extended, stock vs qtyPerBoard x boards, unit price at that quantity, the extended-part loading fee, and fee-free (basic/preferred) alternatives in the same package whose parameters are compatible (value equal; tolerance, voltage, power, current, dielectric equal or better). ICs and other parts without a parametric class get no automatic suggestion. Reads the local JLC catalog read-only (run download_jlcpcb_database first).\nAlso warns when one LCSC number appears under different values/footprints (JLC matches BOM rows by LCSC number; split rows show Qty 0 and are not placed), and flags parts JLC Economic PCBA refuses (status 'standard_only': SMD aluminium electrolytic caps, through-hole parts) with the suggestion to hand-solder them or order Standard PCBA.\nSource: schematicPath (DNP / not-in-BOM parts skipped, 'exclude' refs left out as hand-soldered) or bom rows [{lcsc, refs?, qty?, value?, footprint?}].\nReturns {totals:{lines, parts, boards, basicLines, preferredLines, extendedLines, loadingFee ($), partsCost ($), stockShort, notFound, potentialFeeSaving, standardOnlyLines, lcscConflicts}, lines:[{lcsc, refs, qtyTotal, libraryType, fee, stock, stockOk, unitPrice, status, assemblyClass?, alternatives:[{lcsc, libraryType, mfr, stock, unitPrice, attributes}]}], lcscConflicts:[{lcsc, values, footprints, refs}], warnings?, missingLcsc}. detail=summary (default) lists only lines needing attention.",
+    "description": "JLCPCB assembly cost/stock review of a BOM (MCP_ISSUES S5). Groups parts by LCSC number and, per line, reports basic / preferred / extended, stock vs qtyPerBoard x boards, unit price at that quantity, the extended-part loading fee, and fee-free (basic/preferred) alternatives in the same package whose parameters are compatible (value equal; tolerance, voltage, power, current, dielectric equal or better). ICs and other parts without a parametric class get no automatic suggestion; every extended line gets a priced swap (deltaUnit, deltaTotal, netSaving incl. the fee) or a noSwapReason. Reads the local JLC catalog read-only (run download_jlcpcb_database first). Every stock verdict carries its data date (stock{source, catalogDate, catalogAgeDays, liveCheckedAt?, verdict, stale}); a catalog older than 3 days is never reported as a plain '0 short'. liveStock:true checks stock, library type and price of every line (and of the swap candidates) against JLC's live parts search (one polite request per part, cached 1 h; offline falls back to the catalog and says so). Extended parts used 1-4 times per board are listed in handSolderCandidates (the fee vs. hand-soldering).\nAlso warns when one LCSC number appears under different values/footprints (JLC matches BOM rows by LCSC number; split rows show Qty 0 and are not placed), and flags parts JLC Economic PCBA refuses (status 'standard_only': SMD aluminium electrolytic caps, through-hole parts) with the suggestion to hand-solder them or order Standard PCBA.\nSource: schematicPath (DNP / not-in-BOM parts skipped, 'exclude' refs left out as hand-soldered) or bom rows [{lcsc, refs?, qty?, value?, footprint?}].\nReturns {totals:{lines, parts, boards, basicLines, preferredLines, extendedLines, loadingFee ($), partsCost ($), stockShort, notFound, potentialFeeSaving, standardOnlyLines, lcscConflicts}, lines:[{lcsc, refs, qtyTotal, libraryType, fee, stock, stockOk, unitPrice, status, assemblyClass?, alternatives:[{lcsc, libraryType, mfr, stock, unitPrice, attributes}]}], lcscConflicts:[{lcsc, values, footprints, refs}], warnings?, missingLcsc}. detail=summary (default) lists only lines needing attention.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -12059,6 +13069,10 @@
         "dbPath": {
           "type": "string",
           "description": "Catalog file to use instead of the default"
+        },
+        "liveStock": {
+          "type": "boolean",
+          "description": "Check stock/price/library type live at JLC (default false: the local catalog, with its date)"
         }
       },
       "additionalProperties": false,
@@ -12170,7 +13184,25 @@
   },
   "job_cancel": {
     "name": "job_cancel",
-    "description": "Cancel a running autoroute job (kills its child processes). Cancelling never changes the board: job results are only written by job_apply. Background calls (jobId bg-...) cannot be cancelled: the KiCad command runs to the end so no file is left half-written. Returns {state}.",
+    "description": "Cancel a running autoroute job (kills its child processes). Cancelling never changes the board: job results are only written by job_apply. On a finished job whose result was never applied it discards that result (like job_discard). Background calls (jobId bg-...) cannot be cancelled: the KiCad command runs to the end so no file is left half-written. Returns {state}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "type": "string",
+          "description": "Job id"
+        }
+      },
+      "required": [
+        "jobId"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "job_discard": {
+    "name": "job_discard",
+    "description": "Drop a worker job's result so it no longer waits for job_apply or blocks restart_worker (cancels it first when it still runs). Nothing is written to the board. Use it for a finished autoroute / complete_opens / route_board job whose result you do not want (job_cancel on such a finished job does the same). Returns {state, discarded}.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -12255,14 +13287,23 @@
   },
   "kicad_execute": {
     "name": "kicad_execute",
-    "description": "Run a short Python program in the KiCad worker that chains many operations in one call (find them with kicad_search first). In the program:\n- kicad.<operation>(**params) runs an operation and returns its result dict; a failure raises KicadToolError (kicad.call(name, params, check=False) returns the failure dict instead). Parameter names that are Python keywords take a trailing underscore: from_=...\n- board is the live pcbnew BOARD, pcbnew the module; mm(1.2) -> internal units, to_mm(v), footprint('U1'), save(). kicad.wait(jobId) waits for a worker job; kicad.search('words').\n- print() output comes back (trimmed to maxResultChars); assign result = ... (or end with an expression) to return a value as JSON. Images from view operations are returned as images.\n- Board changes are saved once at the end (save:false keeps them in memory only) and automatically before operations that read the file (run_drc, exports, renders, reloads). With save:false, run_drc, kicad-cli exports, fab_package and autoroute refuse to run on the stale file: pass saveFirst=True (save first) or allowStale=True (use the saved file).\n- async:true (with notifyFile) runs the whole program in the background (see job_status).\n- Delete board items with kicad.remove_items(uuids=[...]) (8-character uuid prefixes work), never board.Remove(item): in KiCad 10 it corrupts the worker for the rest of the session (inside a program it only detaches, with a warning). A broken or wedged worker is restarted with the restart_worker tool.\nExample, route nets and collect failures:\nfailed = {}\nfor net in ['SDA', 'SCL', 'INT']:\n    r = kicad.call('route_connection', {'net': net}, check=False)\n    if not r['success']: failed[net] = r['message']\nresult = {'failed': failed}\nExample, DRC summarised by net:\nd = kicad.run_drc(detail='items')\nnets = collections.Counter(n for v in d['items'] for it in v.get('items', []) for n in re.findall(r'\\[([^\\]]+)\\]', it))\nresult = {'byType': d['summary']['by_type'], 'topNets': nets.most_common(8)}\nThe program runs with full access to the worker process (like run_pcbnew_script); only available in write mode.",
+    "description": "Run a short Python program in the KiCad worker that chains many operations in one call (find them with kicad_search first). In the program:\n- kicad.<operation>(**params) runs an operation and returns its result dict; a failure raises KicadToolError (kicad.call(name, params, check=False) returns the failure dict instead). Parameter names that are Python keywords take a trailing underscore: from_=...\n- board is the live pcbnew BOARD, pcbnew the module; mm(1.2) -> internal units, to_mm(v), footprint('U1'), save(). kicad.wait(jobId) waits for a worker job; kicad.search('words').\n- print() output comes back (trimmed to maxResultChars); assign result = ... (or end with an expression) to return a value as JSON. Images from view operations are returned as images.\n- Board changes are saved once at the end (save:false keeps them in memory only) and automatically before operations that read the file (run_drc, exports, renders, reloads). With save:false, run_drc, kicad-cli exports, fab_package and autoroute refuse to run on the stale file: pass saveFirst=True (save first) or allowStale=True (use the saved file).\n- async:true (with notifyFile) runs the whole program in the background (see job_status).\n- file: a .py program on disk instead of code (args: values the program sees as args).\n- Check operations' replies carry check = {ok, errors, warnings, top:[{ref,text,x,y}]}; kicad.gates(['drc','courtyard',...]) prints one PASS/FAIL line per gate; kicad.report(name, data, summary) writes <project>/.mcp-reports/<name>.json.\n- Delete board items with kicad.remove_items(uuids=[...]) (8-character uuid prefixes work), never board.Remove(item): in KiCad 10 it corrupts the worker for the rest of the session (inside a program it only detaches, with a warning). A broken or wedged worker is restarted with the restart_worker tool.\nExample, route nets and collect failures:\nfailed = {}\nfor net in ['SDA', 'SCL', 'INT']:\n    r = kicad.call('route_connection', {'net': net}, check=False)\n    if not r['success']: failed[net] = r['message']\nresult = {'failed': failed}\nExample, DRC summarised by net:\nd = kicad.run_drc(detail='items')\nnets = collections.Counter(n for v in d['items'] for it in v.get('items', []) for n in re.findall(r'\\[([^\\]]+)\\]', it))\nresult = {'byType': d['summary']['by_type'], 'topNets': nets.most_common(8)}\nThe program runs with full access to the worker process (like run_pcbnew_script); only available in write mode.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "code": {
           "type": "string",
           "minLength": 1,
-          "description": "Python source to run (see the tool description)"
+          "description": "Python source to run (see the tool description); or give file"
+        },
+        "file": {
+          "type": "string",
+          "description": "Path of a .py program to run instead of code (relative: also tried next to the loaded board)"
+        },
+        "args": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Values for the program, available in it as the dict args"
         },
         "timeoutSec": {
           "type": "number",
@@ -12286,9 +13327,6 @@
           "description": "Most images returned from view operations (default 4)"
         }
       },
-      "required": [
-        "code"
-      ],
       "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
@@ -12521,7 +13559,7 @@
   },
   "kicad_search": {
     "name": "kicad_search",
-    "description": "Find KiCad operations to call from kicad_execute. query: words matched against operation names, categories and descriptions (e.g. \"route net\", \"drc\", \"move footprint\"); replies with one Python signature per operation. names: exact operation names; detail:\"full\" adds every parameter with its description. No arguments: the categories and a short guide to kicad_execute.",
+    "description": "Find KiCad operations to call from kicad_execute. query: words matched against operation names, categories and descriptions (e.g. \"route net\", \"drc\", \"move footprint\"); replies with one Python signature per operation. names: exact operation names; detail:\"full\" adds every parameter with its description, detail:\"shape\" the reply shape (observed replies plus the documented Returns). since: \"2.10.0\" or \"2026-11-20\" lists what changed since that release or date (query narrows). No arguments: the categories and a short guide to kicad_execute; query:\"guide\" the rest of it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -12540,14 +13578,19 @@
           "type": "string",
           "enum": [
             "brief",
-            "full"
+            "full",
+            "shape"
           ],
-          "description": "brief (default): one signature line each; full: every parameter documented"
+          "description": "brief (default): one signature line each; full: every parameter documented; shape: the reply shape"
         },
         "limit": {
           "type": "integer",
           "exclusiveMinimum": 0,
-          "description": "Maximum matches (default 10)"
+          "description": "Maximum matches (default 10; with since, entries, default 40)"
+        },
+        "since": {
+          "type": "string",
+          "description": "Changelog entries newer than a version (\"2.10.0\") or a date (\"2026-11-20\"), one line each; query keeps the matching ones"
         }
       },
       "additionalProperties": false,
@@ -13326,7 +14369,7 @@
   },
   "merge_routes": {
     "name": "merge_routes",
-    "description": "Copy the routing of a region from a routed copy of this board (e.g. a split board routed by Freerouting) into the current board, replacing what the region holds, keeping every item's UUID. Tracks/arcs/vias (and with includeZones, copper zones wholly inside the region) are copied and re-netted by name; footprints are not touched. Items identical to copper that stays are not duplicated; nets missing here are skipped and listed; a UUID already used by remaining copper gets a fresh one (uuidConflicts). Footprints in the region placed differently in fromBoard are reported (placementDiffers). Returns {removed, added: {count, byKind, byNet, uuidsKept}, skipped, uuidConflicts}.",
+    "description": "Copy the routing of a region from a routed copy of this board (e.g. a split board routed by Freerouting) into the current board, replacing what the region holds, keeping every item's UUID. Tracks/arcs/vias (and with includeZones, copper zones wholly inside the region) are copied and re-netted by name; footprints are not touched. Items identical to copper that stays are not duplicated; nets missing here are skipped and listed; a UUID already used by remaining copper gets a fresh one (uuidConflicts). Footprints in the region placed differently in fromBoard are reported (placementDiffers). Returns {removed, added: {count, byKind, byNet, uuidsKept}, skipped, uuidConflicts}. Clash check (MCP_ISSUES #88): the copied copper is checked against the copper the board holds now (pads with their own clearances, tracks/vias that stay, NPTH holes; net-class and .kicad_dru clearances; zone fills are not checked, a refill clears them) and reported in clashes: {count, shorts, items: [{uuid, net, kind, layer, with, at, gapMm, requiredMm, short}], onClash, skippedNets?}; onClash decides what happens (default skip).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -13446,6 +14489,15 @@
           "type": "boolean",
           "description": "Keep locked copper here instead of replacing it (default false)"
         },
+        "onClash": {
+          "type": "string",
+          "enum": [
+            "skip",
+            "refuse",
+            "report"
+          ],
+          "description": "Copied items that clash with the board's current copper: skip (default) leaves every net with a clash as it is here (its region copper stays, its fromBoard copper is not copied); refuse changes nothing and fails; report merges anyway and lists them"
+        },
         "limit": {
           "type": "integer",
           "minimum": 0,
@@ -13554,7 +14606,7 @@
         },
         "layer": {
           "type": "string",
-          "description": "Optional target layer (e.g., 'F.Cu', 'B.Cu') - flips component if needed"
+          "description": "Optional target side: F.Cu or B.Cu (the board's own names for these layers also work). Flips the component if needed."
         }
       },
       "required": [
@@ -13567,7 +14619,7 @@
   },
   "move_components": {
     "name": "move_components",
-    "description": "Move/rotate/flip several footprints with collision feedback (MCP_ISSUES E2). For each part returns position, overlaps and newOverlaps (courtyard polygons, same side), outsideBoard, keepouts (rule areas forbidding footprints/pads), and airwireMm {before, after} (sum of distances from its pads to the nearest same-net pad). dryRun measures at the proposed spots and restores. Returns {success, message, parts: [...], collisionsAdded, drc?}.",
+    "description": "Move/rotate/flip several footprints with collision feedback (MCP_ISSUES E2). For each part returns position, overlaps and newOverlaps (exact courtyard polygons as KiCad's DRC sees them, same side; through-hole pins on the other side), outsideBoard, keepouts (rule areas forbidding footprints/pads), and airwireMm {before, after} (sum of distances from its pads to the nearest same-net pad). dryRun measures at the proposed spots and restores. Returns {success, message, parts: [...], collisionsAdded, drc?}.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -13582,19 +14634,19 @@
               },
               "x": {
                 "type": "number",
-                "description": "New X (mm)"
+                "description": "New X (mm); y alone keeps the current x"
               },
               "y": {
                 "type": "number",
-                "description": "New Y (mm)"
+                "description": "New Y (mm); x alone keeps the current y"
               },
               "dx": {
                 "type": "number",
-                "description": "Relative move in X (mm), instead of x/y"
+                "description": "Relative move in X (mm), added to x or the current X"
               },
               "dy": {
                 "type": "number",
-                "description": "Relative move in Y (mm)"
+                "description": "Relative move in Y (mm), added to y or the current Y"
               },
               "rotation": {
                 "type": "number",
@@ -13624,6 +14676,14 @@
         "margin": {
           "type": "number",
           "description": "Extra courtyard clearance in mm (default 0)"
+        },
+        "avoidCopper": {
+          "type": "boolean",
+          "description": "Also check each moved part's pads against other-net tracks, vias and pads (net-class clearance; a pad on another net's copper is a short). Adds copperConflicts / newCopperConflicts / copperSlackMm; a new conflict counts as a collision for rejectOnCollision"
+        },
+        "copperClearanceMm": {
+          "type": "number",
+          "description": "Copper clearance for avoidCopper in mm (default: the net-class clearance)"
         },
         "rejectOnCollision": {
           "type": "boolean",
@@ -13838,6 +14898,28 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "net_class": {
+    "name": "net_class",
+    "description": "Effective net-class values of one or more nets, read from the project's net settings (never through pcbnew NETCLASS objects, which KiCad 10 returns as bare SWIG pointers, MCP_ISSUES #108): trackWidth, clearance, viaDiameter, viaDrill, uvia and diff-pair values in mm, the class name, and neckDown when set_neck_down wrote a rule for the class. Read-only. Returns {net, netClass, trackWidth, clearance, ...} or {nets: {...}}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "net": {
+          "type": "string",
+          "description": "Net name"
+        },
+        "nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Several net names"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "net_report": {
     "name": "net_report",
     "description": "Per-net routing report in one call: track length per layer, via count and sizes, layers used, track width min/max, island count / fully-connected flag (from KiCad's connectivity), plane-split crossings and reference voids under the net's tracks, and named regions the net enters. Units: mm, KiCad board coordinates (absolute positions as stored in the .kicad_pcb, +y down; not relative to a grid or aux origin). Split crossings: for each track the nearest copper layers above/below that carry zones are its reference planes; a crossing is where the zone net under the track changes (e.g. GND -> +3V3 on In2.Cu); a void is a stretch of at least minVoidMm with no plane copper under the track. Each net with split crossings is tagged by edge rate: speed fast (serdes, USB/Ethernet, clocks, memory, I2S/SPI) or low (I2C, UART, GPIO, resets, LEDs...) or unknown, edgeRank (1 = fastest), speedClass and speedReason, from glob patterns on the net name and its net class (a non-default net class wins). speedPatterns {fast, low} puts your own globs first (replaceSpeedDefaults drops the built-in ones). The reply adds crossingNetsBySpeed and splitCrossingsBySpeed (crossing nets ranked fastest first). Returns {netCount, notFullyConnected, planeLayers, netsWithSplitCrossings, nets:[{net, pads, tracks, vias, zones, lengthMm, islands, fullyConnected, unroutedConnections, splitCrossings, referenceVoids, lengthByLayer?, layers?, zoneLayers?, widthMm?, viaSizes?, crossings?:[{at,layer,refLayer,from,to}], voids?, regions?}], warnings?}. With nets: default detail is items (crossing lists capped at 5 per net; full = all). Without nets: every net, detail summary, problems first, limit 25.",
@@ -13983,6 +15065,372 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "net_topology": {
+    "name": "net_topology",
+    "description": "Read-only topology report (MCP_WISHLIST #19). trees: per net with >= minPads pads (default: signal nets only, no plane/power/ground nets, <= 16 pads; any net when nets/classes are given) the driver (drivers {net: 'U1.5'}, else an output pin type, else a series resistor whose other side meets an output pin or a single source pin, else the pad of the part with most pads), the path length along the copper from the driver to each load pad (tracks, vias, zone fills; T junctions and tracks running through pads included), the branch points, the series termination (resistor, its distance from the driver) and flags: nearEndLoad (an IC load shorter than nearEndFraction of the farthest on a series-terminated line), loadBeforeTermination, terminationFar (> terminationMaxMm), notConnected. coupling: same-layer parallel length within couplingMm (edge to edge, segments within 10 degrees) between nets of different groups (groups {name: [globs]}, else net classes), with the reference plane under each net's coupled copper; victims/aggressors (group names) orient the pairs and drop the rest. Heuristic where pads carry no pin types. Returns {trees:{nets, flagged, items:[{net, driver, driverFrom, loads:{pad: mm}, branchPoints, termination?, flags?}]}, coupling:{pairs, items:[{layer, parallelMm, minGapMm, nets|victim/aggressor, groups, refPlane}]}}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Nets to report (names or globs)"
+        },
+        "classes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only nets of these net classes"
+        },
+        "report": {
+          "type": "string",
+          "enum": [
+            "both",
+            "trees",
+            "coupling"
+          ],
+          "description": "Which part to compute (default both)"
+        },
+        "drivers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Driver pad per net, e.g. {\"MCLK\": \"U201.66\"}"
+        },
+        "minPads": {
+          "type": "integer",
+          "minimum": 2,
+          "description": "Pads a net needs for a tree (default 3)"
+        },
+        "nearEndFraction": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "nearEndLoad: load path below this fraction of the farthest (default 0.5)"
+        },
+        "terminationMaxMm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "terminationFar: series resistor farther than this from the driver (default 5)"
+        },
+        "groups": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "Coupling groups {name: [net globs]}, e.g. {\"analog\": [\"AUD_*\"], \"clock\": [\"*CLK*\"]}"
+        },
+        "victims": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Group names counted as victims"
+        },
+        "aggressors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Group names counted as aggressors"
+        },
+        "couplingMm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 10,
+          "description": "Largest edge-to-edge gap counted as coupled, mm (default 0.5)"
+        },
+        "minParallelMm": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Smallest total parallel length reported per pair and layer, mm (default 1)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "items",
+            "full"
+          ],
+          "description": "'summary' (default): counts + the first `limit` rows; 'full': every row"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max rows listed (default 10)"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "normalize_copper": {
+    "name": "normalize_copper",
+    "description": "Repair same-net copper debris (MCP_ISSUES #131): ends off-centre in a via moved to its centre (a track wholly inside the via is deleted), near-miss ends snapped onto the other track's end (the model is updated as it goes, so two ends never swap and still miss), near-zero segments and covered duplicates deleted (only while the net's pad groups stay the same on strict topology: a route of sub-width router segments is not hollowed out), overshoots trimmed back to the junction, dead islands (no pad, signal nets) removed whole; 'redundant' (opt-in) also prunes parallel duplicate routes and stray vias. Every moved end is clearance-checked against other-net copper (net classes and .kicad_dru rules: never closer than the rule or than before). Each touched net is verified on the anchor and the overlap connectivity models and then by KiCad's own connectivity; a net that would split is left exactly as it was (netsRolledBack). Locked copper is untouched unless includeLocked. dryRun returns the plan and changes nothing. Returns {changed:{deleted, trimmed, snapped, recentred, islands, duplicates, nearZero, redundant}, netsTouched, netsRolledBack:{net: reason}, skipped, unconnected:{before, after}, items, seconds}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only these nets (default: every net)"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                },
+                "x2": {
+                  "type": "number"
+                },
+                "y2": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x1",
+                "y1",
+                "x2",
+                "y2"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "x0": {
+                  "type": "number"
+                },
+                "y0": {
+                  "type": "number"
+                },
+                "x1": {
+                  "type": "number"
+                },
+                "y1": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x0",
+                "y0",
+                "x1",
+                "y1"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "Only copper touching this rectangle {x1,y1,x2,y2} (mm)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "items",
+            "full"
+          ],
+          "description": "'summary' (default): counts + the first `limit` rows; 'full': every row"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max rows listed per category (default 10)"
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "recentre",
+              "snap",
+              "nearZero",
+              "duplicates",
+              "redundant",
+              "overshoots",
+              "islands"
+            ]
+          },
+          "description": "Repairs to run (default: recentre, snap, nearZero, duplicates, overshoots, islands; 'redundant' is opt-in)"
+        },
+        "includeLocked": {
+          "type": "boolean",
+          "description": "Also edit locked tracks and vias (default false)"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Plan only; change nothing"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "nudge": {
+    "name": "nudge",
+    "description": "Move parts and re-route in one transaction (wishlist 'Workflow speed' #1): move (dx/dy/rotation, or moves), rip the moved parts' stubs and other nets' copper within ripRadius, re-route those nets (route_connection per missing connection, or route_nets), check locally (opens from KiCad's connectivity; shorts, clearance and courtyard errors around the change; check:'drc' for a full DRC) and keep only when opens and errors did not rise (keepIf notWorse, default; fewerOpens; always). Shorts count as errors. Otherwise the board is restored exactly; a checkpoint is taken first. Reply: kept, before / after {opens, shorts, clearance, courtyard, errors}, ripped / added items and the routing log.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Parts to move by dx / dy / rotation"
+        },
+        "ref": {
+          "type": "string",
+          "description": "One part (instead of refs)"
+        },
+        "dx": {
+          "type": "number",
+          "description": "Move in X in mm"
+        },
+        "dy": {
+          "type": "number",
+          "description": "Move in Y in mm"
+        },
+        "rotation": {
+          "type": "number",
+          "description": "Absolute rotation in degrees"
+        },
+        "dRotation": {
+          "type": "number",
+          "description": "Turn by this many degrees"
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "top",
+            "bottom"
+          ],
+          "description": "Flip to this side"
+        },
+        "moves": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "ref": {
+                "type": "string",
+                "description": "Reference, e.g. C12"
+              },
+              "x": {
+                "type": "number",
+                "description": "New X in mm (default: current)"
+              },
+              "y": {
+                "type": "number",
+                "description": "New Y in mm (default: current)"
+              },
+              "dx": {
+                "type": "number",
+                "description": "Added to x (or the current X) in mm"
+              },
+              "dy": {
+                "type": "number",
+                "description": "Added to y (or the current Y) in mm"
+              },
+              "rotation": {
+                "type": "number",
+                "description": "Absolute rotation in degrees"
+              },
+              "dRotation": {
+                "type": "number",
+                "description": "Added to the rotation in degrees"
+              },
+              "side": {
+                "$ref": "#/properties/side",
+                "description": "Flip to this side"
+              },
+              "label": {
+                "type": "string",
+                "description": "Name of the candidate in the reply"
+              }
+            },
+            "required": [
+              "ref"
+            ],
+            "additionalProperties": false
+          },
+          "description": "Per-part moves instead of refs + dx / dy"
+        },
+        "keepIf": {
+          "type": "string",
+          "enum": [
+            "notWorse",
+            "fewerOpens",
+            "always"
+          ],
+          "description": "Keep rule (default notWorse)"
+        },
+        "reroute": {
+          "type": "string",
+          "enum": [
+            "astar",
+            "route_nets"
+          ],
+          "description": "astar (default): route_connection per missing connection; route_nets: one route_nets call"
+        },
+        "maxSeconds": {
+          "type": "number",
+          "description": "Routing time per connection in s (default 15)"
+        },
+        "ripRadius": {
+          "type": "number",
+          "description": "Also rip other nets' unlocked copper within this distance of the pads in mm (default 0.5)"
+        },
+        "stubMm": {
+          "type": "number",
+          "description": "Rip the part's own copper up to this distance from each pad in mm (default 3)"
+        },
+        "ripLocked": {
+          "type": "boolean",
+          "description": "Rip locked copper too (default false)"
+        },
+        "check": {
+          "type": "string",
+          "enum": [
+            "local",
+            "drc"
+          ],
+          "description": "local (default): opens from KiCad's connectivity + shorts / clearance / courtyards around the change; drc: full kicad-cli DRC (slow)"
+        },
+        "copperClearanceMm": {
+          "type": "number",
+          "description": "Copper clearance in mm (default: the net-class clearance)"
+        },
+        "margin": {
+          "type": "number",
+          "description": "Courtyard gap in mm (default 0)"
+        },
+        "includeLocked": {
+          "type": "boolean",
+          "description": "Allow moving locked parts"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Try and measure, then restore the board"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "open_board": {
     "name": "open_board",
     "description": "Open a specific .kicad_pcb board file and refresh the MCP in-memory board state.",
@@ -14019,9 +15467,39 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "order_check": {
+    "name": "order_check",
+    "description": "Order-readiness gate (wishlist #28): READY TO ORDER only when every condition passes, one PASS/FAIL line each: outline (one joined Edge.Cuts outline, or a panel not older than its sources), package (the last fab_package run is newer than the board and found no blocker), stock (that run checked stock live within maxStockAgeHours with nothing short), rotations (an audit_jlc_preview after the package with nothing off and no wrong polarity mark, or rotationsReviewed:true after checking JLC's preview by hand), fees (every extended line has a priced fee-free swap or a reason), hand-solder (a buy_list after the package with every line sourced, or nothing to buy). Reads <board>.kicad_mcp.json; changes nothing except recording rotationsReviewed.\nReturns {ready, message (the lines), conditions[{name, ok, line}]}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "boardPath": {
+          "type": "string",
+          "description": "The .kicad_pcb to order (the panel, if any)"
+        },
+        "maxStockAgeHours": {
+          "type": "number",
+          "description": "Oldest live stock check accepted (default 48)"
+        },
+        "rotationsReviewed": {
+          "type": "boolean",
+          "description": "Record that JLC's preview was checked by hand (instead of audit_jlc_preview)"
+        },
+        "reviewNote": {
+          "type": "string",
+          "description": "Note saved with rotationsReviewed"
+        }
+      },
+      "required": [
+        "boardPath"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "panelize": {
     "name": "panelize",
-    "description": "Build a fabrication panel from several board files (mixed designs; BC_Player tools/panelize.py). Each board is rotated about its outline bbox centre and placed so its rotated bbox's top-left corner is at (x, y). Footprints, tracks, zones and drawings are copied (nets that collide with an earlier board's get netPrefix, default B<n>_), the outlines and optional rails are united with mouse-bite tabs into one Edge.Cuts contour, and NPTH mouse-bite holes, fiducials and tooling holes are added. Seams are found automatically between facing edges (or given as lines); tab spots are chosen per seam clear of courtyards and copper near the holes on both sides (as find_panel_tabs), or given explicitly. The first board's .kicad_pro is the panel's; other boards' net classes and .kicad_dru rules are merged in. The loaded board is not changed. Refill zones and run DRC on the panel afterwards.",
+    "description": "Build a fabrication panel from several board files (mixed designs; BC_Player tools/panelize.py), or from one design file holding several outlines (split: each closed Edge.Cuts outline becomes its own board file with only its parts, tracks and zones; boards then place pieces by {outline}; splitOnly writes the pieces and stops). Each board is rotated about its outline bbox centre and placed so its rotated bbox's top-left corner is at (x, y). Footprints, tracks, zones and drawings are copied (nets that collide with an earlier board's get netPrefix, default B<n>_), the outlines and optional rails are united with mouse-bite tabs into one Edge.Cuts contour, and NPTH mouse-bite holes, fiducials and tooling holes are added. Seams are found automatically between the facing outline edges, so a tab or notch past a board's main edge is not mistaken for the seam (bbox seams only as a fallback; seamSource says which), or given as lines; ignoreNets lets tabs cross those nets' tracks/vias (e.g. GND stitching) and removes the ones the chosen tabs hit (removedForTabs); tab spots are chosen per seam clear of courtyards and copper near the holes on both sides (as find_panel_tabs), or given explicitly. The first board's .kicad_pro is the panel's; other boards' net classes and .kicad_dru rules are merged in. The loaded board is not changed. The sources (paths, sha256, part/copper signature) and the recipe are recorded under panel in <panel>.kicad_mcp.json: fab_package and order_check flag a panel older than its sources, rebuild_panel replays it. Refill zones and run DRC on the panel afterwards.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -14032,7 +15510,18 @@
             "properties": {
               "path": {
                 "type": "string",
-                "description": "A .kicad_pcb file"
+                "description": "A .kicad_pcb file (or outline, in split mode)"
+              },
+              "outline": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "description": "Split mode: the piece of split.source to place (index from 1, or its name)"
               },
               "x": {
                 "type": "number",
@@ -14055,16 +15544,49 @@
                 "description": "Prefix for this board's references (default none)"
               }
             },
-            "required": [
-              "path"
-            ],
             "additionalProperties": false
           },
-          "description": "Boards in placement order"
+          "description": "Boards in placement order (split mode: default every piece, stacked)"
         },
         "output": {
           "type": "string",
           "description": "Panel .kicad_pcb path to write (.kicad_pro/.kicad_dru alongside)"
+        },
+        "split": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "description": "Design .kicad_pcb with several closed outlines"
+            },
+            "outputDir": {
+              "type": "string",
+              "description": "Folder for the pieces (default: the panel's, or the source's)"
+            },
+            "names": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Piece names in outline order (default <source>_1, _2, ...)"
+            }
+          },
+          "required": [
+            "source"
+          ],
+          "additionalProperties": false,
+          "description": "Split one design file into its boards first (MCP_ISSUES #133)"
+        },
+        "splitOnly": {
+          "type": "boolean",
+          "description": "Write the split pieces and stop"
+        },
+        "ignoreNets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Nets whose tracks/vias may be crossed by tabs (e.g. ['GND'] stitching vias); the ones the chosen tabs hit are removed"
         },
         "overwrite": {
           "type": "boolean",
@@ -14284,9 +15806,42 @@
           "description": "full: every item of every list"
         }
       },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "pin_map": {
+    "name": "pin_map",
+    "description": "Pad number -> [pin name, pin type, net] of one part, from the schematic (kicad-cli's netlist, as KiCad's Update PCB uses it; MCP_ISSUES #126), with the loaded board's pads checked beside it: board{pads, padsWithoutPin, pinsWithoutPad, netDiffers, padPinNamesStale}. Reply: {reference, value, footprint, pinCount, columns:[name,type,net], pins:{'1':[...]}}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "reference": {
+          "type": "string",
+          "description": "Reference designator, e.g. 'U901'"
+        },
+        "schematicPath": {
+          "type": "string",
+          "description": "Root schematic (default: the loaded board's .kicad_sch)"
+        },
+        "boardPath": {
+          "type": "string",
+          "description": "Board whose project to use (default: loaded)"
+        },
+        "pads": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only these pad numbers"
+        },
+        "board": {
+          "type": "boolean",
+          "description": "Check the loaded board's pads against the pins (default true)"
+        }
+      },
       "required": [
-        "boards",
-        "output"
+        "reference"
       ],
       "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
@@ -14348,7 +15903,7 @@
         },
         "layer": {
           "type": "string",
-          "description": "Optional layer (e.g., 'F.Cu', 'B.SilkS')"
+          "description": "Optional side: F.Cu (default) or B.Cu. The board's own names for these layers also work."
         },
         "boardPath": {
           "type": "string",
@@ -14730,6 +16285,14 @@
           "type": "number",
           "description": "Extra courtyard clearance in mm (default 0)"
         },
+        "avoidCopper": {
+          "type": "boolean",
+          "description": "Also check each moved part's pads against other-net tracks, vias and pads (net-class clearance; a pad on another net's copper is a short). Adds copperConflicts / newCopperConflicts / copperSlackMm; a new conflict counts as a collision for rejectOnCollision"
+        },
+        "copperClearanceMm": {
+          "type": "number",
+          "description": "Copper clearance for avoidCopper in mm (default: the net-class clearance)"
+        },
         "rejectOnCollision": {
           "type": "boolean",
           "description": "Undo everything if any part gains an overlap, leaves the board, or enters a keepout"
@@ -15028,6 +16591,118 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "placement_probe": {
+    "name": "placement_probe",
+    "description": "Read-only what-if for candidate moves, no routing, in seconds (wishlist 'Workflow speed' #1). For each candidate (or all together with combined:true) at its virtual pose: courtyard conflicts (exact polygons, both sides), outside board, keep-outs, copper conflicts of its pads with other-net tracks / vias / pads (the moved part's own stubs are ignored: a move rips them), per-pad escape directions (8 directions free for escapeMm; boxed = none free), local congestion around the part (routing channels demand / capacity) and airwire length before / after. Candidates are ranked (legal first, fewer boxed pads, shorter airwires); best is the index of the winner. Nothing is written.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "moves": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "ref": {
+                "type": "string",
+                "description": "Reference, e.g. C12"
+              },
+              "x": {
+                "type": "number",
+                "description": "New X in mm (default: current)"
+              },
+              "y": {
+                "type": "number",
+                "description": "New Y in mm (default: current)"
+              },
+              "dx": {
+                "type": "number",
+                "description": "Added to x (or the current X) in mm"
+              },
+              "dy": {
+                "type": "number",
+                "description": "Added to y (or the current Y) in mm"
+              },
+              "rotation": {
+                "type": "number",
+                "description": "Absolute rotation in degrees"
+              },
+              "dRotation": {
+                "type": "number",
+                "description": "Added to the rotation in degrees"
+              },
+              "side": {
+                "type": "string",
+                "enum": [
+                  "top",
+                  "bottom"
+                ],
+                "description": "Flip to this side"
+              },
+              "label": {
+                "type": "string",
+                "description": "Name of the candidate in the reply"
+              }
+            },
+            "required": [
+              "ref"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "description": "Candidate moves; each is probed alone unless combined:true"
+        },
+        "combined": {
+          "type": "boolean",
+          "description": "Probe all moves together as one candidate"
+        },
+        "escapeMm": {
+          "type": "number",
+          "description": "Escape reach per direction in mm (default 1)"
+        },
+        "windowMm": {
+          "type": "number",
+          "description": "Congestion window around the part (default 2)"
+        },
+        "margin": {
+          "type": "number",
+          "description": "Courtyard gap in mm (default 0)"
+        },
+        "copperClearanceMm": {
+          "type": "number",
+          "description": "Copper clearance in mm (default: the net-class clearance)"
+        },
+        "skipPlaneNets": {
+          "type": "boolean",
+          "description": "Leave nets that have a zone out of airwires (default true)"
+        },
+        "ignoreOwnStubs": {
+          "type": "boolean",
+          "description": "Ignore the moved parts' own stub copper (default true)"
+        },
+        "stubMm": {
+          "type": "number",
+          "description": "Own stub reach from each pad in mm (default 3)"
+        },
+        "limit": {
+          "type": "number",
+          "description": "Items per list in the reply (default 10)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "full: every item of every list"
+        }
+      },
+      "required": [
+        "moves"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "plan_escapes": {
     "name": "plan_escapes",
     "description": "Plan (and commit) escapes for fine-pitch ICs (pad pitch <= maxPitch, e.g. QFP/QFN): per used pin a stub out of the pad end, a 45-degree jog, a via, a leg along the package edge to a via (also tucked under the edge), a stub inward under the body to a via, a link to a nearby same-net pad, or onto the IC's own exposed pad. Signal pins and plane-net pins (a zone of the net under the pin on another layer) are planned in the SAME problem: a ring DP picks one exit per pin with no conflicts, then an exact local search (a small CSP over the competing neighbours within jointMm) serves pins that one-at-a-time planning boxes in, e.g. a signal jogging to a via while the plane pin takes a via beside it. Bare stubs keep a lane free to continue. Everything is checked against other-net pads, the copper (fixedAll: every track/via; else locked only), net-class clearance, hole clearance/hole-to-hole, the board edge, and never puts a via in an SMD pad. With onlyBare only pins without copper of their net are planned. commit writes the stubs and vias locked (lock), dryRun/commit:false only reports. Do not reserve escapes for every pin before Freerouting (spec section 7); use it on bare pins after global routing or inside a completion window. Returns {planned, vias, unplanned, byRef:{REF:{planned, vias, unplanned:['pin:net'], joint?}}, commits:[{pin, net, kind, via}], written?}.",
@@ -15130,6 +16805,10 @@
           "type": "number",
           "minimum": 0,
           "description": "Radius of the joint search around a pin left without an escape (default 1.6)"
+        },
+        "proveLanes": {
+          "type": "boolean",
+          "description": "Keep an escape only if its end reaches a free lane (a bare stub: 0.8 mm of free track straight on, 45 or 90 degrees off; a signal via: 0.8 mm past its rim on some layer); others count as unplanned with the blocker (byRef.noLane). Default true"
         },
         "dryRun": {
           "type": "boolean",
@@ -15275,7 +16954,7 @@
   },
   "power_corridors": {
     "name": "power_corridors",
-    "description": "Corridor pours for high-current nets: one zone per net and outer layer, the net's routed centrelines (and vias) buffered to the IPC-2221 width for the net's largest path current (or `widths`). The fill widens the copper wherever clearance allows; the track stays the backbone. Zones are named PWR_<net>_<layer>_<i>, priority above every other zone on the layer (distinct per net, higher current wins), minWidth 0.2, solid pad connection. Rebuilding replaces the net's existing corridors on that layer. remove:true deletes the corridors (of `nets`, touching `region`) instead: every rip-and-reroute in a window must remove them first (stale corridors block routers), then rebuild with region. Zones are refilled unless refill:false. Path parameters as check_current (amps per net). Returns {zones, pairs, replaced, byNet: {net: {width, zones}}, skipped} or {removed, zones}.",
+    "description": "Corridor pours for high-current nets: one zone per net and outer layer, the net's routed centrelines (and vias) buffered to the IPC-2221 width for the net's largest path current (or `widths`). The fill widens the copper wherever clearance allows; the track stays the backbone. Zones are named PWR_<net>_<layer>_<i>, priority above every other zone on the layer (distinct per net, higher current wins), minWidth 0.2, solid pad connection. Rebuilding replaces the net's existing corridors on that layer. Only the from->to path segments are buffered (pathsOnly; offPath lists what was left out per net). remove:true deletes the corridors (of `nets`, touching `region`) instead: every rip-and-reroute in a window must remove them first (stale corridors block routers), then rebuild with region. Zones are refilled unless refill:false. Path parameters as check_current (amps per net). Returns {zones, pairs, replaced, byNet: {net: {width, zones}}, skipped} or {removed, zones}.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -15462,6 +17141,16 @@
           ],
           "description": "Only corridors touching this box: rebuild the net/layer pairs routed through it, or with remove, delete the corridors touching it"
         },
+        "pathsOnly": {
+          "type": "boolean",
+          "description": "Buffer only the track segments on a from->to path of the net's current paths (default true): sense/feedback branches are left out and reported in offPath"
+        },
+        "escapeReachMm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10,
+          "description": "Cut a hole for other nets' bare-pin escape corridors reaching this far past a fine pad (default 1.0 mm; 0 = no cut)"
+        },
         "remove": {
           "type": "boolean",
           "description": "Delete corridor zones instead of building them"
@@ -15629,6 +17318,16 @@
           },
           "description": "Corridor layers (default F.Cu, B.Cu)"
         },
+        "pathsOnly": {
+          "type": "boolean",
+          "description": "Buffer only the track segments on a from->to path of the net's current paths (default true): sense/feedback branches are left out and reported in offPath"
+        },
+        "escapeReachMm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10,
+          "description": "Cut a hole for other nets' bare-pin escape corridors reaching this far past a fine pad (default 1.0 mm; 0 = no cut)"
+        },
         "searchMm": {
           "type": "number",
           "exclusiveMinimum": 0,
@@ -15656,6 +17355,30 @@
             "full"
           ],
           "description": "summary: flagged paths only; items: every path; full: no limit, all fields"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "project_brief": {
+    "name": "project_brief",
+    "description": "One-screen summary of the open design (~1k tokens) to start a session from: parts by prefix and the key ICs, schematic blocks, net and net-class counts with their widths, board size/layers/tracks/vias/zones/unrouted, the active rules line, the last DRC/ERC and unsaved state. Read-only. Returns {text, lines, parts, partsByPrefix, nets, netClasses, board, rules, lastDrc?, lastErc?}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectPath": {
+          "type": "string",
+          "description": "Project directory or file (default: the loaded board's project)"
+        },
+        "boardPath": {
+          "type": "string",
+          "description": "Board file (default: the loaded board)"
+        },
+        "limit": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "description": "Most entries per list line (default 12)"
         }
       },
       "additionalProperties": false,
@@ -15925,6 +17648,32 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "rebuild_panel": {
+    "name": "rebuild_panel",
+    "description": "Rebuild a panel from the recipe panelize recorded in <panel>.kicad_mcp.json (MCP_ISSUES #139): re-splits the design file if it was split, then replays the placement, tabs, rails and fiducials into the same file. dryRun reports the staleness (which source changed: part fields, parts added/removed/moved, copper per net) and the recipe without writing. Refill zones and rerun fab_package afterwards.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "boardPath": {
+          "type": "string",
+          "description": "The panel .kicad_pcb"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Only report staleness and the recipe"
+        },
+        "limit": {
+          "type": "number",
+          "description": "Items per list in the reply (default 10)"
+        }
+      },
+      "required": [
+        "boardPath"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "refill_zones": {
     "name": "refill_zones",
     "description": "Refill all copper zones on the board. WARNING: SWIG path has known segfault risk (see KNOWN_ISSUES.md). Prefer using IPC backend (KiCAD open) or triggering zone fill via KiCAD UI instead.",
@@ -16061,6 +17810,155 @@
           "description": "Optional .kicad_pcb path; defaults to current board"
         }
       },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "relocate_part": {
+    "name": "relocate_part",
+    "description": "Move one part to a copper-clear spot where it actually routes (wishlist 'Workflow speed' #2, free_spot.py's free_spots + try_spots). Spots: the part's exact courtyard and pads at each rotation, clear of courtyards, the board edge, keep-outs and other-net copper (net-class clearance), nearest to near first. For the best `top` spots: rip the part's stubs, move it, route its connections through the dispatcher (route_connection, or route_nets), measure opens (KiCad connectivity) and errors (shorts, clearance, courtyards around the change; check:'drc' for a full DRC), undo. A spot whose pads short or crowd other copper is rejected even if it lowers the open count. The best accepted spot is applied only when the board got better (keepIf fewerOpens, default; notWorse); otherwise the board is unchanged. A checkpoint is taken first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "description": "Reference of the part to move"
+        },
+        "near": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x",
+                "y"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "'REF.PAD', a reference or {x,y} to search around (default: the part)"
+        },
+        "radius": {
+          "type": "number",
+          "description": "Search radius in mm (default 3)"
+        },
+        "step": {
+          "type": "number",
+          "description": "Search grid in mm (default 0.1)"
+        },
+        "rotations": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "description": "Rotations to try (default: the four quarter turns)"
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "top",
+            "bottom"
+          ],
+          "description": "Flip to this side"
+        },
+        "top": {
+          "type": "number",
+          "description": "Spots to try routing (default 5)"
+        },
+        "spreadMm": {
+          "type": "number",
+          "description": "Minimum distance between tried spots (0.6)"
+        },
+        "searchSeconds": {
+          "type": "number",
+          "description": "Spot search time limit in s (default 20)"
+        },
+        "routeTrials": {
+          "type": "boolean",
+          "description": "false with dryRun: only list the copper-clear spots"
+        },
+        "keepIf": {
+          "type": "string",
+          "enum": [
+            "fewerOpens",
+            "notWorse"
+          ],
+          "description": "Keep rule (default fewerOpens); errors may never rise"
+        },
+        "reroute": {
+          "type": "string",
+          "enum": [
+            "astar",
+            "route_nets"
+          ],
+          "description": "astar (default): route_connection per missing connection; route_nets: one route_nets call"
+        },
+        "maxSeconds": {
+          "type": "number",
+          "description": "Routing time per connection in s (default 15)"
+        },
+        "ripRadius": {
+          "type": "number",
+          "description": "Also rip other nets' unlocked copper within this distance of the pads in mm (default 0.5)"
+        },
+        "stubMm": {
+          "type": "number",
+          "description": "Rip the part's own copper up to this distance from each pad in mm (default 3)"
+        },
+        "ripLocked": {
+          "type": "boolean",
+          "description": "Rip locked copper too (default false)"
+        },
+        "check": {
+          "type": "string",
+          "enum": [
+            "local",
+            "drc"
+          ],
+          "description": "local (default): opens from KiCad's connectivity + shorts / clearance / courtyards around the change; drc: full kicad-cli DRC (slow)"
+        },
+        "copperClearanceMm": {
+          "type": "number",
+          "description": "Copper clearance in mm (default: the net-class clearance)"
+        },
+        "margin": {
+          "type": "number",
+          "description": "Courtyard gap in mm (default 0)"
+        },
+        "includeLocked": {
+          "type": "boolean",
+          "description": "Allow moving locked parts"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Try and measure, then restore the board"
+        },
+        "limit": {
+          "type": "number",
+          "description": "Items per list in the reply (default 10)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "full: every item of every list"
+        }
+      },
+      "required": [
+        "ref"
+      ],
       "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
@@ -16841,6 +18739,42 @@
           "type": "string",
           "description": "Append one JSON line per window/job (before/after, kept, seconds) to this file (relative: next to the board)"
         },
+        "stallSeconds": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Stop a window's Freerouting attempt after this many seconds without a better pass (autoroute stallTimeout; default 150; 0 = off; MCP_ISSUES #93)"
+        },
+        "planeNetsInAutoroute": {
+          "type": "boolean",
+          "description": "Let the window autoroute route the inner-plane nets too (default false: they are left to fan-out; MCP_ISSUES #94)"
+        },
+        "budgetPerNet": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Freerouting seconds per window net: a window gets budgetPerNet x nets, at least minWindowBudget, at most budget (default 30; 0: always budget; MCP_ISSUES #81)"
+        },
+        "minWindowBudget": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Smallest Freerouting time of a window in seconds (default 120)"
+        },
+        "unlockRadius": {
+          "type": "number",
+          "minimum": 0,
+          "description": "route_connection unlockRadius for the A* polish and the boxed-pin fallback (locked other-net copper this close to the endpoints may be ripped; needs a route_connection that offers it, else ignored). Default: none on a window's first attempt, 1 mm per retry after a revert; given: every polish call; 0 = never"
+        },
+        "normalize": {
+          "type": "boolean",
+          "description": "normalize_copper on the window's nets before each keep measure (debris, stubs, duplicates; default true; MCP_ISSUES #131)"
+        },
+        "windowLogDir": {
+          "type": "string",
+          "description": "Keep each window's Freerouting log as <windowLogDir>/<window>.freerouting.log (MCP_ISSUES #95)"
+        },
+        "stopFile": {
+          "type": "string",
+          "description": "Stop at the next window boundary once this file exists (route_board's job_cancel)"
+        },
         "async": {
           "type": "boolean",
           "description": "Run in a background job on a copy of the board: the reply is {jobId}; job_status shows the window being worked on; job_apply writes the finished board"
@@ -17341,6 +19275,99 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "restore_state": {
+    "name": "restore_state",
+    "description": "Write a saved board state over the project board and reload it (e.g. name 'baseline' finds build/states/baseline.kicad_pcb, states/, build/, a path, or a snapshot id). A safety snapshot of the current board is taken first; refuses while the loaded board has unsaved edits unless force. The project's .kicad_pro/.kicad_dru stay (rules of the project apply: see the rules line). Returns {restoredFrom, foundAs, rules, safetySnapshot}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "State name, file path or snapshot id"
+        },
+        "boardPath": {
+          "type": "string",
+          "description": "Board to overwrite (default: the loaded board)"
+        },
+        "force": {
+          "type": "boolean",
+          "description": "Discard unsaved in-memory board edits"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Only report which file would be restored"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "return_vias": {
+    "name": "return_vias",
+    "description": "Return-current vias (MCP_WISHLIST Workflow speed #5): for every via of the selected signal nets that changes layers (its net has copper on two or more layers at the via: tracks, pads, own zone fill), make sure a ground via (or plated ground pad) lies within maxDistance; where none does, place one at the nearest legal spot on rings around the via (net-class and .kicad_dru clearance, pads' own clearance, hole clearance, hole-to-hole, board edge, via keepouts; never in an SMD pad; only where a ground zone covers the spot, so the via connects). Vias without a legal spot are reported with the reason. Plane nets (with a zone) and the ground net are never selected. The new vias are unlocked; refill the zones afterwards. dryRun returns the plan. Returns {groundNet, layerChanging, alreadyServed, placed, noRoom, placedVias:[{net, at, for, distanceMm, uuid?}], withoutRoom:[{uuid, net, at, layers, reason}]}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Signal nets (names or globs, e.g. 'I2S_*'); default every non-plane net with vias"
+        },
+        "classes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only nets of these net classes"
+        },
+        "maxDistance": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 10,
+          "description": "Largest centre distance signal via -> ground via, mm (default 1.0)"
+        },
+        "groundNet": {
+          "type": "string",
+          "description": "Ground net (default: the ground-named net with the largest zone)"
+        },
+        "viaSize": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "New via diameter, mm (default: the ground net's class)"
+        },
+        "viaDrill": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "New via drill, mm (default: the ground net's class)"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Plan only; write nothing"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "items",
+            "full"
+          ],
+          "description": "'summary' (default): counts + the first `limit` rows; 'full': every row"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max rows listed (default 10)"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "rotate_component": {
     "name": "rotate_component",
     "description": "Rotate a PCB component to an absolute angle in degrees.",
@@ -17550,7 +19577,7 @@
   },
   "route_board": {
     "name": "route_board",
-    "description": "Route the whole board as one background job (Long-running; always async): Stage B = autoroute (attempts real Freerouting runs side by side, budgetGlobal s each, graded by real opens -> DRC -> under-width), then Stage C = finish the finishTopK best attempts in parallel (worker pool, one process per candidate) through the finish stages in order, each one checkpoint -> run -> measure (KiCad DRC, zones refilled) -> keep or revert (completion stages need fewer real opens, quality stages no more opens or DRC errors), and keep the better candidate (real opens, DRC, under-width, vias). Stages: slivers=repair_slivers; targeted=plan_escapes {onlyBare} when available, route_connection per open net (keepIf), route_nets on the rest, cable nets excluded; cableNets=the same A* on each board's piece of a cable net; completeOpens=complete_opens {rounds 2, corridor}; corridors=corridor windows for long opens (covered by completeOpens' corridor option, else complete_opens {corridor}); boxedPins=resolve_boxed_pins {sourceBoard: templateSource}; widen=widen_tracks {toClassWidth}; viaInPad=fix_via_in_pad {mode auto}; powerFinish=power_finish {powerPaths} (always last). A stage whose tool this build lacks is skipped with a note; a stage that errors is reverted and logged. One JSONL line per stage {stage, before, after, kept, reason, seconds} goes to logFile (default <board>.route_board.jsonl); keepStates saves the board after each kept stage under <workDir>/states. skipGlobal finishes the current routing instead. job_status shows the stage of each candidate; job_cancel stops between stages and keeps the best so far; job_apply writes the best finished board (snapshot first; refused if the board changed since the start unless importAnyway). dryRun returns the plan. Result: {message, final:{realOpens, drcErrorCount, drcErrors, vias, trackMm, underWidthMm, viaInPad, underWidth, trackPerLayer, hotLoops, currentFlags}, stages:[{stage, kept, opens:[before, after], drc, ...}], candidates:[...], global:{attempts}, workDir, logFile, states}.",
+    "description": "Route the whole board as one background job (Long-running; always async): Stage B = autoroute (attempts real Freerouting runs side by side, budgetGlobal s each, graded by real opens -> DRC -> under-width), then Stage C = finish the finishTopK best attempts in parallel (worker pool, one process per candidate) through the finish stages in order, each one checkpoint -> run -> measure (KiCad DRC, zones refilled) -> keep or revert (completion stages need fewer real opens, quality stages no more opens or DRC errors), and keep the better candidate (real opens, DRC, under-width, vias). Stages: slivers=repair_slivers; targeted=plan_escapes {onlyBare} when available, route_connection per open net (keepIf), route_nets on the rest, cable nets excluded; cableNets=the same A* on each board's piece of a cable net; completeOpens=complete_opens {rounds 2, corridor}; corridors=corridor windows for long opens (covered by completeOpens' corridor option, else complete_opens {corridor}); boxedPins=resolve_boxed_pins {sourceBoard: templateSource}; widen=widen_tracks {toClassWidth}; viaInPad=fix_via_in_pad {mode auto}; powerFinish=power_finish {powerPaths} (always last); normalize=normalize_copper (debris, stubs, duplicates; opt-in, MCP_ISSUES #131). Distinct attempts only: an attempt with the same copper or metrics as a better one is dropped (notes say so; a warning when every attempt returned the same result). Window stages keep each window's Freerouting log under <candidate>/windows/, save a state after every kept window, end at the next window boundary on finishBudget or job_cancel (the best state is kept), and skip windows another candidate reverted. A neck-down preflight warns about net classes too wide for the pins they land on (MCP_ISSUES #84). A stage whose tool this build lacks is skipped with a note; a stage that errors is reverted and logged. One JSONL line per stage {stage, before, after, kept, reason, seconds} goes to logFile (default <board>.route_board.jsonl); keepStates saves the board after each kept stage under <workDir>/states. skipGlobal finishes the current routing instead. job_status shows the stage of each candidate; job_cancel stops between stages and keeps the best so far; job_apply writes the best finished board (snapshot first; refused if the board changed since the start unless importAnyway). dryRun returns the plan. Result: {message, final:{realOpens, drcErrorCount, drcErrors, vias, trackMm, underWidthMm, viaInPad, underWidth, trackPerLayer, hotLoops, currentFlags}, stages:[{stage, kept, opens:[before, after], drc, ...}], candidates:[...], global:{attempts}, workDir, logFile, states}.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -17592,7 +19619,8 @@
               "boxedPins",
               "widen",
               "viaInPad",
-              "powerFinish"
+              "powerFinish",
+              "normalize"
             ]
           },
           "description": "Finish stages in order (default slivers, targeted, cableNets, completeOpens, corridors, boxedPins, slivers, widen, viaInPad, powerFinish); powerFinish is moved last"
@@ -18115,6 +20143,10 @@
           },
           "description": "Net name prefixes never ripped up (e.g. ['SATA_', 'USB_'])"
         },
+        "ripupLocked": {
+          "type": "boolean",
+          "description": "With ripupRadius: also rip LOCKED other-net tracks/vias (never plane-net copper), for a pin boxed in by an earlier routing tier. Ripped nets are re-routed at their original width (then their narrowest) and re-locked if they were locked; use keepIf so the change is kept only when better (MCP_ISSUES #98)"
+        },
         "rerouteWith": {
           "type": "string",
           "enum": [
@@ -18191,6 +20223,11 @@
           "type": "boolean",
           "description": "Make the escape corridor in front of every unrouted pad of multi-pin footprints expensive, so routes do not wall in neighbouring pins (default true)"
         },
+        "escapeReachMm": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Escape corridors reach at least this many mm past the pad end (default: one pin pitch, 0.3-2 mm); 1-1.5 keeps trunks off a pin row (MCP_ISSUES #101)"
+        },
         "islandCheck": {
           "type": "boolean",
           "description": "Warn when the route cuts another net's filled pour into islands (default true)"
@@ -18203,9 +20240,10 @@
           "type": "string",
           "enum": [
             "fewerUnconnected",
-            "shorter"
+            "shorter",
+            "noNewUnconnected"
           ],
-          "description": "Transactional write: measure the affected nets (unconnected connections, total routed track length) before and after, and revert unless better. 'fewerUnconnected': fewer unconnected connections (on a tie, shorter). 'shorter': shorter total length without more unconnected connections (for re-routing existing copper). The reply's keepIf {before, after, kept} says what happened; a revert answers success:false with the board unchanged. With dryRun: keepIf.wouldKeep"
+          "description": "Transactional write: measure the affected nets (unconnected connections, total routed track length) before and after, and revert unless better. 'fewerUnconnected': fewer unconnected connections (on a tie, shorter). 'shorter': shorter total length without more unconnected connections (for re-routing existing copper). 'noNewUnconnected': kept unless a net lost a connection (a route to a point, re-routing ripped copper). Checkpoints are in memory (no file backup per attempt). The reply's keepIf {before, after, kept} says what happened; a revert answers success:false with the board unchanged. With dryRun: keepIf.wouldKeep"
         },
         "relaxed": {
           "type": "boolean",
@@ -18223,6 +20261,126 @@
             "full"
           ],
           "description": "'full' adds path, per-attempt stats and options to the reply"
+        },
+        "gap": {
+          "type": "object",
+          "properties": {
+            "from": {
+              "type": "object",
+              "properties": {
+                "at": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "layers": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "at"
+              ],
+              "additionalProperties": false
+            },
+            "to": {
+              "type": "object",
+              "properties": {
+                "at": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "layers": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "at"
+              ],
+              "additionalProperties": false
+            },
+            "layer": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            }
+          },
+          "required": [
+            "from",
+            "to"
+          ],
+          "additionalProperties": true,
+          "description": "A why_unconnected gap object instead of from/to: routes island to island (each end may start anywhere on its own island; a point from never targets its own island)"
+        },
+        "direct": {
+          "type": "boolean",
+          "description": "Straight any-angle link between the two islands (shortest anchor pair on a shared layer that passes the exact clearance check), no grid search; needs both ends, not a plane"
+        },
+        "toPlane": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "auto"
+            },
+            {
+              "type": "boolean",
+              "const": false
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "A pad of a plane net with from alone: 'auto' (default) first tries a via to the net's inner plane, then the nearest copper; a layer name forces that plane; false = nearest copper only"
+        },
+        "probe": {
+          "type": "boolean",
+          "description": "Plane targets: run a quick start-side flood first and fail fast with 'start side boxed in' and the blockers (default true)"
+        },
+        "unlockRadius": {
+          "type": "number",
+          "description": "If no path is found, also rip LOCKED other-net copper within this many mm of the ends (never plane nets; unlocked copper within the same radius too unless ripupRadius is given). Ripped nets are re-routed at their original widths and re-locked; keepIf defaults to fewerUnconnected. Failure diagnostics name the locked blockers (blockedByLocked {nets, items})"
+        },
+        "unlockNets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "With unlockRadius / ripupLocked: only these nets' locked copper may be ripped"
+        },
+        "ripCrossed": {
+          "type": "boolean",
+          "description": "If no path is found: plan a relaxed path, rip exactly the unlocked copper it crosses (never plane or protected nets), route, then re-route the ripped nets; keepIf defaults to fewerUnconnected"
+        },
+        "rerouteLayers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "Per-net layer hints for re-routing ripped nets, e.g. {\"VIN\": [\"B.Cu\"]} (unlockRadius / ripupLocked / ripCrossed)"
+        },
+        "stuckAfter": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "description": "After this many failures on the same pin (default 3) the reply adds stuck: the blockers seen each time and what to try (unlockRadius, ripCrossed, move a part, pin swap, direct)"
         },
         "audit": {
           "type": "boolean",
@@ -18472,6 +20630,26 @@
           "additionalProperties": false,
           "description": "Via size/drill in mm (default: the net's net-class via)"
         },
+        "usbCJumper": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "USB-C receptacle reference: first join each B-row pin of the pair to its A-row partner (adjacent pins: one track; otherwise a via straight out of the B pad, across on the other layer, and a via in front of the A pin, on the inner side when the outer is taken; never round another pin). Without from/to only the jumpers are made. Reply usbCJumper [{net, jumper, status, kind, side, vias}]"
+        },
         "locked": {
           "type": "boolean",
           "description": "Lock the written tracks/vias so autorouters keep them (default false)"
@@ -18622,9 +20800,10 @@
           "type": "string",
           "enum": [
             "fewerUnconnected",
-            "shorter"
+            "shorter",
+            "noNewUnconnected"
           ],
-          "description": "Transactional write: measure the affected nets (unconnected connections, total routed track length) before and after, and revert unless better. 'fewerUnconnected': fewer unconnected connections (on a tie, shorter). 'shorter': shorter total length without more unconnected connections (for re-routing existing copper). The reply's keepIf {before, after, kept} says what happened; a revert answers success:false with the board unchanged. With dryRun: keepIf.wouldKeep"
+          "description": "Transactional write: measure the affected nets (unconnected connections, total routed track length) before and after, and revert unless better. 'fewerUnconnected': fewer unconnected connections (on a tie, shorter). 'shorter': shorter total length without more unconnected connections (for re-routing existing copper). 'noNewUnconnected': kept unless a net lost a connection (a route to a point, re-routing ripped copper). Checkpoints are in memory (no file backup per attempt). The reply's keepIf {before, after, kept} says what happened; a revert answers success:false with the board unchanged. With dryRun: keepIf.wouldKeep"
         },
         "allowViaInPad": {
           "type": "boolean",
@@ -18749,9 +20928,78 @@
           "type": "number",
           "description": "Routing grid in mm (default 0.1; refined to half automatically if no path)"
         },
+        "avoidPinEscapes": {
+          "type": "boolean",
+          "description": "Make the escape corridor in front of every unrouted pad of multi-pin footprints expensive, so routes do not wall in neighbouring pins (default true)"
+        },
+        "escapeReachMm": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Escape corridors reach at least this many mm past the pad end (default: one pin pitch, 0.3-2 mm); 1-1.5 keeps trunks off a pin row (MCP_ISSUES #101)"
+        },
+        "writePartial": {
+          "type": "boolean",
+          "description": "Write the connections of a net that pass the exact check even when others of the same net collide (status partial, the colliding ones listed under rejectedConnections; default false = the whole net is rejected). Useful for large rip-and-reroute blocks where one collision would otherwise drop every connection of a net"
+        },
         "searchMargin": {
           "type": "number",
           "description": "Search window margin around each net's copper in mm (default 8)"
+        },
+        "restore": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Nets that must end at least as connected as before: if any ends worse, the whole write is reverted (reply restore {nets, worse})"
+        },
+        "maxLengthFactor": {
+          "type": "number",
+          "description": "Reject a net's route longer than this x its straight-line span (> 1; reported tooLong)"
+        },
+        "sequentialFallback": {
+          "type": "boolean",
+          "description": "A net the exact check rejects (or too long, or failed) is re-routed alone with the accepted routes as hard obstacles and kept if clean (default true; the negotiation then gets 85% of maxSeconds)"
+        },
+        "groupSize": {
+          "type": "integer",
+          "minimum": 2,
+          "description": "Negotiate in groups of this many nets (priority nets first, then along the board's long axis), each group's routes frozen for the next (default: groups of 10 above 16 nets)"
+        },
+        "ripRegion": {
+          "type": "object",
+          "properties": {
+            "x1": {
+              "type": "number"
+            },
+            "y1": {
+              "type": "number"
+            },
+            "x2": {
+              "type": "number"
+            },
+            "y2": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "x1",
+            "y1",
+            "x2",
+            "y2"
+          ],
+          "additionalProperties": false,
+          "description": "Rip-and-reroute a box: rip ripNets' copper inside it, route_nets the nets (writePartial), then route_connection per net still open; kept only if the opens fell (else everything is restored). Reply ripRegion {ripped, rippedNets, openBefore, openAfter, kept}"
+        },
+        "ripNets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "ripRegion: the nets whose copper is ripped (default: nets minus plane nets)"
+        },
+        "keepEqual": {
+          "type": "boolean",
+          "description": "ripRegion: also keep a result with the same number of opens"
         },
         "locked": {
           "type": "boolean",
@@ -18831,6 +21079,260 @@
         "fromPad",
         "toRef",
         "toPad"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "route_power_tree": {
+    "name": "route_power_tree",
+    "description": "Route one power net as a tree (Long-running: use async on big nets). The source is the `from` pad of the net's heaviest current path (paths, pathsFile, the project's power_paths file, else inferred from power_out pins, as check_current). The trunk runs from the source to the load with the most amps x distance; every other pad (nearest first) attaches to the nearest pad of the tree or taps the nearest point of a planned edge; pads already connected cost nothing. Each edge is sized for the current downstream of it (a path's amps split over its `to` pads, other pads pinAmps): IPC-2221 width clamped to [minWidth, trunkWidth]. Edges are routed one at a time with route_connection (A*, keepIf fewerUnconnected), widest first, each to the nearest point of the copper already joined to the tree on a track at least as wide; a branch that finds no path is retried once at minWidth. Stops at maxSeconds. dryRun returns the planned tree and writes nothing. Returns {net, source, totalAmps, trunkWidth, minWidth, opens: {before, after}, counts: {routed, narrowed, alreadyConnected, failed, skipped}, edges: [{label, to, tap?, role: trunk|branch, amps, width, lengthMm, status, landedOn?, routedMm?, reason?}]} (dryRun: plan instead of edges) or {jobId} with async.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "net": {
+          "type": "string",
+          "description": "The power net to route, e.g. '+5V'"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "net": {
+                "type": "string",
+                "description": "Net (default: the net of the first `from` pad)"
+              },
+              "from": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ],
+                "description": "Pad 'REF.PAD', part 'REF' (all its pads on the net) or a list of them"
+              },
+              "to": {
+                "$ref": "#/properties/paths/items/properties/from"
+              },
+              "amps": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "Current in A (default: defaultAmps)"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "additionalProperties": false
+          },
+          "description": "Current paths of the net; the heaviest path's first `from` pad is the source. Default: power_paths.yaml/.yml/.json next to the board, else inferred"
+        },
+        "pathsFile": {
+          "type": "string",
+          "description": "Path file to read instead of the project's"
+        },
+        "amps": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          ],
+          "description": "Current of inferred paths: one value or {net: A}"
+        },
+        "defaultAmps": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Current of a path that names none (default 1 A)"
+        },
+        "pinAmps": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Current drawn by a pad no path names (default 0.05 A)"
+        },
+        "trunkWidth": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 20,
+          "description": "Widest track in mm (default: the IPC width of the net's total current)"
+        },
+        "minWidth": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 20,
+          "description": "Narrowest track in mm and the neck-down / retry width (default: net class)"
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Copper layers the router may use (default: route_connection's)"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Return the planned tree; write nothing"
+        },
+        "maxSeconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 7200,
+          "description": "Time budget in seconds; edges left are skipped (default 300)"
+        },
+        "async": {
+          "type": "boolean",
+          "description": "Run in a background job on a copy of the board: the reply is {jobId}; job_status shows progress; job_apply writes the finished board"
+        },
+        "notifyFile": {
+          "type": "string",
+          "description": "Absolute path of a file to write when the work ends (succeeded, failed or cancelled), so a client can wait on the file instead of polling job_status. Its folder must exist. The file is JSON {jobId, tool, state, elapsedSeconds, finishedAt, message, result or resultFile, next}, written atomically (temp file + rename) with LF line endings; an existing file is replaced. Jobs live in server memory: a restart forgets them, and no file is written for them."
+        }
+      },
+      "required": [
+        "net"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "route_tiers": {
+    "name": "route_tiers",
+    "description": "Route the board tier by tier, each gated before the next starts (wishlist Workflow speed #4; Long-running: use async). A tier = {name, nets | classes | globs (union; a net belongs to its first tier), tool (route_nets default; autoroute, route_connection, route_power_tree, route_diff_pair, route_bus, fanout_to_planes, complete_opens), params (that tool's own; nets / net filled in from the tier when the tool takes them, route_connection / route_power_tree once per net), gate, onFail}. Per tier: checkpoint, the tool, then the gate: drc (region DRC of the tier's new copper), maxOpens (unjoined pad groups of the tier's nets, KiCad connectivity; default 0), maxVias / maxLength, boxed (audit_escapes after the tier: more boxed pins than before fails). A failed tier is reverted and the run stops (onFail 'stop', default), reverted and the run goes on ('revert') or kept ('keep'). lockEach locks the copper of every passed tier so later tiers route around it. dryRun lists each tier's nets and how the tool is called. Returns {tiers:[{name, tool, nets, passed, kept, reverted?, failures?, gate:{opens, drc, vias, lengthMm, boxed:[before, after]}, added, locked?, reply, seconds}], passed, failed, stoppedAt?, message} or {jobId} with async.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tiers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Tier name (default tier<N>)"
+              },
+              "nets": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Exact net names"
+              },
+              "classes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Net classes"
+              },
+              "globs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "fnmatch patterns on net names, e.g. 'USB_*'"
+              },
+              "tool": {
+                "type": "string",
+                "enum": [
+                  "route_nets",
+                  "autoroute",
+                  "route_connection",
+                  "route_power_tree",
+                  "route_diff_pair",
+                  "route_bus",
+                  "fanout_to_planes",
+                  "complete_opens"
+                ],
+                "description": "Routing tool of the tier (default route_nets)"
+              },
+              "params": {
+                "type": "object",
+                "additionalProperties": {},
+                "description": "The tool's own params (async / notifyFile are ignored)"
+              },
+              "gate": {
+                "type": "object",
+                "properties": {
+                  "drc": {
+                    "type": "boolean",
+                    "description": "No in-process DRC violation on the copper the tier added (default true)"
+                  },
+                  "maxOpens": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Unjoined pad groups the tier's nets may keep (default 0)"
+                  },
+                  "maxVias": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Most vias on the tier's nets"
+                  },
+                  "maxLength": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Most track mm on the tier's nets"
+                  },
+                  "boxed": {
+                    "type": "boolean",
+                    "description": "Fail when audit_escapes counts more boxed fine-pitch pins than before the tier (default true)"
+                  }
+                },
+                "additionalProperties": false,
+                "description": "The tier's gate (defaults: drc, maxOpens 0, boxed)"
+              },
+              "onFail": {
+                "type": "string",
+                "enum": [
+                  "stop",
+                  "revert",
+                  "keep"
+                ],
+                "description": "A failed gate: revert and stop (default), revert and go on, or keep"
+              }
+            },
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "description": "The tiers, routed in order"
+        },
+        "lockEach": {
+          "type": "boolean",
+          "description": "Lock each passed tier's tracks and vias before the next tier (default false)"
+        },
+        "maxSeconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "No tier starts after this many seconds; tier tools' maxSeconds are capped to what is left (default 3600)"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "List each tier's nets and call; route nothing"
+        },
+        "async": {
+          "type": "boolean",
+          "description": "Run in a background job on a copy of the board: the reply is {jobId}; job_apply writes the finished board"
+        },
+        "notifyFile": {
+          "type": "string",
+          "description": "Absolute path of a file to write when the work ends (succeeded, failed or cancelled), so a client can wait on the file instead of polling job_status. Its folder must exist. The file is JSON {jobId, tool, state, elapsedSeconds, finishedAt, message, result or resultFile, next}, written atomically (temp file + rename) with LF line endings; an existing file is replaced. Jobs live in server memory: a restart forgets them, and no file is written for them."
+        }
+      },
+      "required": [
+        "tiers"
       ],
       "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
@@ -19628,7 +22130,7 @@
   },
   "set_active_layer": {
     "name": "set_active_layer",
-    "description": "Set the currently active PCB layer by name (e.g. F.Cu, B.Cu).",
+    "description": "Set the active layer of the PCB editor in a running KiCad (IPC backend) by name (e.g. F.Cu, B.Cu). Fails without a live KiCad: the active layer is editor state.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -21676,9 +24178,143 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "swap_part": {
+    "name": "swap_part",
+    "description": "Change one part everywhere in one call (wishlist #24, MCP_ISSUES #139): value, LCSC field and/or footprint on every unit of the symbol in the schematic sheets, on the design board (footprint swapped keeping place, side, rotation, lock, fields and pad nets) and on every board derived from it: split copies and panels found through <board>.kicad_mcp.json files that name their source boards, plus derivedBoards. Footprints on derived boards are matched by symbol path, then reference. Reply: {schematic{files, units, sharedWith?}, boards[{board, role, footprints, changed, saved, droppedPadNets?}], needsRebuild (fab_package per changed board, copper checks after a footprint swap), warnings}. dryRun previews on copies read from disk.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "reference": {
+          "type": "string",
+          "description": "Reference designator, e.g. 'U201'"
+        },
+        "value": {
+          "type": "string",
+          "description": "New value"
+        },
+        "lcsc": {
+          "type": "string",
+          "description": "New LCSC number"
+        },
+        "footprint": {
+          "type": "string",
+          "description": "New footprint 'Lib:Name'"
+        },
+        "lcscField": {
+          "type": "string",
+          "description": "Field name for the LCSC number (default: the symbol's existing one, else LCSC)"
+        },
+        "derivedBoards": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "More derived board files to update (absolute paths)"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Report what would change; write nothing"
+        },
+        "schematicPath": {
+          "type": "string",
+          "description": "Root schematic (default: the loaded board's)"
+        },
+        "boardPath": {
+          "type": "string",
+          "description": "Design board (default: the loaded one)"
+        }
+      },
+      "required": [
+        "reference"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "swap_pins": {
+    "name": "swap_pins",
+    "description": "Swap the nets of two pins of one part, checked (wishlist 'Workflow speed' #3; the one-pair form of plan_pin_swaps). The check: each pin's function (need {pin: function}, else the alternate selected on the placed symbol, else an alternate the net is named after) must be offered by the other pin (its name and the symbol pin's alternate entries from lib_symbols, or table {pin: [functions]}); match 'peripheral' (default: TIM2_CH1 ~ TIM2_CH3) or 'exact'. Nothing to check: refused unless force:true. Then the two pads trade nets on the board and (writeBack 'schematic', default) the labels on the two pins trade names in the schematic (as plan_pin_swaps), verified through kicad-cli's netlist (verify, default true). Copper on the pads belongs to the old nets: reported as invalidRoutes, removed with ripStubs:true. Pins are pin numbers or pin names.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "description": "Reference of the part, e.g. U201"
+        },
+        "a": {
+          "type": "string",
+          "description": "First pin: number or name"
+        },
+        "b": {
+          "type": "string",
+          "description": "Second pin: number or name"
+        },
+        "match": {
+          "type": "string",
+          "enum": [
+            "peripheral",
+            "exact"
+          ],
+          "description": "How functions match (default peripheral)"
+        },
+        "need": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Function each pin's net needs: {pin or pin name: function}"
+        },
+        "table": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "Functions each pin offers, overriding the symbol: {pin: [functions]}"
+        },
+        "force": {
+          "type": "boolean",
+          "description": "Swap even when nothing can be checked"
+        },
+        "writeBack": {
+          "type": "string",
+          "enum": [
+            "schematic",
+            "none"
+          ],
+          "description": "schematic (default): also swap the labels in the schematic; none: board only"
+        },
+        "schematicPath": {
+          "type": "string",
+          "description": "Root schematic (default: the board's project schematic)"
+        },
+        "verify": {
+          "type": "boolean",
+          "description": "Check the schematic result with kicad-cli's netlist (default true)"
+        },
+        "ripStubs": {
+          "type": "boolean",
+          "description": "Remove the old nets' copper touching the two pads"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Check and report only"
+        }
+      },
+      "required": [
+        "ref",
+        "a",
+        "b"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "sync_schematic_to_board": {
     "name": "sync_schematic_to_board",
-    "description": "Import the schematic netlist into the PCB board — equivalent to pressing F8 in KiCAD (Tools → Update PCB from Schematic). MUST be called after the schematic is complete and before placing or routing components on the PCB. Without this step, the board has no footprints and no net assignments — place_component and route_pad_to_pad will produce an empty, unroutable board. Nets come from kicad-cli's netlist (netSource), with the built-in sheet walker as a fallback. Adds missing footprints, renames footprints whose symbol was re-annotated (matched by symbol path), carries values, fields, DNP and exclude-from-BOM to the board (new fields hidden on Fab), and re-nets every pad; a pad its symbol has no pin for is cleared, as in F8. Footprints whose library ID differs are listed in footprint_changes_pending and swapped only with replaceFootprints; parts with no symbol are deleted only with deleteUnusedFootprints, which never deletes board-only items (mounting holes, fiducials, logos, hand-placed parts) unless their references are listed. refreshFromLibrary re-loads footprints whose library file changed under the same library ID. dryRun=true previews against the board file on disk and writes nothing. The reply is summary-first: counts (<list>_count) plus the first `limit` (default 10) items of each list (detail='full' for all): {success, dryRun, message, boardSource, netSource, unmatched_pads (named pads with no pin: the real problems, listed first), unnamed_pads_without_pin (paste/thermal/NPTH, counted only), pads_changed, pads_changed_by_net, footprints_added, footprints_renamed, footprints_updated, footprint_changes_pending, footprints_replaced, footprints_refreshed, footprints_deleted, footprints_kept_board_only, pads_cleared, nets_added, warnings}.",
+    "description": "Import the schematic netlist into the PCB board — equivalent to pressing F8 in KiCAD (Tools → Update PCB from Schematic). MUST be called after the schematic is complete and before placing or routing components on the PCB. Without this step, the board has no footprints and no net assignments — place_component and route_pad_to_pad will produce an empty, unroutable board. Nets come from kicad-cli's netlist (netSource), with the built-in sheet walker as a fallback. Adds missing footprints, renames footprints whose symbol was re-annotated (matched by symbol path), carries values, fields, DNP and exclude-from-BOM to the board (new fields hidden on Fab), and re-nets every pad; a pad its symbol has no pin for is cleared, as in F8. Footprints whose library ID differs are listed in footprint_changes_pending and swapped only with replaceFootprints; parts with no symbol are deleted only with deleteUnusedFootprints, which never deletes board-only items (mounting holes, fiducials, logos, hand-placed parts) unless their references are listed. Orphans (footprints that still carry a symbol link while their reference and symbol are gone from the schematic) are listed in orphans and deleted by default (deleteOrphans). refreshFootprints re-loads footprints whose library file changed under the same library ID, only those that differ, and says what changed. Pin names and types are copied to the pads (pinfunction/pintype, as F8). dryRun=true previews against the board file on disk and writes nothing. The reply is summary-first: summary (only the non-zero counters), counts (<list>_count) plus the first `limit` (default 10) items of each list (detail='full' for all): {success, summary, dryRun, message, boardSource, netSource, orphans?, pad_pin_names_set?, unmatched_pads (named pads with no pin: the real problems, listed first), unnamed_pads_without_pin (paste/thermal/NPTH, counted only), pads_changed, pads_changed_by_net, footprints_added, footprints_renamed, footprints_updated, footprint_changes_pending, footprints_replaced, footprints_refreshed, footprints_deleted, footprints_kept_board_only, pads_cleared, nets_added, warnings}.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -21724,7 +24360,39 @@
               }
             }
           ],
-          "description": "Re-load these footprints (true = all) from their library under the same library ID, for a footprint file that changed (pads renamed, geometry fixed) while its lib ID did not. Position, side, rotation, fields and symbol link are kept (KiCad: 'Update footprints from library')."
+          "description": "Older name of refreshFootprints (used when refreshFootprints is omitted)"
+        },
+        "refreshFootprints": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Update these footprints (true = all) from their library under the same library ID, for a footprint file that changed (pad drill 0.2 -> 0.3, pads renamed) while its lib ID did not. Each board footprint is compared with its library footprint; only those that differ are replaced, keeping position, side, rotation, lock, fields, nets, symbol link and UUID. footprints_refreshed lists each with its changes (pads, drills, sizes, graphics, 3D model); footprints_refresh_unchanged_count the ones that matched."
+        },
+        "deleteOrphans": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Orphans: footprints with a symbol link whose reference and symbol no longer exist anywhere in the schematic. Default (omitted): delete the unlocked ones, except while the board is open in KiCad or when more than half the linked footprints look orphaned. false: only report them; true: delete all, locked too; a list: delete those. Board-only items (mounting holes, fiducials, logos: no symbol link or the board-only attribute) are never orphans."
+        },
+        "copyPinNames": {
+          "type": "boolean",
+          "description": "Copy each symbol pin's name and electrical type to its pad (pinfunction/pintype), as KiCad's Update PCB from Schematic does (default true)"
         },
         "limit": {
           "type": "number",
@@ -22212,6 +24880,63 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "triage_opens": {
+    "name": "triage_opens",
+    "description": "Read-only triage of every open (KiCad connectivity, no DRC; typically under 1 s per open; speed plan #4). Each open is classified: far (a plain route exists: worth autorouter time), rip (a route once the unlocked copper around the pin is ripped), boxedLocked (locked copper of an earlier tier walls the pin: route_connection unlockRadius / ripupLocked or resolve_boxed_pins), boxedCorridor (a power corridor zone covers the pin's way out: rebuild with escapeReachMm), boxedPads (pads wall the pin in: placement or pin swap), walled (no relaxed path between the ends: placement or an unlocked tier), pinOrder (the connection crosses a sibling net between the same two parts: swap pins or the series parts' order). complete_opens runs it before each round and sends only far / rip opens to its windows. Returns {opens, triaged, counts, routable, fixes:{class: fix}, items:[{net, a, b, lengthMm, class, pin?, crossedNets?, why?}], message}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only these nets (default: every net with an open)"
+        },
+        "radius": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Pad exit radius tested in mm (default 1.5)"
+        },
+        "probeSeconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Time limit of each open's relaxed path probe (default 1.0)"
+        },
+        "maxOpens": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "description": "Triage at most this many opens, shortest first (default 60)"
+        },
+        "signalLayers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Layers of the relaxed path probe (default: the router's layers)"
+        },
+        "includePlaneNets": {
+          "type": "boolean",
+          "description": "Also triage the inner-plane nets (default false)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "'summary' (default): the first `limit` items; 'full': every item"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max items listed (default 20)"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "tune_length": {
     "name": "tune_length",
     "description": "Serpentine (meander) length tuning: replace part of straight track segments of a net with a meander that adds exactly the missing length (KiCad-style 45-degree chamfered corners by default). Target: targetLength (mm), or matchTo (a net, or a list of nets = their longest), or nets:[...] alone (tune all up to the longest). pairs:[[P,N]] tunes each pair's shorter member up to its partner with small, tight bumps. Segments are used longest first (or the given segments uuids / region); the missing length is spread over several segments if one is not enough, and the amplitude shrinks next to obstacles. Every meander is checked against other-net copper, pads, holes, keepouts, the board edge and the net's own copper (project net-class clearances) on both sides and at smaller amplitudes; segments that do not fit are skipped with a reason. Only adds length (a net longer than the target is reported, not shortened). All meanders are written in one transaction or none. Zone fills are not obstacles: refill zones and run DRC after. Units mm. Returns {allWithinTolerance, nets:[{net,targetMm,beforeMm,plannedMm,afterMm?,addedMm,remainingMm,status:'tuned'|'partial'|'notTuned'|'withinTolerance'|'tooLong',meanders,segments:[{uuid,layer,segmentLengthMm,meanders,addedMm,amplitudeMm,side}],skipped:[{uuid,reason}]}], segmentsReplaced, meanders, written}. Nothing is written with dryRun.",
@@ -22531,7 +25256,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Nets (names/globs) never removed"
+          "description": "Nets (names/globs) never removed; with nearPads it defaults to the plane nets (nets owning a zone), [] rips them too"
         },
         "keepVias": {
           "type": "boolean",
@@ -23022,6 +25747,67 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "description": "Width rounding step (default 0.005)"
+        },
+        "pathsOnly": {
+          "type": "boolean",
+          "description": "Widen only segments on a from->to current path (paths / pathsFile / power_paths file / inferred, as check_current); others skip as offPath (default false)"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "net": {
+                "type": "string"
+              },
+              "from": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "to": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "amps": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "additionalProperties": false
+          },
+          "description": "pathsOnly: current paths [{net, from, to, amps}] ('REF.PAD' or 'REF')"
+        },
+        "pathsFile": {
+          "type": "string",
+          "description": "pathsOnly: path file to read instead"
+        },
+        "escapeReachMm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10,
+          "description": "Never widen into another net's bare-pin escape corridor reaching this far past a fine pad (default 1.0 mm; 0 = off); limitedBy 'escape REF.PAD', escapeLimited"
         },
         "skipNearFinePitchMm": {
           "type": "number",

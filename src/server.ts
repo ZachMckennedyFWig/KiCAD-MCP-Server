@@ -37,6 +37,7 @@ import { registerRoutingWorkflowTools } from "./tools/routing-workflows.js";
 import { registerBoardRepairTools } from "./tools/board-repair.js";
 import { registerPlacementTools } from "./tools/board-placement.js";
 import { registerStagePlacementTools } from "./tools/stage-placement.js";
+import { registerPlacementWhatIfTools } from "./tools/placement-whatif.js";
 import { registerJobTools } from "./tools/jobs.js";
 import { registerParallelTools } from "./tools/parallel.js";
 import { registerRouteBoardTools } from "./tools/route-board.js";
@@ -45,6 +46,9 @@ import { registerPcbImportTools } from "./tools/pcb-import.js";
 import { registerFinishingTools } from "./tools/finishing.js";
 import { registerPowerFinishingTools } from "./tools/power-finishing.js";
 import { registerCompletionTools } from "./tools/completion.js";
+import { registerCopperNormalizeTools } from "./tools/copper-normalize.js";
+import { registerCopperCheckTools } from "./tools/copper-checks.js";
+import { registerPowerTreeTools } from "./tools/power-tree.js";
 import { registerVariantTools } from "./tools/variants.js";
 import { registerValidationTools } from "./tools/validation.js";
 import { registerFabBomTools } from "./tools/fab-bom.js";
@@ -384,6 +388,9 @@ const MAX_RESTARTS_PER_WINDOW = 3;
 const RESTART_WINDOW_MS = 5 * 60_000;
 /** How long the re-open of the board after a restart may take. */
 const REOPEN_TIMEOUT_MS = 120_000;
+/** How long after a refused restart_worker the next reply still repeats the refusal. */
+const RESTART_REFUSAL_NOTE_MS = 30 * 60 * 1000;
+
 /** How long restart_worker waits for a responsive worker to describe its state. */
 const SESSION_STATE_TIMEOUT_MS = 5_000;
 /** Background calls that do not hold the worker (a restart does not lose them). */
@@ -408,6 +415,8 @@ export class KiCADMcpServer implements WorkerControl {
    * switch, close_project, a program's kicad.open_project). A restart re-opens it.
    */
   private lastBoard: string | null = null;
+  /** The last refused restart_worker, repeated in the next reply (MCP_ISSUES #122). */
+  private restartRefusal?: { at: number; message: string };
   /** restart_worker holds the queue while it asks the worker about its state. */
   private holdQueue = false;
   /** The command the worker is executing for a caller (for restart_worker's report). */
@@ -540,7 +549,7 @@ export class KiCADMcpServer implements WorkerControl {
     const server = new McpServer(
       {
         name: "kicad-mcp-server",
-        version: "2.9.0",
+        version: "2.10.0",
         description: "MCP server for KiCAD PCB design operations",
       },
       { instructions: serverInstructions(this.deferAfterMs, resolveLayout()) },
@@ -621,6 +630,7 @@ export class KiCADMcpServer implements WorkerControl {
     registerBoardRepairTools(server, this.callKicadScript.bind(this));
     registerPlacementTools(server, this.callKicadScript.bind(this));
     registerStagePlacementTools(server, this.callKicadScript.bind(this));
+    registerPlacementWhatIfTools(server, this.callKicadScript.bind(this));
     registerJobTools(server, this.callKicadScript.bind(this), this.backgroundCalls, {
       deferAfterMs: this.deferAfterMs,
       progressIntervalMs: this.progressIntervalMs,
@@ -633,6 +643,9 @@ export class KiCADMcpServer implements WorkerControl {
     registerFinishingTools(server, this.callKicadScript.bind(this));
     registerPowerFinishingTools(server, this.callKicadScript.bind(this));
     registerCompletionTools(server, this.callKicadScript.bind(this));
+    registerCopperNormalizeTools(server, this.callKicadScript.bind(this));
+    registerCopperCheckTools(server, this.callKicadScript.bind(this));
+    registerPowerTreeTools(server, this.callKicadScript.bind(this));
     registerVariantTools(server, this.callKicadScript.bind(this));
     registerValidationTools(server, this.callKicadScript.bind(this));
     registerFabBomTools(server, this.callKicadScript.bind(this));
@@ -1309,16 +1322,33 @@ export class KiCADMcpServer implements WorkerControl {
     if (lost.length > 0 && !force) {
       this.holdQueue = false;
       setTimeout(() => this.processNextRequest(), 0);
+      // MCP_ISSUES #122: a refusal must not go unnoticed in a multi-call flow. It names the
+      // finished-but-unapplied jobs job_discard can drop, says whether the worker still holds
+      // unsaved in-memory edits (the next call runs on them), and the next reply repeats it.
+      const unapplied = lost.filter((j) => j.notApplied).map((j) => String(j.jobId));
+      const stillUnsaved = state?.unsavedChanges === true;
+      const message =
+        `NOT RESTARTED: ${lost.length} job(s) or call(s) in the KiCad worker would be lost ` +
+        "(listed in jobs). The worker keeps running " +
+        (stillUnsaved
+          ? "WITH ITS UNSAVED IN-MEMORY EDITS: the next call works on them, not on the file. "
+          : "unchanged. ") +
+        (unapplied.length
+          ? `Drop unwanted finished results with job_discard (${unapplied.join(", ")}), `
+          : "") +
+        "wait for running jobs (job_status) or apply them (job_apply), or pass force: true " +
+        "to restart anyway.";
+      this.restartRefusal = { at: Date.now(), message };
       return {
         success: false,
-        message:
-          `Not restarted: ${lost.length} job(s) or call(s) in the KiCad worker would be lost ` +
-          "(listed in jobs). Wait for them (job_status) or apply them (job_apply), or pass " +
-          "force: true to restart anyway.",
+        notRestarted: true,
+        message,
         jobs: lost,
+        ...(state && "unsavedChanges" in state ? { unsavedChanges: state.unsavedChanges } : {}),
         previousWorker: previous,
       };
     }
+    this.restartRefusal = undefined;
 
     const boardPath = reopen
       ? (typeof state?.boardPath === "string" && state.boardPath) || this.lastBoard
@@ -1493,6 +1523,27 @@ export class KiCADMcpServer implements WorkerControl {
    * @returns The result of the command execution
    */
   private async callKicadScript(command: string, params: any): Promise<any> {
+    const result = await this.callKicadScriptQueued(command, params);
+    return this.withRestartRefusalNote(result);
+  }
+
+  /**
+   * The reply of the first worker call after a refused restart_worker repeats the refusal
+   * (MCP_ISSUES #122): a client that sent restart_worker next to other calls learns that the
+   * worker was not restarted and may still hold unsaved edits.
+   */
+  private withRestartRefusalNote(result: any): any {
+    const refusal = this.restartRefusal;
+    if (!refusal || !result || typeof result !== "object" || Array.isArray(result)) return result;
+    this.restartRefusal = undefined;
+    if (Date.now() - refusal.at > RESTART_REFUSAL_NOTE_MS) return result;
+    const ago = Math.round((Date.now() - refusal.at) / 1000);
+    const note = `restart_worker was refused ${ago}s ago: ${refusal.message}`;
+    const warnings = Array.isArray(result.warnings) ? [...result.warnings, note] : [note];
+    return { ...result, warnings };
+  }
+
+  private async callKicadScriptQueued(command: string, params: any): Promise<any> {
     // Options the tool wrapper keeps for the worker (allowStale, saveFirst, notifyFile):
     // see call-context.ts.
     params = mergeCallOptions(command, params);

@@ -271,7 +271,12 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
         .boolean()
         .optional()
         .describe("Rip locked copper too (same as keepLocked=false)"),
-      keepNets: z.array(z.string()).optional().describe("Nets (names/globs) never removed"),
+      keepNets: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "Nets (names/globs) never removed; with nearPads it defaults to the plane nets (nets owning a zone), [] rips them too",
+        ),
       keepVias: z.boolean().optional().describe("Remove tracks only (default false)"),
       limit: z.number().int().min(0).optional().describe("Max removed items listed (default 10)"),
       ...mutationParams,
@@ -282,16 +287,26 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
   // ---------------------------------------------------------------- E2
   const moveSpec = z.object({
     ref: z.string().describe("Reference, e.g. 'C12'"),
-    x: z.number().optional().describe("New X (mm)"),
-    y: z.number().optional().describe("New Y (mm)"),
-    dx: z.number().optional().describe("Relative move in X (mm), instead of x/y"),
-    dy: z.number().optional().describe("Relative move in Y (mm)"),
+    x: z.number().optional().describe("New X (mm); y alone keeps the current x"),
+    y: z.number().optional().describe("New Y (mm); x alone keeps the current y"),
+    dx: z.number().optional().describe("Relative move in X (mm), added to x or the current X"),
+    dy: z.number().optional().describe("Relative move in Y (mm), added to y or the current Y"),
     rotation: z.number().optional().describe("Absolute rotation (degrees)"),
     side: z.enum(["front", "back"]).optional().describe("Flip to this side"),
   });
   const collisionParams = {
     checkCollisions: z.boolean().optional().describe("Report collisions (default true)"),
     margin: z.number().optional().describe("Extra courtyard clearance in mm (default 0)"),
+    avoidCopper: z
+      .boolean()
+      .optional()
+      .describe(
+        "Also check each moved part's pads against other-net tracks, vias and pads (net-class clearance; a pad on another net's copper is a short). Adds copperConflicts / newCopperConflicts / copperSlackMm; a new conflict counts as a collision for rejectOnCollision",
+      ),
+    copperClearanceMm: z
+      .number()
+      .optional()
+      .describe("Copper clearance for avoidCopper in mm (default: the net-class clearance)"),
     rejectOnCollision: z
       .boolean()
       .optional()
@@ -312,7 +327,8 @@ export function registerBoardEditTools(server: McpServer, callKicadScript: Comma
   server.tool(
     "move_components",
     "Move/rotate/flip several footprints with collision feedback (MCP_ISSUES E2). For each part " +
-      "returns position, overlaps and newOverlaps (courtyard polygons, same side), outsideBoard, " +
+      "returns position, overlaps and newOverlaps (exact courtyard polygons as KiCad's DRC sees them, " +
+      "same side; through-hole pins on the other side), outsideBoard, " +
       "keepouts (rule areas forbidding footprints/pads), and airwireMm {before, after} (sum of " +
       "distances from its pads to the nearest same-net pad). dryRun measures at the proposed spots " +
       "and restores. Returns {success, message, parts: [...], collisionsAdded, drc?}.",

@@ -32,8 +32,10 @@ from commands.sync_summary import (
 )
 from commands.sync_summary import sample as sync_sample
 from commands.sync_summary import summarize_sync_lists
+from commands.sync_summary import symbol_path as symbol_path_of
 from commands.wire_manager import WireManager
 from utils.board_items import clone_footprint
+from utils.footprint_swap import footprint_lib_id
 from utils.interactive_schematic import reload_kicad_schematic
 from utils.kicad_cli import kicad_cli_not_found_message, resolve_kicad_cli
 from utils.power_reference import resolve_placement_reference
@@ -3390,9 +3392,12 @@ class SchematicHandlersMixin:
 
             # removeExtra / updateFootprints are the names an earlier version of
             # this fork used for KiCad's two opt-in options; keep accepting them.
+            # refreshFootprints is the name MCP_ISSUES #79 asked for; refreshFromLibrary the
+            # older one. Both mean the same.
             for alias, name in (
                 ("removeExtra", "deleteUnusedFootprints"),
                 ("updateFootprints", "replaceFootprints"),
+                ("refreshFootprints", "refreshFromLibrary"),
             ):
                 if params.get(alias) is not None and params.get(name) is None:
                     params = {**params, name: params[alias]}
@@ -3411,11 +3416,19 @@ class SchematicHandlersMixin:
             # writes the file underneath the GUI, and KiCad's next save
             # overwrites it. Swapping and deleting parts that way loses
             # them, so both options are refused there; a preview is fine.
+            # deleteOrphans counts only when asked for explicitly: its default (on) is
+            # dropped, with a warning, while the board is open in KiCad.
             wanted = [
                 p
-                for p in ("replaceFootprints", "deleteUnusedFootprints", "refreshFromLibrary")
+                for p in (
+                    "replaceFootprints",
+                    "deleteUnusedFootprints",
+                    "refreshFromLibrary",
+                    "deleteOrphans",
+                )
                 if params.get(p)
             ]
+            ipc_pinned = getattr(self, "session_backend", None) == "ipc"
             if wanted and not dry_run and getattr(self, "session_backend", None) == "ipc":
                 return {
                     "success": False,
@@ -3548,8 +3561,9 @@ class SchematicHandlersMixin:
                     )
             # refreshFromLibrary: re-load footprints whose library file changed while
             # their library ID did not (KiCad's "Update footprints from library").
-            refreshed_footprints: List[Dict[str, str]] = []
+            refreshed_footprints: List[Dict[str, Any]] = []
             refresh_failed: List[Dict[str, str]] = []
+            refresh_unchanged: List[str] = []
             refresh = params.get("refreshFromLibrary")
             if isinstance(refresh, str):
                 refresh = [r.strip() for r in refresh.split(",") if r.strip()]
@@ -3559,6 +3573,7 @@ class SchematicHandlersMixin:
                     refresh,
                     schematic_path,
                     skip={c["reference"] for c in replaced_footprints + footprint_changes},
+                    unchanged_out=refresh_unchanged,
                 )
             deleted_footprints: List[str] = []
             kept_footprints: List[Dict[str, str]] = []
@@ -3580,6 +3595,24 @@ class SchematicHandlersMixin:
                         ),
                         board_only_out=board_only_kept,
                     )
+
+            # Orphans (MCP_ISSUES #82): footprints that still carry a symbol link whose
+            # reference and symbol are gone from the whole schematic (JP201 replaced by
+            # SW203). Board-only items (no symbol link, board-only attribute) never are.
+            orphans: List[Dict[str, Any]] = []
+            if netlist is not None and netlist.components:
+                orphans = self._sync_orphans(
+                    board,
+                    netlist.components,
+                    params.get("deleteOrphans"),
+                    ipc_pinned=ipc_pinned and not dry_run,
+                    warnings=warnings,
+                )
+                deleted_footprints = sorted(
+                    set(deleted_footprints)
+                    | {o["reference"] for o in orphans if o["action"] == "deleted"}
+                )
+            orphan_refs = {o["reference"] for o in orphans}
 
             # Add all nets to board
             netinfo = board.GetNetInfo()
@@ -3609,6 +3642,10 @@ class SchematicHandlersMixin:
             unmatched_unnamed: List[str] = []
             cleared_unnamed: List[str] = []
             netlist_refs = {r for r, _ in pad_net_map} if netlist is not None else set()
+            # Pin names and types onto the pads, as KiCad's F8 does (MCP_ISSUES #126).
+            pad_pins = getattr(netlist, "pad_pins", None) or {}
+            copy_pins = params.get("copyPinNames", True) is not False and bool(pad_pins)
+            pin_names_set = 0
             for fp in board.GetFootprints():
                 ref = fp.GetReference()
                 for pad in fp.Pads():
@@ -3623,6 +3660,8 @@ class SchematicHandlersMixin:
                                 changed_tuples.append((ref, str(pad_num), old, net_name))
                             pad.SetNet(nets_by_name[net_name])
                             assigned_pads += 1
+                        if copy_pins and key in pad_pins:
+                            pin_names_set += self._set_pad_pin(pad, *pad_pins[key])
                     elif ref in netlist_refs and str(pad_num) and pad.GetNetCode() > 0:
                         entry = f"{ref}/{pad_num} (was {pad.GetNetname()})"
                         if pad_is_unnamed(pad, pcbnew):
@@ -3630,6 +3669,10 @@ class SchematicHandlersMixin:
                         else:
                             cleared_pads.append(entry)
                         pad.SetNetCode(0)
+                        if copy_pins:
+                            pin_names_set += self._set_pad_pin(pad, "", "")
+                    elif ref in orphan_refs:
+                        continue  # reported under orphans, not as pad mismatches
                     elif pad_is_unnamed(pad, pcbnew):
                         unmatched_unnamed.append(f"{ref}/{pad_num}")
                     else:
@@ -3710,15 +3753,33 @@ class SchematicHandlersMixin:
                     sheet_names.append(Path(p).relative_to(root_dir).as_posix())
                 except ValueError:
                     sheet_names.append(Path(p).name)
-            counts = (
-                f"{len(added_footprints)} footprints added, {len(added_nets)} nets added, "
-                f"{len(changed_pads)} pad nets changed, {len(cleared_pads)} cleared, "
-                f"{len(updated_footprints)} footprints updated, "
-                f"{len(renamed_footprints)} renamed, "
-                f"{len(replaced_footprints)} replaced, {len(deleted_footprints)} deleted"
-            )
-            if refreshed_footprints:
-                counts += f", {len(refreshed_footprints)} refreshed from library"
+            # Only the counters that are not zero (TOKEN_AUDIT: the sync reply had 40 counters).
+            kept_orphans = [o for o in orphans if o["action"] != "deleted"]
+            counters = [
+                ("footprints added", len(added_footprints)),
+                ("nets added", len(added_nets)),
+                ("pad nets changed", len(changed_pads)),
+                ("pad nets cleared", len(cleared_pads)),
+                ("footprints updated", len(updated_footprints)),
+                ("renamed", len(renamed_footprints)),
+                ("replaced", len(replaced_footprints)),
+                ("refreshed from library", len(refreshed_footprints)),
+                ("deleted", len(deleted_footprints)),
+                ("orphans kept", len(kept_orphans)),
+                ("pad pin names set", pin_names_set),
+            ]
+            counts = ", ".join(f"{n} {label}" for label, n in counters if n) or "no changes"
+            if refresh_unchanged:
+                counts += f" ({len(refresh_unchanged)} footprint(s) already match the library)"
+            if kept_orphans:
+                warnings.append(
+                    f"{len(kept_orphans)} orphan footprint(s) (symbol deleted from the "
+                    "schematic) were kept: "
+                    + sync_sample(
+                        [f"{o['reference']} ({o.get('reason', '')})" for o in kept_orphans],
+                        limit,
+                    )
+                )
             if kept_footprints:
                 warnings.append(
                     f"{len(kept_footprints)} footprint(s) have no symbol but were kept: "
@@ -3735,6 +3796,7 @@ class SchematicHandlersMixin:
                 )
             result: Dict[str, Any] = {
                 "success": True,
+                "summary": {label.replace(" ", "_"): n for label, n in counters if n},
                 "dryRun": dry_run,
                 "message": (
                     f"Preview only, nothing saved. Would apply: {counts}"
@@ -3778,6 +3840,14 @@ class SchematicHandlersMixin:
             # Kept for older callers: these two names predate the *_count keys.
             result["unmatched_pad_count"] = len(unmatched)
             result["pads_changed_count"] = len(changed_pads)
+            # Newer keys appear only when they have something to say.
+            if orphans:
+                result["orphans"] = orphans if limit is None else orphans[:limit]
+                result["orphans_count"] = len(orphans)
+            if refresh_unchanged:
+                result["footprints_refresh_unchanged_count"] = len(refresh_unchanged)
+            if pin_names_set:
+                result["pad_pin_names_set"] = pin_names_set
             return result
 
         except SchematicLoadError as e:
@@ -3979,6 +4049,82 @@ class SchematicHandlersMixin:
         return linked
 
     @staticmethod
+    def _set_pad_pin(pad: Any, name: str, pin_type: str) -> int:
+        """Give ``pad`` the symbol pin's name and type (KiCad F8); 1 when that changed it."""
+        try:
+            if pad.GetPinFunction() == name and pad.GetPinType() == pin_type:
+                return 0
+            pad.SetPinFunction(name)
+            pad.SetPinType(pin_type)
+            return 1
+        except Exception:  # test doubles / bindings without the pin API
+            return 0
+
+    @classmethod
+    def _sync_orphans(
+        cls,
+        board: Any,
+        components: List[Dict[str, Any]],
+        delete_param: Any,
+        ipc_pinned: bool,
+        warnings: List[str],
+    ) -> List[Dict[str, Any]]:
+        """Find orphan footprints and delete them as ``deleteOrphans`` says (MCP_ISSUES #82).
+
+        An orphan carries a symbol link, but neither its reference nor its symbol path (nor an
+        unplaced symbol with its UUID) exists anywhere in the schematic. Board-only footprints
+        (no symbol link, the board-only attribute: mounting holes, fiducials, logos) are never
+        orphans (MCP_ISSUES Part 4 #10).
+
+        ``delete_param``: None (default) deletes unlocked orphans; False only reports; True also
+        deletes locked ones; a list deletes those references only. The default does not
+        delete while the board is open in KiCad (``ipc_pinned``) or when more than half of the
+        linked footprints look orphaned (a netlist from the wrong schematic). Returns
+        ``[{reference, footprint, action: deleted|kept, reason?}]``.
+        """
+        from utils.board_items import delete_board_item
+
+        candidates, kept = cls._delete_footprints_without_symbols(board, components, delete=False)
+        locked = {k["reference"] for k in kept if k["reason"].startswith("locked")}
+        names = sorted(set(candidates) | locked)
+        if not names:
+            return []
+        by_ref = {fp.GetReference(): fp for fp in board.GetFootprints()}
+        linked = sum(1 for fp in by_ref.values() if symbol_path_of(fp))
+        explicit = delete_param if isinstance(delete_param, list) else None
+        out: List[Dict[str, Any]] = []
+        refuse = None
+        if delete_param is None:
+            if ipc_pinned:
+                refuse = "board open in KiCad (IPC); pass deleteOrphans after closing it"
+            elif len(names) > 5 and len(names) * 2 > linked:
+                refuse = (
+                    f"{len(names)} of {linked} linked footprints look orphaned: is this the "
+                    "board's schematic? Pass deleteOrphans: true to delete them"
+                )
+            if refuse:
+                warnings.append(f"orphans not deleted: {refuse}")
+        for ref in names:
+            fp = by_ref.get(ref)
+            if fp is None:
+                continue
+            entry: Dict[str, Any] = {"reference": ref, "footprint": footprint_lib_id(fp)}
+            is_locked = ref in locked
+            if delete_param is False:
+                entry.update(action="kept", reason="deleteOrphans false")
+            elif explicit is not None and ref not in explicit:
+                entry.update(action="kept", reason="not listed in deleteOrphans")
+            elif refuse:
+                entry.update(action="kept", reason=refuse.split(";")[0].split(":")[0])
+            elif is_locked and delete_param is None:
+                entry.update(action="kept", reason="locked; pass deleteOrphans: true or [ref]")
+            else:
+                delete_board_item(board, fp)
+                entry["action"] = "deleted"
+            out.append(entry)
+        return out
+
+    @staticmethod
     def _update_footprints_from_symbols(
         board: Any, components: List[Dict[str, str]]
     ) -> Tuple[List[str], List[Dict[str, str]]]:
@@ -4067,44 +4213,51 @@ class SchematicHandlersMixin:
         board: Any,
         changes: List[Dict[str, str]],
         schematic_path: str,
-    ) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
+        keep_uuid: bool = False,
+        protos: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
         """Swap each footprint whose library ID differs from its symbol's footprint.
 
         KiCad's "Update PCB from Schematic" does this when "Replace footprints
         with those specified by symbols" is ticked. The new footprint takes
         the old one's reference, value, fields, symbol link, position,
-        rotation, side and lock. Its pads get their nets in the sync's pad
-        pass afterwards. Tracks that ended on the old pads are left as they
-        are, as in KiCad.
+        rotation, side and lock, and its pads the old pads' nets by number
+        (the sync's pad pass then sets them from the netlist). Tracks that
+        ended on the old pads are left as they are, as in KiCad.
+
+        ``keep_uuid``: the new footprint keeps the old one's UUID (KiCad's
+        "Update footprints from library" does; refreshFootprints). ``protos``:
+        library footprints already loaded, by ``Lib:Name``.
 
         Returns (replaced, not_replaced) with the reason for each failure.
         """
-        from utils.board_items import delete_board_item
+        from utils.board_items import delete_board_item, detach_board_item
 
         library_manager = self._get_project_library_manager(Path(schematic_path).parent)
         by_ref = {fp.GetReference(): fp for fp in board.GetFootprints()}
-        replaced: List[Dict[str, str]] = []
+        replaced: List[Dict[str, Any]] = []
         failed: List[Dict[str, str]] = []
         for change in changes:
             ref, want = change["reference"], change["schematic"]
             old = by_ref.get(ref)
             lib_name, fp_name = want.split(":", 1)
-            library_path = library_manager.libraries.get(lib_name)
-            if old is None or not library_path:
-                failed.append(
-                    dict(change, reason=f"library '{lib_name}' not in fp-lib-table")
-                    if old is not None
-                    else dict(change, reason="footprint not on the board")
-                )
-                continue
-            try:
-                proto = pcbnew.FootprintLoad(library_path, fp_name)
-            except Exception as exc:
-                failed.append(dict(change, reason=f"FootprintLoad failed: {exc}"))
+            proto = (protos or {}).get(want)
+            if old is None:
+                failed.append(dict(change, reason="footprint not on the board"))
                 continue
             if proto is None:
-                failed.append(dict(change, reason=f"footprint '{fp_name}' not in '{lib_name}'"))
-                continue
+                library_path = library_manager.libraries.get(lib_name)
+                if not library_path:
+                    failed.append(dict(change, reason=f"library '{lib_name}' not in fp-lib-table"))
+                    continue
+                try:
+                    proto = pcbnew.FootprintLoad(library_path, fp_name)
+                except Exception as exc:
+                    failed.append(dict(change, reason=f"FootprintLoad failed: {exc}"))
+                    continue
+                if proto is None:
+                    failed.append(dict(change, reason=f"footprint '{fp_name}' not in '{lib_name}'"))
+                    continue
             new = clone_footprint(proto)
             new.SetFPID(pcbnew.LIB_ID(lib_name, fp_name))
             new.SetReference(old.GetReference())
@@ -4134,9 +4287,36 @@ class SchematicHandlersMixin:
             ):
                 if hasattr(old, getter) and hasattr(new, setter):
                     getattr(new, setter)(getattr(old, getter)())
+            self._copy_pad_nets(old, new)
+            uuid = None
+            if keep_uuid:
+                try:
+                    uuid = pcbnew.KIID(old.m_Uuid.AsString())
+                except Exception as exc:  # binding without KIID(str)
+                    logger.warning(f"could not keep the UUID of {ref}: {exc}")
             delete_board_item(board, old)
+            if uuid is not None and hasattr(new, "SetUuid"):
+                # Re-add after the UUID change so the board's item-by-id index has it.
+                detach_board_item(board, new)
+                new.SetUuid(uuid)
+                board.Add(new)
             replaced.append(dict(change))
         return replaced, failed
+
+    @staticmethod
+    def _copy_pad_nets(old: Any, new: Any) -> None:
+        """Pad nets by pad number from ``old`` to ``new`` (first net seen per number)."""
+        nets: Dict[str, Any] = {}
+        try:
+            for pad in old.Pads():
+                if pad.GetNetCode() > 0 and str(pad.GetNumber()) not in nets:
+                    nets[str(pad.GetNumber())] = pad.GetNet()
+            for pad in new.Pads():
+                net = nets.get(str(pad.GetNumber()))
+                if net is not None:
+                    pad.SetNet(net)
+        except Exception as exc:  # test doubles
+            logger.debug(f"pad nets not copied: {exc}")
 
     def _refresh_footprints_from_library(
         self,
@@ -4144,22 +4324,34 @@ class SchematicHandlersMixin:
         refs: Any,
         schematic_path: str,
         skip: Optional[set] = None,
-    ) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
-        """Re-load footprints from their library under the same library ID.
+        unchanged_out: Optional[List[str]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+        """Re-load footprints whose library footprint changed under the same library ID.
 
-        KiCad's "Update footprints from library": for a footprint whose library
-        file changed (pads renamed, geometry fixed) while its library ID did not,
-        which replaceFootprints never touches (MCP_ISSUES Part 4 #2). ``refs`` is
-        True (every footprint with a library ID) or a list of references. The
-        replacement keeps position, side, rotation, fields and symbol link
-        (``_replace_footprints``); pads get their nets in the following pad pass.
-        Returns (refreshed, failed).
+        KiCad's "Update footprints from library" (MCP_ISSUES #79: a pad drill changed
+        0.2 -> 0.3 in the project library; replaceFootprints never touches a footprint
+        whose library ID did not change). ``refs`` is True (every footprint with a
+        library ID) or a list of references. Each board footprint is compared with its
+        library footprint in the library frame (``commands.footprint_compare``): an
+        identical one is left alone (listed in ``unchanged_out``); a changed one is
+        replaced keeping position, side, rotation, lock, fields, symbol link, pad nets
+        and its UUID, and reported with what changed (``changes``: pads, drills, sizes,
+        graphics, 3D model). Returns (refreshed, failed).
         """
+        from commands.footprint_compare import (
+            change_summary,
+            compare_geometry,
+            geometry_from_pcbnew,
+        )
+
         skip = skip or set()
+        library_manager = self._get_project_library_manager(Path(schematic_path).parent)
         by_ref = {fp.GetReference(): fp for fp in board.GetFootprints()}
         wanted = sorted(by_ref) if refs is True else [str(r) for r in refs]
-        changes: List[Dict[str, str]] = []
+        changes: List[Dict[str, Any]] = []
         failed: List[Dict[str, str]] = []
+        protos: Dict[str, Any] = {}
+        proto_geo: Dict[str, Any] = {}
         for ref in wanted:
             if ref in skip:
                 continue
@@ -4173,12 +4365,52 @@ class SchematicHandlersMixin:
                 if refs is not True:
                     failed.append({"reference": ref, "reason": "footprint has no library ID"})
                 continue
+            lib_id = f"{lib}:{name}"
+            if lib_id not in protos:
+                library_path = library_manager.libraries.get(lib)
+                proto = None
+                reason = f"library '{lib}' not in fp-lib-table"
+                if library_path:
+                    try:
+                        proto = pcbnew.FootprintLoad(library_path, name)
+                        reason = f"footprint '{name}' not in '{lib}'"
+                    except Exception as exc:
+                        reason = f"FootprintLoad failed: {exc}"
+                protos[lib_id] = proto
+                if proto is None:
+                    proto_geo[lib_id] = reason
+                else:
+                    try:
+                        proto_geo[lib_id] = geometry_from_pcbnew(proto, pcbnew, normalize=False)
+                    except Exception as exc:
+                        proto_geo[lib_id] = f"library footprint not readable: {exc}"
+            geo = proto_geo[lib_id]
+            if isinstance(geo, str):
+                if refs is not True or "not in fp-lib-table" not in geo:
+                    failed.append({"reference": ref, "reason": geo})
+                continue
+            try:
+                cmp = compare_geometry(geo, geometry_from_pcbnew(fp, pcbnew), align=False)
+            except Exception as exc:
+                failed.append({"reference": ref, "reason": f"comparison failed: {exc}"})
+                continue
+            if cmp["same"]:
+                if unchanged_out is not None:
+                    unchanged_out.append(ref)
+                continue
             changes.append(
-                {"reference": ref, "board": f"{lib}:{name}", "schematic": f"{lib}:{name}"}
+                {
+                    "reference": ref,
+                    "board": lib_id,
+                    "schematic": lib_id,
+                    "changes": change_summary(cmp, limit=6),
+                }
             )
         if not changes:
             return [], failed
-        refreshed, not_done = self._replace_footprints(board, changes, schematic_path)
+        refreshed, not_done = self._replace_footprints(
+            board, changes, schematic_path, keep_uuid=True, protos=protos
+        )
         return refreshed, failed + not_done
 
     @staticmethod
@@ -4260,8 +4492,11 @@ class SchematicHandlersMixin:
         components: List[Dict[str, Any]],
         explicit: Optional[List[str]] = None,
         board_only_out: Optional[List[Dict[str, str]]] = None,
+        delete: bool = True,
     ) -> Tuple[List[str], List[Dict[str, str]]]:
         """Remove footprints whose reference has no symbol in the schematic.
+
+        ``delete=False`` only classifies: the first list is what would be deleted.
 
         KiCad's "Delete footprints with no symbols". Board-only items are kept
         (see ``sync_summary.board_only_reason``: the board-only attribute or no
@@ -4351,9 +4586,10 @@ class SchematicHandlersMixin:
             if fp.IsLocked():
                 kept.append({"reference": ref, "reason": "locked; not deleted"})
                 continue
-            delete_board_item(board, fp)
+            if delete:
+                delete_board_item(board, fp)
             deleted.append(ref)
-        if explicit is not None:
+        if explicit is not None and delete:
             on_board = {fp.GetReference() for fp in board.GetFootprints()} | set(deleted)
             for ref in explicit:
                 if ref in refs:

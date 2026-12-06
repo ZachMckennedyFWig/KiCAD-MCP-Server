@@ -32,6 +32,7 @@ from __future__ import annotations
 import heapq
 import logging
 import math
+import re
 import time
 from array import array
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -58,6 +59,18 @@ from commands.astar_support import (
     sanity_check,
     tags_for,
     zone_rings,
+)
+from commands.astar_extras import (
+    PROBE_RADIUS,
+    clear_stuck,
+    direct_plan,
+    gap_endpoints,
+    inner_plane_layer,
+    items_matching,
+    plane_net_names,
+    point_seed_items,
+    record_failure,
+    start_probe,
 )
 from commands.astar_reroute import (
     rebuild_window_corridors,
@@ -105,15 +118,19 @@ ESCAPE_PENALTY = 3.0
 # Search margin around the pad for to: {plane} (mm).
 PLANE_SEARCH_MARGIN = 5.0
 # keepIf modes (route_connection, route_nets)
-KEEP_MODES = ("fewerUnconnected", "shorter")
+# "noNewUnconnected": keep unless an affected net loses a connection (a route to a point or a
+# plane via cannot lower the open count; ripCrossed / unlockRadius must still not break one)
+KEEP_MODES = ("fewerUnconnected", "shorter", "noNewUnconnected")
 # from-alone targets: track sample spacing (mm)
 TRACK_SAMPLE_MM = 0.5
 # relaxed path (route_connection relaxed:true / relaxed_path): step cost multiplier added
 # per cell inside another net's unlocked track/via (x the base step, on top of 1)
 RELAXED_DEFAULT_COST = 20.0
 # The exact check demands this much more than each rule (mm), so written copper is DRC-legal
-# with margin after KiCad's nm rounding (MCP_ISSUES #57).
-EXACT_MARGIN = 0.001
+# with margin after KiCad's nm rounding (MCP_ISSUES #57). 20 nm covers the rounding of
+# written coordinates (<= 1 nm per end); 1 um rejected negotiated routes that sat exactly
+# on the rule, which KiCad's own DRC accepts (MCP_ISSUES #110).
+EXACT_MARGIN = 0.00002
 # Designed spacings (a pair's P-to-N gap, a bus pitch: shapes with extra_clearance) are
 # exact by construction and only need the rounding tolerance.
 DESIGNED_TOL = 1e-4
@@ -140,6 +157,8 @@ LEAN_KEYS = (
     "neckDown",
     "planeVia",
     "ripup",
+    "ripCrossed",
+    "stuck",
     "keep",
     "keepIf",
     "nearest",
@@ -226,19 +245,46 @@ class RouterCommands:
     def _endpoint_group(
         self, ctx: Dict[str, Any], ep: Dict[str, Any], net: str, layers: Sequence[str]
     ):
-        """Anchor points (x, y, layer) and item ids of the copper connected to an endpoint."""
-        pcbnew = ctx["pcbnew"]
+        """Anchor points (x, y, layer) and item ids of the copper connected to an endpoint.
+
+        A point endpoint that lies on copper of the net gets the ids of that copper's island
+        (so ``from`` alone never targets its own island, MCP_ISSUES #85/#119); its anchors
+        are the point alone, or the point plus the island's anchors when ``ep["island"]``
+        (``gap`` mode, nearest mode)."""
         if ep["kind"] == "point":
             lay = [ep["layer"]] if ep.get("layer") else list(layers)
-            return [(ep["x"], ep["y"], L) for L in lay if L in layers], set()
+            pts = [(ep["x"], ep["y"], L) for L in lay if L in layers]
+            if "_seeds" not in ep:
+                try:
+                    ep["_seeds"] = point_seed_items(self.board, ctx, ep, net)
+                except Exception:
+                    logger.debug("point island lookup failed", exc_info=True)
+                    ep["_seeds"] = []
+            if not ep["_seeds"]:
+                return pts, set()
+            anchors, ids = self._items_group(ctx, ep["_seeds"], net, layers)
+            for it in ep["_seeds"]:
+                try:
+                    ids.add(it.m_Uuid.AsString())
+                except Exception:
+                    pass
+            return (pts + anchors if ep.get("island") else pts), ids
         pad = ep["pad"]
         if pad.GetNetname() != net:
             raise ValueError(f"{ep['label']} is on net '{pad.GetNetname()}', not '{net}'")
-        items = [pad]
-        try:
-            items += list(self.board.GetConnectivity().GetConnectedItems(pad))
-        except Exception:
-            pass
+        return self._items_group(ctx, [pad], net, layers)
+
+    def _items_group(
+        self, ctx: Dict[str, Any], seeds: Sequence[Any], net: str, layers: Sequence[str]
+    ) -> Tuple[List[Tuple[float, float, str]], Set[str]]:
+        """Anchors and ids of ``seeds`` and every item KiCad sees connected to them (zones
+        give ids only)."""
+        items = list(seeds)
+        for seed in seeds:
+            try:
+                items += list(self.board.GetConnectivity().GetConnectedItems(seed))
+            except Exception:
+                pass
         anchors: List[Tuple[float, float, str]] = []
         ids: Set[str] = set()
         cu_ids = ctx["cu_ids"]
@@ -1486,7 +1532,7 @@ class RouterCommands:
         opts: Dict[str, Any],
         extra: Sequence[cg.Shape] = (),
         model: Any = None,
-        tol: float = -EXACT_MARGIN,
+        tol: float = DESIGNED_TOL,
     ) -> List[Dict[str, Any]]:
         """Exact clearance check of a planned path; returns violations.
 
@@ -1494,7 +1540,8 @@ class RouterCommands:
         clearance to what the project's ``.kicad_dru`` rules and the pads' own (local)
         clearances require: the final check of written copper (MCP_ISSUES #57). ``tol``:
         how far a gap may fall short of its rule (negative = it must clear it by that much;
-        by default EXACT_MARGIN)."""
+        by default DESIGNED_TOL: a gap exactly on the rule passes, as in KiCad's DRC, whose
+        epsilon is 0.5 um; MCP_ISSUES #110)."""
         rules: cg.Rules = ctx["rules"]
         hw, vr = opts["width"] / 2, opts["viaSize"] / 2
         clr_override = opts.get("clearance")
@@ -1672,6 +1719,7 @@ class RouterCommands:
             "deadline": params.get("_deadline"),
             "allowViaInPad": bool(params.get("allowViaInPad", False)),
             "channelEscapes": bool(params.get("channelEscapes", True)),
+            "escapeReachMm": float(params.get("escapeReachMm") or 0.0),
         }
         multi = params.get("multiRes", "auto")
         if multi not in (True, False, "auto"):
@@ -1679,6 +1727,11 @@ class RouterCommands:
         opts["multiRes"] = multi
         if opts["width"] <= 0 or opts["viaSize"] <= opts["viaDrill"]:
             raise ValueError("width must be > 0 and via size > via drill")
+        # MCP_ISSUES #90: never plan a via below the board's minimum drill / via / annular
+        size, drill, note = cg.clamp_via(ctx["rules"], opts["viaSize"], opts["viaDrill"])
+        if note:
+            opts["viaSize"], opts["viaDrill"] = size, drill
+            opts["_viaNote"] = note
         if params.get("relaxed"):
             cost = params.get("otherNetCost")
             cost = RELAXED_DEFAULT_COST if cost is None else cost
@@ -1741,8 +1794,20 @@ class RouterCommands:
         extra: Sequence[cg.Shape] = (),
     ) -> Dict[str, Any]:
         opts = self._options(ctx, net, params)
+        notes: List[str] = []
+        if opts.get("_viaNote"):
+            notes.append(opts.pop("_viaNote"))
         frm, to = params.get("from"), params.get("to")
+        gap = params.get("gap")
+        if gap is not None:
+            # MCP_ISSUES #85: a why_unconnected gap routes island to island
+            if frm is not None or to is not None:
+                raise ValueError("gap replaces from/to: give one or the other")
+            frm, to = gap_endpoints(gap)
+        direct = bool(params.get("direct", False))
         plane = to.get("plane") if isinstance(to, dict) else None
+        if direct and (frm is None or to is None or plane is not None):
+            raise ValueError("direct needs both ends (from and to, or gap), not a plane")
         if plane is not None:
             if frm is None:
                 raise ValueError("to: {plane} needs a from endpoint")
@@ -1778,12 +1843,16 @@ class RouterCommands:
         else:
             ep_a = self._parse_endpoint(ctx, frm)
             ep_b = None if (plane is not None or nearest) else self._parse_endpoint(ctx, to)
+            if gap is not None and ep_b is not None:
+                ep_a["island"] = ep_b["island"] = True
+                ep_a["label"] = f"gap {ep_a['label']}"
+                ep_b["label"] = f"gap {ep_b['label']}"
 
         goal_fn = None
-        notes: List[str] = []
         a0 = _endpoint_xy(ep_a)
         labels: Dict[Tuple[float, float, str], str] = {}
         if nearest:
+            ep_a["island"] = True
             src, src_ids = self._endpoint_group(ctx, ep_a, net, opts["layers"])
             if not src:
                 raise ValueError(f"from has no copper on the allowed layers {opts['layers']}")
@@ -1927,6 +1996,25 @@ class RouterCommands:
         plan = None
         used_neck = False
         cost_cache: Dict[Any, Any] = {}
+        if direct:
+            # MCP_ISSUES #89: a straight pad-to-pad link at any angle, exact check, no grid
+            plan, st = direct_plan(self, ctx, net, src, dst, opts, extra)
+            st["window"] = "direct"
+            attempts.append(st)
+            tries = []
+        elif plane is not None and params.get("probe", True) is not False:
+            # MCP_ISSUES #105: prove the start is not boxed in before the plane search spends
+            # the time limit (the same check a pad-to-pad search gets from its local window)
+            pr = start_probe(self, ctx, net, src, a0, opts, extra, channel_ends, alt_goal=goal_fn)
+            if pr["boxed"]:
+                st = dict(pr["stats"])
+                st.update(window="probe", probe=pr["seconds"])
+                st["reason"] = (
+                    f"the start side is boxed in: no way {PROBE_RADIUS} mm out of "
+                    f"{ep_a['label']} on {opts['layers']} (vias allowed)"
+                )
+                attempts.append(st)
+                tries = []
         for step, win, with_neck, channel in tries:
             if win is None and attempts and all(a.get("enclosed") for a in attempts):
                 break
@@ -1999,9 +2087,26 @@ class RouterCommands:
                     )
                 except Exception as exc:  # diagnostics must never break the reply
                     diag["blockersError"] = str(exc)
+                b = diag.get("blockers") or {}
+                locked = (b.get("nearStart") or {}).get("blockedByLocked") or b.get(
+                    "blockedByLocked"
+                )
+                if locked:
+                    # MCP_ISSUES #83: copper locked by an earlier tier walls the end; say so
+                    diag["blockedByLocked"] = locked
+                    notes.append(
+                        f"{locked['items']} LOCKED item(s) of {', '.join(locked['nets'][:4])} "
+                        "block the route: retry with unlockRadius (rips them within that many "
+                        "mm, re-routes and re-locks them)"
+                    )
             for a in attempts:
                 a.pop("_frontier", None)
                 a.pop("_foci", None)
+            if direct:
+                diag["direct"] = {k: last[k] for k in ("pairs", "tried", "violation") if k in last}
+            if last.get("probe") is not None:
+                diag["probeSeconds"] = last["probe"]
+                diag["boxedEnd"] = "start"
             reason = last.get("reason", "")
             if diag.get("timedOut"):
                 reason = "time limit reached (maxSeconds); " + reason
@@ -2149,9 +2254,13 @@ class RouterCommands:
                 continue
         # filled zones of the net that are not on the start's island
         own_zones: Set[str] = set()
-        if ep_a["kind"] == "pad":
+        seeds = [ep_a["pad"]] if ep_a["kind"] == "pad" else list(ep_a.get("_seeds") or [])
+        for seed in seeds:
             try:
-                for it in board.GetConnectivity().GetConnectedItems(ep_a["pad"]):
+                if seed.GetClass() == "ZONE":
+                    own_zones.add(seed.m_Uuid.AsString())
+                    continue
+                for it in board.GetConnectivity().GetConnectedItems(seed):
                     if it.GetClass() == "ZONE":
                         own_zones.add(it.m_Uuid.AsString())
             except Exception:
@@ -2231,7 +2340,9 @@ class RouterCommands:
             ys = [y for poly in ctx["outlines"] for _, y in poly]
             window = (min(xs), min(ys), max(xs), max(ys))
         try:
-            corridors = escape_corridors(self.board, ctx, net, window)
+            corridors = escape_corridors(
+                self.board, ctx, net, window, reach=float(opts.get("escapeReachMm") or 0.0)
+            )
         except Exception:
             logger.debug("escape corridors failed", exc_info=True)
             return None
@@ -2315,7 +2426,47 @@ class RouterCommands:
 
     # ------------------------------------------------------------------ tools
     def route_connection(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Route one connection of a net with the grid A* router (see module docstring)."""
+        """Route one connection of a net with the grid A* router (see module docstring).
+
+        Wraps the routing with the stuck detector (failures per pin and session, wishlist
+        "Workflow speed" #7) and the save hints of the dispatcher: ``_skipAutoSave`` when the
+        board is unchanged, ``_noBackup`` for a kept keepIf write (MCP_ISSUES #99: the in-memory
+        rollback is the checkpoint, no rotating file backup per attempt)."""
+        res = self._route_connection(params)
+        try:
+            self._after_route(params, res)
+        except Exception:  # bookkeeping must never break a reply
+            logger.debug("route_connection bookkeeping failed", exc_info=True)
+        return res
+
+    def _after_route(self, params: Dict[str, Any], res: Dict[str, Any]) -> None:
+        if not isinstance(res, dict):
+            return
+        if not res.get("written"):
+            res["_skipAutoSave"] = True
+        elif params.get("keepIf") or params.get("ripCrossed") or params.get("unlockRadius"):
+            res["_noBackup"] = True
+        if params.get("relaxed") or not self.board:
+            return
+        pins = [
+            str(res.get(k))
+            for k in ("from", "to")
+            if isinstance(res.get(k), str) and _PIN_LABEL.match(str(res.get(k)))
+        ]
+        if not pins:
+            return
+        if res.get("success") or res.get("alreadyConnected"):
+            clear_stuck(self.board, pins)
+            return
+        if str(res.get("message", "")).startswith("Invalid route_connection request"):
+            return
+        after = params.get("stuckAfter", 3)
+        after = int(after) if isinstance(after, int) and not isinstance(after, bool) else 3
+        stuck = record_failure(self.board, pins, res.get("diagnostics"), max(1, after))
+        if stuck:
+            res["stuck"] = stuck
+
+    def _route_connection(self, params: Dict[str, Any]) -> Dict[str, Any]:
         if not self.board:
             return _fail("No board is loaded", "Load or create a board first")
         net = params.get("net")
@@ -2326,29 +2477,76 @@ class RouterCommands:
         t0 = time.time()
         try:
             max_s = _max_seconds(params)
-            ripup_r = params.get("ripupRadius")
-            if ripup_r is not None and (
-                not isinstance(ripup_r, (int, float)) or ripup_r <= 0 or ripup_r > 20
-            ):
-                raise ValueError("ripupRadius must be a number of mm in (0, 20]")
+            ripup_r = _radius(params, "ripupRadius")
+            unlock_r = _radius(params, "unlockRadius")
+            rip_crossed = params.get("ripCrossed", False)
+            if not isinstance(rip_crossed, bool):
+                raise ValueError("ripCrossed must be true or false")
             prefer = params.get("prefer")
             if prefer is not None and not isinstance(prefer, str):
                 raise ValueError('prefer must be "easiest", "hardest" or a pad like "U7.44"')
             keep_if = _keep_mode(params)
+            if keep_if is None and (rip_crossed or unlock_r):
+                # one transaction: the ripped nets and this one are measured before and after
+                keep_if = "fewerUnconnected"
             reroute_with = params.get("rerouteWith", "astar")
             if reroute_with not in ("astar", "freerouting"):
                 raise ValueError("rerouteWith must be 'astar' or 'freerouting'")
             if reroute_with == "freerouting" and not ripup_r:
                 raise ValueError("rerouteWith: 'freerouting' needs ripupRadius")
+            hints = params.get("rerouteLayers")
+            if hints is not None and not (
+                isinstance(hints, dict)
+                and all(
+                    isinstance(v, list) and v and all(isinstance(x, str) for x in v)
+                    for v in hints.values()
+                )
+            ):
+                raise ValueError(
+                    'rerouteLayers must map net names to layer lists: {"VIN": ["B.Cu"]}'
+                )
+            unets = params.get("unlockNets")
+            if unets is not None and not (
+                isinstance(unets, list) and all(isinstance(x, str) for x in unets)
+            ):
+                raise ValueError("unlockNets must be a list of net names")
+            to_plane = params.get("toPlane", "auto")
+            if not (to_plane in ("auto", False, True) or isinstance(to_plane, str)):
+                raise ValueError("toPlane must be 'auto', false or a layer name")
+            if not isinstance(params.get("probe", True), bool):
+                raise ValueError("probe must be true or false")
         except ValueError as exc:
             return _reply(_fail("Invalid route_connection request", str(exc)), params, t0)
         p = dict(params, _deadline=t0 + max_s)
+        if unlock_r and not ripup_r:
+            # unlockRadius alone also rips the unlocked copper within the same radius
+            p["ripupRadius"] = unlock_r
+            ripup_r = unlock_r
         dry = bool(params.get("dryRun", False))
         locked = bool(params.get("locked", False))
+        plane_note = None
         try:
             before = self._net_metrics([net]) if keep_if else None
             ctx = self._context()
-            out = self._route_one(ctx, net, p)
+            p_plane = self._plane_default(ctx, net, params, to_plane)
+            if p_plane is not None:
+                # MCP_ISSUES #125: a pad of a plane net drops a via into its plane first
+                out = self._route_one(ctx, net, dict(p, to=p_plane))
+                diag = out.get("diagnostics") or {}
+                if out.get("success") or out.get("alreadyConnected"):
+                    p = dict(p, to=p_plane)
+                    plane_note = f"{net} is a plane net: routed to its plane on {p_plane['plane']}"
+                elif diag.get("boxedEnd") == "start" or time.time() > p["_deadline"]:
+                    p = dict(p, to=p_plane)
+                else:
+                    plane_note = (
+                        f"no via into the {net} plane on {p_plane['plane']} "
+                        f"({out.get('errorDetails') or out.get('message')}); routed to the "
+                        "nearest copper instead"
+                    )
+                    out = self._route_one(ctx, net, p)
+            else:
+                out = self._route_one(ctx, net, p)
         except ValueError as exc:
             return _reply(_fail("Invalid route_connection request", str(exc)), params, t0)
         except Exception as exc:
@@ -2356,6 +2554,8 @@ class RouterCommands:
             return _reply(
                 _fail("route_connection failed", f"{type(exc).__name__}: {exc}"), params, t0
             )
+        if plane_note:
+            out.setdefault("notes", []).append(plane_note)
         if ctx.get("_crossesBoards") and "crossesBoards" not in out:
             out["crossesBoards"] = ctx["_crossesBoards"]
         if out.get("alreadyConnected"):
@@ -2365,7 +2565,11 @@ class RouterCommands:
         affected = [net]
         rollback = None
         if not out.get("success"):
-            if not (ripup_r and not out.get("refused") and not out.get("clearanceViolations")):
+            wants_rip = bool(ripup_r or rip_crossed)
+            if not (wants_rip and not out.get("refused") and not out.get("clearanceViolations")):
+                return _reply(out, params, t0)
+            if time.time() > p["_deadline"]:
+                out["ripup"] = {"note": "no time left for the rip-up (maxSeconds)"}
                 return _reply(out, params, t0)
             if reroute_with == "freerouting":
                 from commands.astar_reroute import ripup_with_freerouting
@@ -2379,7 +2583,10 @@ class RouterCommands:
                     out["ripup"] = {"error": f"{type(exc).__name__}: {exc}"}
                 return _reply(out, params, t0)
             try:
-                out = self._route_with_ripup(ctx, net, p, out)
+                if rip_crossed:
+                    out = self._route_rip_crossed(ctx, net, p, out)
+                else:
+                    out = self._route_with_ripup(ctx, net, p, out)
             except Exception as exc:
                 logger.exception("route_connection rip-up failed")
                 out["ripup"] = {"error": f"{type(exc).__name__}: {exc}"}
@@ -2484,6 +2691,67 @@ class RouterCommands:
                 out["audit"] = audit
         return _reply(out, params, t0)
 
+    def _plane_default(
+        self, ctx: Dict[str, Any], net: str, params: Dict[str, Any], to_plane: Any
+    ) -> Optional[Dict[str, Any]]:
+        """``{plane: layer}`` when ``from`` is a pad of a plane net (a zone on an inner layer)
+        and nothing else was asked: such a pad gets a via into its plane, not a long track to
+        the nearest copper (MCP_ISSUES #125). ``toPlane``: 'auto' (default), false, or a
+        layer."""
+        if to_plane is False or params.get("to") is not None or params.get("gap") is not None:
+            return None
+        frm = params.get("from")
+        if not isinstance(frm, dict) or not (frm.get("ref") or frm.get("reference")):
+            return None
+        if params.get("relaxed") or params.get("direct"):
+            return None
+        if isinstance(to_plane, str) and to_plane != "auto":
+            return {"plane": to_plane}
+        layer = inner_plane_layer(self.board, ctx["pcbnew"], net)
+        return {"plane": layer} if layer else None
+
+    def _route_rip_crossed(
+        self, ctx: Dict[str, Any], net: str, p: Dict[str, Any], failed: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """ripCrossed (wishlist "From BC Player v3"): a relaxed path, then rip exactly the
+        unlocked other-net items it crosses, route this net, re-route the ripped nets; one
+        transaction (the caller verifies, measures keepIf and rolls back)."""
+        rel_p = dict(p, relaxed=True)
+        rel_p.pop("ripupRadius", None)
+        rel = self._route_one(ctx, net, rel_p)
+        if not rel.get("success"):
+            failed["ripCrossed"] = {
+                "ripped": 0,
+                "note": "no relaxed path either: "
+                + str(rel.get("errorDetails") or rel.get("message") or "")[:200],
+            }
+            return failed
+        crossed = (rel.get("relaxed") or {}).get("crossedNets") or {}
+        protect = [str(x) for x in (p.get("ripupProtect") or [])]
+        planes = set(plane_net_names(self.board, ctx["pcbnew"]))
+        wanted: Set[str] = set()
+        skipped: List[str] = []
+        for n, uuids in crossed.items():
+            if n in planes or any(n.startswith(x) for x in protect if x):
+                skipped.append(n)
+                continue
+            wanted.update(uuids)
+        items = [t for t in self.board.GetTracks() if t.m_Uuid.AsString() in wanted]
+        if not items:
+            failed["ripCrossed"] = {
+                "ripped": 0,
+                "crossedNets": sorted(crossed),
+                "note": "the relaxed path crosses nothing that may be ripped"
+                + (f" (protected / plane nets: {', '.join(skipped[:5])})" if skipped else ""),
+            }
+            return failed
+        out = self._route_with_ripup(ctx, net, p, failed, items=items)
+        info = out.get("ripup") or {}
+        info["mode"] = "ripCrossed"
+        if skipped:
+            info["notRipped"] = skipped[:10]
+        return out
+
     def _verify_written(
         self, ctx: Dict[str, Any], net: str, added: Sequence[Any], out: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
@@ -2531,30 +2799,87 @@ class RouterCommands:
             )
 
     def _route_with_ripup(
-        self, ctx: Dict[str, Any], net: str, p: Dict[str, Any], failed: Dict[str, Any]
+        self,
+        ctx: Dict[str, Any],
+        net: str,
+        p: Dict[str, Any],
+        failed: Dict[str, Any],
+        items: Optional[Sequence[Any]] = None,
     ) -> Dict[str, Any]:
-        """ripupRadius: rip up non-locked other-net copper near the ends, route, re-route."""
+        """Rip other-net copper, route, re-route the ripped nets.
+
+        ``items`` given (ripCrossed): exactly those. Else ripupRadius: unlocked other-net
+        copper within that many mm of the ends, plus LOCKED copper within ``unlockRadius``
+        (or ripupRadius with ``ripupLocked``; MCP_ISSUES #83/#98) of the nets in
+        ``unlockNets`` (default every net), never plane-net copper. Ripped nets are re-routed
+        at their original width (then their narrowest), on ``rerouteLayers[net]`` when given
+        (wishlist "Router speed plan" #9), and re-locked when they were locked."""
         import pcbnew
 
         board = self.board
-        radius = float(p["ripupRadius"])
+        radius = float(p.get("ripupRadius") or 0.0)
         dry = bool(p.get("dryRun", False))
         locked = bool(p.get("locked", False))
         protect = [str(x) for x in (p.get("ripupProtect") or [])]
         ends = [failed["_a0"]] + ([failed["_b0"]] if failed.get("_b0") else [])
-        items = items_near(board, ends, radius, net, protect)
+        unlock_r = float(p.get("unlockRadius") or 0.0)
+        if p.get("ripupLocked") and not unlock_r:
+            unlock_r = radius
+        rip_locked = unlock_r > 0
+        unlock_nets = set(p.get("unlockNets") or [])
+        if items is None:
+            items = items_near(board, ends, radius, net, protect)
+            if rip_locked:
+                # plane-net copper (GND drops) is never taken: those vias are the return path
+                plane_nets = plane_net_names(board, pcbnew)
+                have = {it.m_Uuid.AsString() for it in items}
+                for it in items_near(
+                    board, ends, unlock_r, net, protect, include_locked=True, skip_nets=plane_nets
+                ):
+                    try:
+                        if not it.IsLocked() or it.m_Uuid.AsString() in have:
+                            continue
+                        if unlock_nets and it.GetNetname() not in unlock_nets:
+                            continue
+                    except Exception:
+                        continue
+                    items.append(it)
+            box = window_box(ends, max(radius, unlock_r))
+        else:
+            items = list(items)
+            box = None
         if not items:
             failed["ripup"] = {
                 "radiusMm": radius,
                 "ripped": 0,
-                "note": "no unlocked other-net copper within the radius",
+                "note": "no "
+                + ("" if rip_locked else "unlocked ")
+                + "other-net copper within the radius",
             }
+            if unlock_r:
+                failed["ripup"]["unlockRadiusMm"] = unlock_r
             return failed
         records = [record_item(board, pcbnew, it) for it in items]
         ripped_nets = sorted({r["net"] for r in records})
-        before_ripped = self._net_metrics(ripped_nets) if p.get("keepIf") else {}
+        # re-route each ripped net at the widths it had (not the class default, which would
+        # silently thin a power trace) and re-lock what was locked
+        widths_by_net: Dict[str, List[float]] = {}
+        relock = {r["net"] for r in records if r.get("locked")}
+        for r in records:
+            if "width" in r:
+                widths_by_net.setdefault(r["net"], []).append(cg.mm(r["width"]))
+        before_ripped = (
+            self._net_metrics(ripped_nets)
+            if (p.get("keepIf") or p.get("ripCrossed") or p.get("unlockRadius"))
+            else {}
+        )
+        if box is None:
+            from commands.astar_reroute import records_box
+
+            box = records_box(records)
+        hints: Dict[str, List[str]] = dict(p.get("rerouteLayers") or {})
         # power corridors touching the rip window are suspended (spec A9), rebuilt once kept
-        corridors = suspend_window_corridors(board, window_box(ends, radius))
+        corridors = suspend_window_corridors(board, box)
         self._delete(items)
         added: List[Any] = []
 
@@ -2572,39 +2897,54 @@ class RouterCommands:
             "ripped": len(records),
             "rippedNets": ripped_nets,
         }
-        try:
-            ctx2 = self._context()
-            out = self._route_one(ctx2, net, p)
-            if not out.get("success") or out.get("alreadyConnected"):
-                rollback()
-                info["restored"] = True
-                failed["ripup"] = info
-                if out.get("errorDetails"):
-                    failed["ripup"]["afterRipup"] = out["errorDetails"]
-                return failed
-            plan = out["plan"]
-            added += self._write(net, plan, out["_opts"], locked)
-            self._add_plan_shapes(ctx2, net, plan, out["_opts"])
-            reroute_keys = (
-                "layersAllowed",
-                "gridStep",
-                "refine",
-                "viaCost",
-                "avoidRegions",
-                "avoidPinEscapes",
-                "_deadline",
-            )
-            shared = {k: p[k] for k in reroute_keys if k in p}
-            per_net = {n: sum(1 for r in records if r["net"] == n) for n in ripped_nets}
-            rerouted = []
+        if unlock_r:
+            info["unlockRadiusMm"] = unlock_r
+        n_locked = sum(1 for r in records if r.get("locked"))
+        if n_locked:
+            info["lockedRipped"] = n_locked
+        reroute_keys = (
+            "layersAllowed",
+            "gridStep",
+            "refine",
+            "viaCost",
+            "avoidRegions",
+            "avoidPinEscapes",
+            "escapeReachMm",
+            "_deadline",
+        )
+        shared = {k: p[k] for k in reroute_keys if k in p}
+        per_net = {n: sum(1 for r in records if r["net"] == n) for n in ripped_nets}
+
+        def reroute_ripped(ctx2: Dict[str, Any]) -> List[Dict[str, Any]]:
+            rerouted: List[Dict[str, Any]] = []
             for rn in ripped_nets:
                 row: Dict[str, Any] = {"net": rn, "connections": 0}
+                ws = widths_by_net.get(rn) or []
+                tries_w: List[Optional[float]] = [None]
+                if ws:
+                    # the widths it had, never the class default first (#98: a re-routed
+                    # power trace must not come back thin)
+                    tries_w = sorted({round(max(ws), 3), round(min(ws), 3)}, reverse=True)
+                    if rn not in relock:
+                        tries_w.append(None)
+                    row["widths"] = [w for w in tries_w if w is not None]
+                if rn in hints:
+                    row["layers"] = hints[rn]
                 for _ in range(per_net[rn] + 2):
                     if time.time() > p["_deadline"]:
                         row["success"] = False
                         row["reason"] = "time limit reached (maxSeconds)"
                         break
-                    r = self._route_one(ctx2, rn, dict(shared))
+                    r = {}
+                    for w_ in tries_w:
+                        opts_ = dict(shared)
+                        if w_ is not None:
+                            opts_["width"] = w_
+                        if rn in hints:
+                            opts_["layersAllowed"] = hints[rn]
+                        r = self._route_one(ctx2, rn, opts_)
+                        if r.get("success") or r.get("alreadyConnected"):
+                            break
                     if r.get("alreadyConnected"):
                         row["success"] = True
                         break
@@ -2612,18 +2952,75 @@ class RouterCommands:
                         row["success"] = False
                         row["reason"] = r.get("errorDetails") or r.get("message")
                         break
-                    added += self._write(rn, r["plan"], r["_opts"], False)
+                    added.extend(self._write(rn, r["plan"], r["_opts"], rn in relock))
                     self._add_plan_shapes(ctx2, rn, r["plan"], r["_opts"])
                     row["connections"] += 1
                 else:
                     row["success"] = False
                     row["reason"] = "still unconnected after several connections"
                 rerouted.append(row)
+            return rerouted
+
+        def route_target(ctx2: Dict[str, Any]) -> Dict[str, Any]:
+            o = self._route_one(ctx2, net, p)
+            if o.get("success") and not o.get("alreadyConnected"):
+                added.extend(self._write(net, o["plan"], o["_opts"], locked))
+                self._add_plan_shapes(ctx2, net, o["plan"], o["_opts"])
+            return o
+
+        state = {"ripped": True}  # whether the ripped items are currently off the board
+
+        def undo() -> None:
+            rollback()
+            del added[:]
+            state["ripped"] = False
+
+        try:
+            ctx2 = self._context()
+            out = route_target(ctx2)
+            if not out.get("success") or out.get("alreadyConnected"):
+                undo()
+                info["restored"] = True
+                failed["ripup"] = info
+                if out.get("errorDetails"):
+                    failed["ripup"]["afterRipup"] = out["errorDetails"]
+                return failed
+            rerouted = reroute_ripped(ctx2)
+            bad = [r["net"] for r in rerouted if not r.get("success")]
+            if rip_locked and bad:
+                # MCP_ISSUES #98, all-or-nothing for locked copper: an earlier tier (a power rail,
+                # an analog route) is never traded for this connection, even when keepIf's count
+                # ties (seen: VA_FBP routed, +5VA_F left open, keepIf 2 -> 2 kept it on length).
+                # Second order: re-route the ripped nets FIRST, while this net's pin is still
+                # unrouted (avoidPinEscapes keeps its escape free), then this net.
+                undo()
+                info["orderA"] = {"failed": bad[:5]}
+                again = items_matching(board, records)
+                corridors = suspend_window_corridors(board, box)
+                self._delete(again)
+                state["ripped"] = True
+                ctx2 = self._context()
+                rerouted = reroute_ripped(ctx2)
+                bad = [r["net"] for r in rerouted if not r.get("success")]
+                out = route_target(self._context()) if not bad else {"success": False}
+                if bad or not out.get("success") or out.get("alreadyConnected"):
+                    undo()
+                    info["restored"] = True
+                    info["rerouted"] = rerouted
+                    info["note"] = (
+                        "ripupLocked: rolled back; neither order re-routed everything"
+                        + (f" (left open: {', '.join(bad[:5])})" if bad else f" ({net} itself)")
+                    )
+                    failed["ripup"] = info
+                    return failed
+                info["order"] = "ripped nets first"
+                ctx2 = self._context()
             info["rerouted"] = rerouted
             info["reroutedOk"] = sum(1 for r in rerouted if r.get("success"))
             info["reroutedFailed"] = [r["net"] for r in rerouted if not r.get("success")]
         except Exception:
-            rollback()
+            if state["ripped"]:
+                rollback()
             raise
         out["ripup"] = info
         # the caller (route_connection) checks the written copper, measures keepIf and
@@ -3427,7 +3824,9 @@ def _keep_mode(params: Dict[str, Any]) -> Optional[str]:
     if mode is None:
         return None
     if mode not in KEEP_MODES:
-        raise ValueError(f'keepIf must be "fewerUnconnected" or "shorter" (got {mode!r})')
+        raise ValueError(
+            f'keepIf must be "fewerUnconnected", "shorter" or "noNewUnconnected" (got {mode!r})'
+        )
     return str(mode)
 
 
@@ -3566,8 +3965,8 @@ def _viol(kind, layer, a, b, s: cg.Shape, gap: float, need: float) -> Dict[str, 
         "at": [round(a[0], 3), round(a[1], 3)],
         "to": [round(b[0], 3), round(b[1], 3)],
         "obstacle": s.role + (f" {s.ref}" if s.ref else "") + (f" [{s.net}]" if s.net else ""),
-        "gapMm": round(gap, 4),
-        "requiredMm": round(need, 4),
+        "gapMm": round(gap, 5),
+        "requiredMm": round(need, 5),
     }
 
 
@@ -3583,7 +3982,7 @@ def _endpoint_xy(ep: Dict[str, Any]) -> Tuple[float, float]:
 
 
 def _public(opts: Dict[str, Any]) -> Dict[str, Any]:
-    out = {k: v for k, v in opts.items() if k not in ("avoid",)}
+    out = {k: v for k, v in opts.items() if k not in ("avoid",) and not k.startswith("_")}
     out["avoidRegions"] = len(opts.get("avoid") or [])
     return out
 
@@ -3685,6 +4084,19 @@ def _board_path(board: Any) -> Optional[str]:
     except Exception:
         return None
     return str(path) if path else None
+
+
+_PIN_LABEL = re.compile(r"^[^\s().]+\.[^\s()]+$")
+
+
+def _radius(params: Dict[str, Any], key: str) -> Optional[float]:
+    """A validated radius param in (0, 20] mm (None when not given)."""
+    val = params.get(key)
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0 or val > 20:
+        raise ValueError(f"{key} must be a number of mm in (0, 20]")
+    return float(val)
 
 
 def _max_seconds(params: Dict[str, Any]) -> float:

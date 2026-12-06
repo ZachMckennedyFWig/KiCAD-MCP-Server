@@ -51,6 +51,7 @@ from commands.astar_reroute import (
     restore_window_corridors,
     suspend_window_corridors,
 )
+from commands.astar_support import combine_cost_fns
 from utils.summarize import resolve_limit, summarize_items
 
 from utils import copper_geometry as cg
@@ -69,6 +70,9 @@ HIST_STEP = 1.0
 PRIORITY_WEIGHT = 4.0
 DEFAULT_PATIENCE = 4
 DEFAULT_MARGIN = 8.0
+# large blocks (MCP_ISSUES #118): more nets than this are negotiated in groups of AUTO_GROUP_SIZE
+AUTO_GROUP_NETS = 16
+AUTO_GROUP_SIZE = 10
 MAX_GLOBAL_CELLS = 30_000_000
 
 
@@ -132,6 +136,7 @@ class Negotiator:
         cancelled: Optional[Callable[[], bool]] = None,
         board_fallback: bool = True,
         priority: Sequence[str] = (),
+        escapes: bool = True,
     ) -> None:
         """``priority`` (route_nets ``first``): these nets are routed first in every
         iteration, their routes weigh PRIORITY_WEIGHT x in the other nets' congestion
@@ -139,6 +144,10 @@ class Negotiator:
         up again (later nets must go around it)."""
         self.planner = planner
         self.priority = set(priority)
+        # avoidPinEscapes: the escape corridors of other nets' unrouted pins cost extra, as in
+        # route_connection, so a trunk routed here does not wall in a pin row (MCP_ISSUES #101)
+        self.escapes = escapes
+        self.esc_cost: Dict[Any, Any] = {}
         self.board_fallback = board_fallback
         self.ctx = ctx
         self.tasks = list(tasks)
@@ -209,7 +218,23 @@ class Negotiator:
 
         def fn(x0: float, y0: float, nx: int, ny: int, step: float):
             if abs(step - res) > 1e-9:
-                return None  # refined grid: no congestion map at this step
+                # refined grid (narrow passages): sample the coarse congestion map at each fine
+                # cell instead of ignoring the other nets' new routes (MCP_ISSUES #121: a refined
+                # route sat 1 um inside the rule next to another net's new via and was rejected)
+                ci = np.rint((x0 + np.arange(nx) * step - self.gx0) / res).astype(np.int64)
+                cj = np.rint((y0 + np.arange(ny) * step - self.gy0) / res).astype(np.int64)
+                okx = (ci >= 0) & (ci < self.nx)
+                oky = (cj >= 0) & (cj < self.ny)
+                if not okx.any() or not oky.any():
+                    return None
+                cic, cjc = np.clip(ci, 0, self.nx - 1), np.clip(cj, 0, self.ny - 1)
+                occ = self.occ[:, cic[:, None], cjc[None, :]].astype(np.float32)
+                if self.occ_p is not None:
+                    occ += (PRIORITY_WEIGHT - 1.0) * self.occ_p[:, cic[:, None], cjc[None, :]]
+                out = self.hist[:, cic[:, None], cjc[None, :]] + self.pres_fac * PRES_BASE * occ
+                out[:, ~okx, :] = 0.0
+                out[:, :, ~oky] = 0.0
+                return out.astype(np.float32)
             i0 = int(round((x0 - self.gx0) / res))
             j0 = int(round((y0 - self.gy0) / res))
             out = np.zeros((self.nl, nx, ny), dtype=np.float32)
@@ -238,7 +263,10 @@ class Negotiator:
             clr = self.ctx["rules"].for_net(task.net)["clearance"]
         # conservative: own half width + clearance + the widest member's half width + the
         # grid margin, so two routes outside each other's footprint are legal
-        grid_margin = 0.15 * res + 0.002
+        # 0.3*res: a route's centreline is sampled at cell centres (up to ~res/2 off the real
+        # line at bends), so 0.15*res let two new routes end 1 um inside the rule and the exact
+        # check rejected one of them (MCP_ISSUES #121: BOOT0 gap 0.09881 < 0.1)
+        grid_margin = 0.3 * res + 0.005
         r_track = w / 2 + clr + self.w_max / 2 + grid_margin
         r_via = task.opts["viaSize"] / 2 + clr + self.w_max / 2 + grid_margin
         n_layer = self.nx * self.ny
@@ -264,6 +292,13 @@ class Negotiator:
                 c = self._cell(x, y)
                 if c is not None:
                     centre += [k * n_layer + c for k in range(self.nl)]
+                # a via is wider than a track: the cells its copper covers beyond a track's
+                # half width count as "centre" too, so via-to-via and via-to-track overlaps of
+                # two new routes are collisions (MCP_ISSUES #128: siblings' vias at gap -0.05)
+                r_disk = task.opts["viaSize"] / 2 - self.w_max / 2
+                if r_disk > res / 2:
+                    disk = self._mark_flat(shape, r_disk, range(self.nl), mark_shape)
+                    centre += [int(v) for v in disk]
         fp = np.unique(np.concatenate(fp_parts)) if fp_parts else np.zeros(0, dtype=np.int64)
         return fp, np.unique(np.array(centre, dtype=np.int64))
 
@@ -319,56 +354,29 @@ class Negotiator:
         """One tree over the clusters ``group`` (indices into ``task.clusters``)."""
         window = self._window(task, group)
         cost_fn = self._cost_fn()
-        tree = list(task.clusters[group[0]])
-        remaining = list(group[1:])
-        plans: List[Any] = []
-        errors: List[str] = []
-        steps = [task.opts["gridStep"]]
-        if task.opts.get("refine", True) and task.opts["gridStep"] / 2 >= 0.025:
-            steps.append(task.opts["gridStep"] / 2)
-        while remaining:
-            dst = [a for ci in remaining for a in task.clusters[ci]]
-            plan, st = None, {}
-            tries = [(step, window) for step in steps]
-            if self.board_fallback and not task.no_board_path:
-                tries.append((task.opts["gridStep"], None))
-            enclosed = False
-            for step, win in tries:
-                if win is None and enclosed:
-                    break
-                o = dict(task.opts, gridStep=step, deadline=self.deadline)
-                plan, st = self.planner._plan(
-                    self.ctx, task.net, tree, dst, o, (), win, cost_fn=cost_fn, cache=self.cache
-                )
-                if plan is not None or st.get("timedOut"):
-                    break
-                enclosed = enclosed or bool(st.get("enclosed"))
-                if win is None:
-                    # soft costs never block: a whole-board failure is permanent
-                    task.no_board_path = True
-            if plan is None:
-                errors.append(
-                    f"{task.labels[remaining[0]]}: {st.get('reason', 'no route')}"
-                    if len(remaining) == 1
-                    else f"{len(remaining)} clusters: {st.get('reason', 'no route')}"
-                )
-                break
-            ex, ey, el = plan.points[-1]
-            reached = min(
-                remaining,
-                key=lambda ci: min(
-                    math.hypot(ex - a[0], ey - a[1]) + (0 if a[2] == el else 1e3)
-                    for a in task.clusters[ci]
-                ),
-            )
-            remaining.remove(reached)
-            tree += task.clusters[reached]
-            for layer, a, b, _w in plan.tracks:
-                n = max(1, int(math.hypot(b[0] - a[0], b[1] - a[1]) / 0.5))
-                for s in range(n + 1):
-                    tree.append((a[0] + (b[0] - a[0]) * s / n, a[1] + (b[1] - a[1]) * s / n, layer))
-            plans.append(plan)
-        return plans, errors
+        if self.escapes:
+            key = (task.net, window)
+            if key not in self.esc_cost:
+                try:
+                    self.esc_cost[key] = self.planner._escape_cost(
+                        self.ctx, task.net, task.opts, window
+                    )
+                except Exception:
+                    logger.debug("route_nets: escape corridors failed", exc_info=True)
+                    self.esc_cost[key] = None
+            cost_fn = combine_cost_fns([cost_fn, self.esc_cost[key]])
+        return _grow_tree(
+            self.planner,
+            self.ctx,
+            task,
+            group,
+            window,
+            cost_fn,
+            (),
+            self.deadline,
+            self.cache,
+            self.board_fallback,
+        )
 
     def run(self, iterations: int, patience: int = DEFAULT_PATIENCE) -> Dict[str, Any]:
         history: List[Dict[str, Any]] = []
@@ -482,6 +490,164 @@ class Negotiator:
         }
 
 
+def _grow_tree(
+    planner: Any,
+    ctx: Dict[str, Any],
+    task: Task,
+    group: Sequence[int],
+    window: Optional[Tuple[float, float, float, float]],
+    cost_fn: Any,
+    extra: Sequence[cg.Shape],
+    deadline: Optional[float],
+    cache: Optional[Dict[Any, Any]],
+    board_fallback: bool,
+) -> Tuple[List[Any], List[str]]:
+    """One tree over the clusters ``group`` of ``task``: from the first cluster to the nearest
+    other, then from the grown tree on (``extra``: more hard obstacles, e.g. the routes of
+    nets accepted before, for the sequential fallback)."""
+    tree = list(task.clusters[group[0]])
+    remaining = list(group[1:])
+    plans: List[Any] = []
+    errors: List[str] = []
+    steps = [task.opts["gridStep"]]
+    if task.opts.get("refine", True) and task.opts["gridStep"] / 2 >= 0.025:
+        steps.append(task.opts["gridStep"] / 2)
+    while remaining:
+        dst = [a for ci in remaining for a in task.clusters[ci]]
+        plan, st = None, {}
+        tries: List[Tuple[float, Any]] = [(step, window) for step in steps]
+        if board_fallback and not task.no_board_path:
+            tries.append((task.opts["gridStep"], None))
+        enclosed = False
+        for step, win in tries:
+            if win is None and enclosed:
+                break
+            o = dict(task.opts, gridStep=step, deadline=deadline)
+            plan, st = planner._plan(
+                ctx, task.net, tree, dst, o, extra, win, cost_fn=cost_fn, cache=cache
+            )
+            if plan is not None or st.get("timedOut"):
+                break
+            enclosed = enclosed or bool(st.get("enclosed"))
+            if win is None and not extra:
+                # soft costs never block: a whole-board failure is permanent
+                task.no_board_path = True
+        if plan is None:
+            errors.append(
+                f"{task.labels[remaining[0]]}: {st.get('reason', 'no route')}"
+                if len(remaining) == 1
+                else f"{len(remaining)} clusters: {st.get('reason', 'no route')}"
+            )
+            break
+        ex, ey, el = plan.points[-1]
+        reached = min(
+            remaining,
+            key=lambda ci: min(
+                math.hypot(ex - a[0], ey - a[1]) + (0 if a[2] == el else 1e3)
+                for a in task.clusters[ci]
+            ),
+        )
+        remaining.remove(reached)
+        tree += task.clusters[reached]
+        for layer, a, b, _w in plan.tracks:
+            n = max(1, int(math.hypot(b[0] - a[0], b[1] - a[1]) / 0.5))
+            for k in range(n + 1):
+                tree.append((a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n, layer))
+        plans.append(plan)
+    return plans, errors
+
+
+def _task_centroid(task: Task) -> Tuple[float, float]:
+    pts = [a for c in task.clusters for a in c]
+    return (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+
+
+def negotiate_groups(
+    planner: Any,
+    ctx: Dict[str, Any],
+    tasks: Sequence[Task],
+    layers: Sequence[str],
+    group_size: int,
+    iterations: int,
+    patience: int,
+    deadline: float,
+    make_neg: Callable[..., "Negotiator"],
+    priority: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Large blocks (MCP_ISSUES #118): negotiate the nets in groups of ``group_size`` (the
+    ``first`` nets, then the rest in order along the block's long axis), freezing the nets a
+    group routes completely as hard obstacles for the next groups; a group's unfinished nets
+    move on to the next group. Returns a ``Negotiator.run``-shaped outcome."""
+    pri = [t for t in tasks if t.net in set(priority)]
+    rest = [t for t in tasks if t not in pri]
+    if rest:
+        cs = [_task_centroid(t) for t in rest]
+        span_x = max(c[0] for c in cs) - min(c[0] for c in cs)
+        span_y = max(c[1] for c in cs) - min(c[1] for c in cs)
+        axis = 0 if span_x >= span_y else 1
+        rest = [t for _, t in sorted(zip(cs, rest), key=lambda ct: (ct[0][axis], ct[0][1 - axis]))]
+    queue = pri + rest
+    chunks = [queue[i : i + group_size] for i in range(0, len(queue), group_size)]
+    frozen: List[cg.Shape] = []
+    plans: Dict[str, List[Any]] = {}
+    failed: Dict[str, List[str]] = {}
+    colliding: Dict[str, int] = {}
+    history: List[Dict[str, Any]] = []
+    carry: List[Task] = []
+    stop = "converged"
+    rounds = 0
+    for gi, chunk in enumerate(chunks):
+        group = carry + list(chunk)
+        carry = []
+        left = len(chunks) - gi
+        g_deadline = time.time() + max(1.0, (deadline - time.time()) / left)
+        g_deadline = min(g_deadline, deadline)
+        ctx_g = dict(ctx, shapes=list(ctx["shapes"]) + frozen)
+        for k in ("_obstacleIndex", "_allIndex", "_drills", "_edgeIndex"):
+            ctx_g.pop(k, None)
+        neg = make_neg(ctx_g, group, g_deadline)
+        res = neg.run(iterations, patience)
+        rounds += 1
+        for h in res["history"]:
+            history.append(dict(h, group=gi + 1))
+        best = res.get("best")
+        if best is None:
+            stop = res.get("stopReason") or "maxSeconds"
+            for t in group:
+                failed[t.net] = ["group not finished before the time limit"]
+            continue
+        last = gi == len(chunks) - 1
+        for t in group:
+            tp = best["plans"].get(t.net) or []
+            tf = best["failed"].get(t.net) or []
+            clean = not tf and t.net not in best["colliding"] and len(tp) == t.connections
+            if clean or last:
+                plans[t.net] = tp
+                failed[t.net] = tf
+                if t.net in best["colliding"]:
+                    colliding[t.net] = best["colliding"][t.net]
+                if clean:
+                    for p in tp:
+                        frozen.extend(_plan_shapes(t.net, p, t.opts, ctx["cu"]))
+            else:
+                carry.append(t)
+        if res.get("stopReason") in ("maxSeconds", "cancelled") and time.time() > deadline:
+            stop = res["stopReason"]
+    for t in carry:  # only when the last group ended early
+        failed.setdefault(t.net, ["no group left"])
+    return {
+        "history": history,
+        "best": {
+            "iteration": len(history),
+            "plans": plans,
+            "failed": failed,
+            "colliding": colliding,
+        },
+        "stopReason": stop,
+        "groups": rounds,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Tool
 # ---------------------------------------------------------------------------
@@ -508,6 +674,12 @@ class NetsRouter:
         self.rc = router
 
     def route_nets(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        region = params.get("ripRegion")
+        if region is not None:
+            return self._route_region(params)
+        return self._route_nets(params)
+
+    def _route_nets(self, params: Dict[str, Any]) -> Dict[str, Any]:
         rc = self.rc
         board = rc.board
         if not board:
@@ -521,12 +693,27 @@ class NetsRouter:
                 raise ValueError(f"nets not found: {missing}")
             first = _first(params, nets)
             include_locked = _include_locked(params)
+            restore = _net_names(params, "restore")
+            stray = [n for n in restore if board.FindNet(n) is None]
+            if stray:
+                raise ValueError(f"restore names nets not on the board: {stray}")
+            mlf = params.get("maxLengthFactor")
+            if mlf is not None and (
+                isinstance(mlf, bool) or not isinstance(mlf, (int, float)) or mlf <= 1
+            ):
+                raise ValueError("maxLengthFactor must be a number > 1")
+            group_size = params.get("groupSize")
+            if group_size is not None and (
+                isinstance(group_size, bool) or not isinstance(group_size, int) or group_size < 2
+            ):
+                raise ValueError("groupSize must be an integer >= 2 (0/absent: automatic)")
             from commands.astar_router import _keep_mode
 
             keep_if = _keep_mode(params)
             order = first + [n for n in nets if n not in first]
             is_async = bool(params.get("async"))
             before = rc._net_metrics(nets) if keep_if and not is_async else None
+            restore_before = rc._net_metrics(restore) if restore and not is_async else None
             if include_locked:
                 records = self._rip_locked(order)
             ctx = rc._context()
@@ -555,24 +742,48 @@ class NetsRouter:
             "detail": params.get("detail"),
             "limit": params.get("limit"),
             "keepIf": keep_if,
+            "writePartial": bool(params.get("writePartial", False)),
+            "maxLengthFactor": mlf,
+            "sequentialFallback": params.get("sequentialFallback", True) is not False,
+            "_restore": list(restore),
             "_nets": list(nets),
             "_first": list(first),
         }
+        if group_size is None and len(tasks) > AUTO_GROUP_NETS:
+            group_size = AUTO_GROUP_SIZE
+        # the sequential fallback (#128) gets the last part of the time limit
+        neg_share = 0.85 if apply_params["sequentialFallback"] else 1.0
 
-        def compute(deadline, progress=None, cancelled=None) -> Dict[str, Any]:
-            neg = Negotiator(
+        def make_neg(ctx_n, tasks_n, deadline, progress=None, cancelled=None) -> Negotiator:
+            return Negotiator(
                 rc,
-                ctx,
-                tasks,
+                ctx_n,
+                tasks_n,
                 layers,
                 margin,
                 deadline,
                 progress,
                 cancelled,
                 bool(params.get("boardFallback", True)),
-                priority=first,
+                priority=[n for n in first if any(t.net == n for t in tasks_n)],
+                escapes=params.get("avoidPinEscapes", True) is not False,
             )
-            return neg.run(iterations, patience)
+
+        def compute(deadline, progress=None, cancelled=None) -> Dict[str, Any]:
+            if group_size and len(tasks) > group_size:
+                return negotiate_groups(
+                    rc,
+                    ctx,
+                    tasks,
+                    layers,
+                    group_size,
+                    iterations,
+                    patience,
+                    deadline,
+                    lambda c, ts, d: make_neg(c, ts, d, progress, cancelled),
+                    priority=first,
+                )
+            return make_neg(ctx, tasks, deadline, progress, cancelled).run(iterations, patience)
 
         if is_async:
             from utils.jobs import JOBS
@@ -582,7 +793,7 @@ class NetsRouter:
             def work(jctx) -> Dict[str, Any]:
                 start = time.time()
                 outcome = compute(
-                    start + max_s,
+                    start + max_s * neg_share,
                     lambda f, m: jctx.progress(f, m),
                     lambda: jctx.cancelled,
                 )
@@ -605,7 +816,12 @@ class NetsRouter:
                 if not outcome:
                     return _fail("The route_nets job has no result to apply")
                 res = self._apply(
-                    tasks, outcome, dict(apply_params), skipped, time.time(), rip_nets=rip_nets
+                    tasks,
+                    outcome,
+                    dict(apply_params, _deadline=time.time() + max_s * (1 - neg_share) + 5),
+                    skipped,
+                    time.time(),
+                    rip_nets=rip_nets,
                 )
                 if res.get("written") and res.get("success"):
                     path = _board_path(rc.board)
@@ -638,7 +854,7 @@ class NetsRouter:
             }
 
         try:
-            outcome = compute(t0 + max_s)
+            outcome = compute(t0 + max_s * neg_share)
         except ValueError as exc:
             self._restore(records)
             return _fail("Invalid route_nets request", str(exc))
@@ -649,11 +865,161 @@ class NetsRouter:
         return self._apply(
             tasks,
             outcome,
-            dict(apply_params, _params=params, _before=before),
+            dict(
+                apply_params,
+                _params=params,
+                _before=before,
+                _restoreBefore=restore_before,
+                _deadline=t0 + max_s,
+            ),
             skipped,
             t0,
             records=records,
         )
+
+    # ------------------------------------------------------------- rip region
+    def _route_region(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """``ripRegion`` (wishlist #18, BC v3 rip_region.py): rip the ``ripNets`` copper inside
+        the box (locked too; default: the requested nets except plane nets), route_nets the
+        nets (writePartial), a second pass of one connection at a time for what is still
+        open, and keep everything only if the nets' open connections fell (``keepEqual``:
+        or stayed equal). Otherwise (and with dryRun) the board is put back as it was."""
+        import pcbnew
+        from commands.astar_extras import plane_net_names
+        from commands.astar_support import record_item
+        from utils.rect_params import rect_from_mapping
+
+        rc = self.rc
+        board = rc.board
+        if not board:
+            return _fail("No board is loaded", "Load or create a board first")
+        t0 = time.time()
+        try:
+            region = params.get("ripRegion")
+            box = rect_from_mapping(region) if isinstance(region, dict) else None
+            if box is None:
+                raise ValueError("ripRegion must be a rectangle {x1, y1, x2, y2} in mm")
+            nets, _it, max_s, _pat = _validate(params)
+            if params.get("async"):
+                raise ValueError("ripRegion runs synchronously (async is not supported)")
+            planes = set(plane_net_names(board, pcbnew))
+            rip_nets = _net_names(params, "ripNets") or [n for n in nets if n not in planes]
+            all_nets = list(nets) + [n for n in rip_nets if n not in nets]
+            missing = [n for n in all_nets if board.FindNet(n) is None]
+            if missing:
+                raise ValueError(f"nets not found: {missing}")
+        except ValueError as exc:
+            return _fail("Invalid route_nets request", str(exc))
+        dry = bool(params.get("dryRun", False))
+        before = rc._net_metrics(all_nets)
+        b_u = sum(int(m["unconnected"]) for m in before.values())
+        wanted = set(rip_nets)
+
+        def inside(x: float, y: float) -> bool:
+            return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+        items = []
+        for t in board.GetTracks():
+            try:
+                if t.GetNetname() not in wanted:
+                    continue
+                if t.GetClass() == "PCB_VIA":
+                    q = t.GetPosition()
+                    pts = [(cg.mm(q.x), cg.mm(q.y))]
+                else:
+                    a, b = t.GetStart(), t.GetEnd()
+                    pts = [
+                        (cg.mm(a.x), cg.mm(a.y)),
+                        (cg.mm(b.x), cg.mm(b.y)),
+                        (cg.mm(a.x + b.x) / 2, cg.mm(a.y + b.y) / 2),
+                    ]
+                if any(inside(x, y) for x, y in pts):
+                    items.append(t)
+            except Exception:
+                continue
+        records = [record_item(board, pcbnew, it) for it in items]
+        rc._delete(items)
+        old_ids = {t.m_Uuid.AsString() for t in board.GetTracks()}
+
+        def revert() -> None:
+            rc._delete([t for t in board.GetTracks() if t.m_Uuid.AsString() not in old_ids])
+            self._restore(records)
+
+        sub = {
+            k: v
+            for k, v in params.items()
+            if k not in ("ripRegion", "ripNets", "keepEqual", "keepIf", "dryRun", "async")
+        }
+        sub.update(
+            nets=all_nets,
+            writePartial=params.get("writePartial", True) is not False,
+            maxSeconds=max(1.0, max_s * 0.75),
+        )
+        sub.setdefault("escapeReachMm", 1.2)
+        try:
+            res = self._route_nets(sub)
+            board.BuildConnectivity()
+            mid = sum(int(m["unconnected"]) for m in rc._net_metrics(all_nets).values())
+            second: Dict[str, int] = {}
+            status = {r["net"]: r.get("status") for r in res.get("nets") or []}
+            t_end = t0 + max_s
+            route_keys = ("layersAllowed", "gridStep", "viaCost", "escapeReachMm", "width", "via")
+            for n in all_nets:
+                if status.get(n) in ("routed", "alreadyConnected", "nothingToRoute"):
+                    continue
+                for _ in range(6):
+                    left = t_end - time.time()
+                    if left < 2:
+                        break
+                    q = {k: params[k] for k in route_keys if k in params}
+                    q.update(net=n, maxSeconds=min(25.0, left), toPlane=False)
+                    w = rc.route_connection(q)
+                    if not w.get("success") or w.get("alreadyConnected"):
+                        break
+                    second[n] = second.get(n, 0) + 1
+            after = rc._net_metrics(all_nets)
+            a_u = sum(int(m["unconnected"]) for m in after.values())
+            keep = a_u < b_u or (bool(params.get("keepEqual")) and a_u == b_u)
+            if dry or not keep:
+                revert()
+        except Exception as exc:
+            logger.exception("route_nets ripRegion failed")
+            revert()
+            return _fail("route_nets ripRegion failed; the board is unchanged", str(exc))
+        try:
+            board.BuildConnectivity()
+        except Exception:
+            pass
+        out = dict(res)
+        info = {
+            "box": [round(v, 3) for v in box],
+            "ripped": len(records),
+            "rippedNets": sorted({r["net"] for r in records}),
+            "openBefore": b_u,
+            "openAfterRouteNets": mid,
+            "openAfter": a_u,
+            "secondPass": second,
+        }
+        info["wouldKeep" if dry else "kept"] = keep
+        out["ripRegion"] = info
+        out["dryRun"] = dry
+        out["written"] = bool(keep and not dry)
+        out["success"] = bool(keep)
+        verdict = "would keep" if dry and keep else ("kept" if keep else "reverted")
+        out["message"] = (
+            f"ripRegion: ripped {len(records)} item(s) of {len(info['rippedNets'])} net(s); "
+            f"open connections {b_u} -> {mid} (route_nets) -> {a_u} (second pass): {verdict}"
+        )
+        if not keep:
+            out["errorDetails"] = (
+                f"open connections did not fall ({b_u} -> {a_u}); the board is unchanged"
+            )
+        out["seconds"] = round(time.time() - t0, 3)
+        if not out["written"]:
+            out["_skipAutoSave"] = True
+        else:
+            out.pop("_skipAutoSave", None)
+        return out
 
     # ------------------------------------------------------------- setup
     def _tasks(
@@ -842,12 +1208,75 @@ class NetsRouter:
         keep = [it for n, items in by_net.items() if n not in dropped for it in items]
         return keep, dropped
 
-    def _check_plans(self, ctx, tasks, best, old_copper: List[cg.Shape], keep_old: Set[str]):
-        """Exact check of the best iteration's plans; (rows, plans to write)."""
+    def _judge(self, ctx, task, plans, others, mlf):
+        """(clean plans, clearance violations, length refusals) of one net's plans: the exact
+        check against the board and ``others`` (the nets accepted before it), and the length
+        guard (``maxLengthFactor`` / net tags; MCP_ISSUES #102)."""
+        from commands.astar_support import sanity_check
+
         rc = self.rc
+        tags = rc._net_tags(ctx, task.net)
+        good, bad, long_ = [], [], []
+        for plan in plans:
+            v_plan = rc._check(ctx, task.net, plan, task.opts, others)
+            refusal = None
+            if plan.points:
+                a, b = plan.points[0], plan.points[-1]
+                refusal, _w = sanity_check(
+                    plan.length,
+                    math.hypot(b[0] - a[0], b[1] - a[1]),
+                    len(plan.vias),
+                    float(mlf) if mlf else None,
+                    tags,
+                )
+            bad += v_plan
+            if refusal:
+                long_.append(refusal)
+            if not v_plan and not refusal:
+                good.append(plan)
+        return good, bad, long_
+
+    def _sequential(self, ctx, task, others, deadline) -> Tuple[List[Any], List[str]]:
+        """Re-route ``task`` alone with the accepted siblings as hard obstacles (MCP_ISSUES
+        #128: nets that route fine one at a time must not be rejected jointly)."""
+        rc = self.rc
+        plans: List[Any] = []
+        errors: List[str] = []
+        m = float(task.opts.get("searchMargin", DEFAULT_MARGIN))
+        for group in task.groups:
+            if len(group) < 2:
+                continue
+            pts = [a for ci in group for a in task.clusters[ci]]
+            window = (
+                min(p[0] for p in pts) - m,
+                min(p[1] for p in pts) - m,
+                max(p[0] for p in pts) + m,
+                max(p[1] for p in pts) + m,
+            )
+            cost = None
+            if getattr(self, "_escapes", True):
+                try:
+                    cost = rc._escape_cost(ctx, task.net, task.opts, window)
+                except Exception:
+                    cost = None
+            p, e = _grow_tree(rc, ctx, task, group, window, cost, others, deadline, None, True)
+            plans += p
+            errors += e
+        return plans, errors
+
+    def _check_plans(self, ctx, tasks, best, old_copper: List[cg.Shape], keep_old: Set[str]):
+        """Exact check of the best iteration's plans; (rows, plans to write).
+
+        A net the check rejects (or one with missing connections) is re-routed once on its
+        own against the nets accepted so far as hard obstacles (``sequentialFallback``); the
+        new routes are taken when they are clean and connect more."""
         accepted: List[cg.Shape] = list(old_copper)
         rows: List[Dict[str, Any]] = []
         to_write: List[Tuple[str, Any, Dict[str, Any]]] = []
+        mlf = getattr(self, "_mlf", None)
+        fb_on = getattr(self, "_fallback", False)
+        deadline = getattr(self, "_deadline", None)
+        fb_cache: Dict[str, Tuple[List[Any], List[str]]] = getattr(self, "_fb_cache", {})
         for task in tasks:
             plans = best["plans"].get(task.net) or []
             row: Dict[str, Any] = {
@@ -858,19 +1287,49 @@ class NetsRouter:
             if task.cross_boards:
                 row["crossesBoards"] = task.cross_boards
             errors = best["failed"].get(task.net) or []
+            others = [s for s in accepted if s.net != task.net]
+            good, bad, long_ = self._judge(ctx, task, plans, others, mlf)
+            partial_ok = getattr(self, "_write_partial", False) and task.net not in keep_old
+            clean_n = len(plans) if not (bad or long_) else (len(good) if partial_ok else 0)
+            if fb_on and (bad or long_ or errors) and (deadline is None or time.time() < deadline):
+                if task.net not in fb_cache:
+                    fb_cache[task.net] = self._sequential(ctx, task, others, deadline)
+                fb_plans, fb_err = fb_cache[task.net]
+                g2, b2, l2 = self._judge(ctx, task, fb_plans, others, mlf)
+                if fb_plans and not b2 and not l2 and len(g2) > clean_n:
+                    plans, errors, good, bad, long_ = g2, fb_err, g2, [], []
+                    row["found"] = len(plans)
+                    row["sequential"] = True
             if errors:
                 row["unrouted"] = errors[:3]
-            others = [s for s in accepted if s.net != task.net]
-            bad = []
-            for plan in plans:
-                bad += rc._check(ctx, task.net, plan, task.opts, others)
-            if bad:
-                v = bad[0]
+            if long_ and not bad:
+                row["tooLong"] = long_[0]
+            if (bad or long_) and good and partial_ok:
+                # writePartial: keep the clean connections, report the colliding ones
+                n_rej = len(plans) - len(good)
+                if bad:
+                    v = bad[0]
+                    why = (
+                        f"fails clearance at {v['at']} vs {v['obstacle']} "
+                        f"(gap {v['gapMm']} < {v['requiredMm']} mm)"
+                    )
+                else:
+                    why = long_[0]
+                row["rejectedConnections"] = n_rej
+                errors = list(errors) + [f"{n_rej} connection(s) rejected: {why}"]
+                row["unrouted"] = errors[:3]
+                plans = good
+                bad, long_ = [], []
+            if bad or long_:
                 row["status"] = "rejected"
-                row["reason"] = (
-                    f"fails clearance at {v['at']} vs {v['obstacle']} "
-                    f"(gap {v['gapMm']} < {v['requiredMm']} mm)"
-                )
+                if bad:
+                    v = bad[0]
+                    row["reason"] = (
+                        f"fails clearance at {v['at']} vs {v['obstacle']} "
+                        f"(gap {v['gapMm']} < {v['requiredMm']} mm)"
+                    )
+                else:
+                    row["reason"] = long_[0]
                 rows.append(row)
                 continue
             if not plans:
@@ -889,6 +1348,7 @@ class NetsRouter:
             for plan in plans:
                 to_write.append((task.net, plan, task.opts))
                 accepted.extend(_plan_shapes(task.net, plan, task.opts, ctx["cu"]))
+        self._fb_cache = fb_cache
         return rows, to_write
 
     def _apply(
@@ -909,6 +1369,15 @@ class NetsRouter:
         """
         rc = self.rc
         params = opts.pop("_params", None) or opts
+        self._write_partial = bool(params.get("writePartial") or opts.get("writePartial"))
+        self._mlf = opts.get("maxLengthFactor") or params.get("maxLengthFactor")
+        self._fallback = opts.get("sequentialFallback", True) is not False
+        self._deadline = opts.get("_deadline")
+        self._fb_cache = {}
+        self._escapes = params.get("avoidPinEscapes", True) is not False
+        restore = list(opts.get("_restore") or [])
+        restore_before = opts.get("_restoreBefore")
+        restore_worse: List[str] = []
         dry = bool(opts.get("dryRun"))
         locked = bool(opts.get("locked"))
         keep_if = opts.get("keepIf")
@@ -934,6 +1403,8 @@ class NetsRouter:
         try:
             if keep_if and before is None:
                 before = rc._net_metrics(requested)
+            if restore and restore_before is None:
+                restore_before = rc._net_metrics(restore)
             if records is None and rip_nets:
                 pending = self._rip_locked(rip_nets)
             by_net: Dict[str, List[Dict[str, Any]]] = {}
@@ -962,7 +1433,7 @@ class NetsRouter:
             for r in rows:
                 if r["net"] in keep_old:
                     r["lockedRestored"] = True
-            if to_write and (not dry or keep_if):
+            if to_write and (not dry or keep_if or restore):
                 for net, plan, o in to_write:
                     written += rc._write(net, plan, o, locked)
                 written, dropped = self._verify_written(to_write, written, rows)
@@ -971,7 +1442,25 @@ class NetsRouter:
             restore_now = [r for r in pending if r["net"] in keep_old]
             self._restore(restore_now)
             pending = [r for r in pending if r["net"] not in keep_old]
-            if keep_if and (written or by_net):
+            if restore and restore_before is not None and (written or by_net):
+                # MCP_ISSUES #102: every net in restore must end at least as connected as it
+                # began, or the whole write is reverted
+                after_r = rc._net_metrics(restore)
+                restore_worse = [
+                    n
+                    for n in restore
+                    if after_r[n]["unconnected"] > restore_before[n]["unconnected"]
+                ]
+                if restore_worse:
+                    rc._delete(written)
+                    written = []
+                    self._restore(pending)
+                    pending = []
+                    reverted = not dry
+            if dry and written and not keep_if:
+                rc._delete(written)
+                written = []
+            if keep_if and (written or by_net) and not restore_worse:
                 kept, keep_report = _keep_decision(keep_if, before, rc._net_metrics(requested))
                 if dry:
                     keep_report["wouldKeep"] = keep_report.pop("kept")
@@ -1040,6 +1529,11 @@ class NetsRouter:
                 out["lockedRipped"]["corridors"] = corridor_info
         if keep_report is not None:
             out["keepIf"] = keep_report
+        if restore:
+            out["restore"] = {"nets": restore[:20], "worse": restore_worse}
+        seq = [r["net"] for r in rows if r.get("sequential")]
+        if seq:
+            out["sequentialFallback"] = seq[:20]
         cross_nets = [t.net for t in tasks if t.cross_boards] + [
             s["net"] for s in skipped if s.get("crossesBoards")
         ]
@@ -1064,7 +1558,15 @@ class NetsRouter:
         alr = by_status.get("alreadyConnected") or []
         if alr:
             out["alreadyConnected"] = alr[:20]
-        if reverted:
+        if restore_worse:
+            out["success"] = False
+            out["message"] = (
+                f"{'Would revert' if dry else 'Reverted'} (restore): "
+                f"{', '.join(restore_worse[:5])} would end less connected than before; "
+                "the board is unchanged"
+            )
+            out["errorDetails"] = "restore nets lost connections: " + ", ".join(restore_worse[:10])
+        elif reverted:
             out["message"] = (
                 f"Not kept (keepIf {keep_if}): the routes did not improve the requested nets; "
                 "the board is unchanged"
@@ -1205,6 +1707,7 @@ def _route_params(params: Dict[str, Any]) -> Dict[str, Any]:
         "viaCost",
         "gridStep",
         "allowViaInPad",
+        "escapeReachMm",
     )
     return {k: params[k] for k in keys if k in params}
 
@@ -1226,6 +1729,15 @@ def _first(params: Dict[str, Any], nets: Sequence[str]) -> List[str]:
     if stray:
         raise ValueError(f"first names nets that are not in nets: {stray}")
     return list(first)
+
+
+def _net_names(params: Dict[str, Any], key: str) -> List[str]:
+    val = params.get(key)
+    if val is None:
+        return []
+    if not isinstance(val, list) or not all(isinstance(n, str) and n for n in val):
+        raise ValueError(f"{key} must be a list of net names")
+    return list(dict.fromkeys(val))
 
 
 def _include_locked(params: Dict[str, Any]) -> bool:

@@ -383,10 +383,44 @@ class ClearanceModel:
 
 
 def own_clearance_mm(item: Any, layer_id: Optional[int]) -> float:
-    """KiCad's own clearance of ``item`` on ``layer_id`` (0 when unavailable)."""
+    """KiCad's own clearance of ``item`` on ``layer_id`` (0 when unavailable).
+
+    After a rule change in this session (``utils.rules_cache``, MCP_ISSUES #120) the board's
+    DRC engine still answers with the old rules, so only the item's local overrides (pad,
+    footprint) are used; the net-class and ``.kicad_dru`` clearances come from the project
+    files through :class:`ClearanceModel`.
+    """
     if layer_id is None:
         return 0.0
+    from utils import rules_cache
+
+    try:
+        board = item.GetBoard() if rules_cache.generation() else None
+    except Exception:
+        board = None
+    if board is not None and rules_cache.engine_stale(board):
+        return local_clearance_mm(item)
     try:
         return float(item.GetOwnClearance(layer_id)) / 1_000_000.0
     except Exception:
         return 0.0
+
+
+def local_clearance_mm(item: Any) -> float:
+    """The largest local clearance override of ``item`` and its footprint (0 when none)."""
+    best = 0.0
+    owners = [item]
+    try:
+        parent = item.GetParentFootprint()
+        if parent is not None:
+            owners.append(parent)
+    except Exception:
+        pass
+    for owner in owners:
+        try:
+            value = owner.GetLocalClearance()
+        except Exception:
+            continue
+        if isinstance(value, (int, float)) and value > 0:
+            best = max(best, float(value) / 1_000_000.0)
+    return best

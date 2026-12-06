@@ -101,10 +101,10 @@ const allowViaInPad = z
   );
 
 const keepIf = z
-  .enum(["fewerUnconnected", "shorter"])
+  .enum(["fewerUnconnected", "shorter", "noNewUnconnected"])
   .optional()
   .describe(
-    "Transactional write: measure the affected nets (unconnected connections, total routed track length) before and after, and revert unless better. 'fewerUnconnected': fewer unconnected connections (on a tie, shorter). 'shorter': shorter total length without more unconnected connections (for re-routing existing copper). The reply's keepIf {before, after, kept} says what happened; a revert answers success:false with the board unchanged. With dryRun: keepIf.wouldKeep",
+    "Transactional write: measure the affected nets (unconnected connections, total routed track length) before and after, and revert unless better. 'fewerUnconnected': fewer unconnected connections (on a tie, shorter). 'shorter': shorter total length without more unconnected connections (for re-routing existing copper). 'noNewUnconnected': kept unless a net lost a connection (a route to a point, re-routing ripped copper). Checkpoints are in memory (no file backup per attempt). The reply's keepIf {before, after, kept} says what happened; a revert answers success:false with the board unchanged. With dryRun: keepIf.wouldKeep",
   );
 
 const routeConnectionExtras = {
@@ -137,6 +137,12 @@ const routeConnectionExtras = {
     .array(z.string())
     .optional()
     .describe("Net name prefixes never ripped up (e.g. ['SATA_', 'USB_'])"),
+  ripupLocked: z
+    .boolean()
+    .optional()
+    .describe(
+      "With ripupRadius: also rip LOCKED other-net tracks/vias (never plane-net copper), for a pin boxed in by an earlier routing tier. Ripped nets are re-routed at their original width (then their narrowest) and re-locked if they were locked; use keepIf so the change is kept only when better (MCP_ISSUES #98)",
+    ),
   rerouteWith: z
     .enum(["astar", "freerouting"])
     .optional()
@@ -192,6 +198,13 @@ const routeConnectionExtras = {
     .optional()
     .describe(
       "Make the escape corridor in front of every unrouted pad of multi-pin footprints expensive, so routes do not wall in neighbouring pins (default true)",
+    ),
+  escapeReachMm: z
+    .number()
+    .min(0)
+    .optional()
+    .describe(
+      "Escape corridors reach at least this many mm past the pad end (default: one pin pitch, 0.3-2 mm); 1-1.5 keeps trunks off a pin row (MCP_ISSUES #101)",
     ),
   islandCheck: z
     .boolean()
@@ -307,6 +320,65 @@ export function registerRoutingWorkflowTools(server: McpServer, callKicadScript:
         .describe("Either {ref, pad}, {x, y, layer?} (mm) or {plane: layer}"),
       ...routeParams,
       ...routeConnectionExtras,
+      gap: z
+        .object({
+          from: z.object({ at: z.array(z.number()), layers: z.array(z.string()).optional() }),
+          to: z.object({ at: z.array(z.number()), layers: z.array(z.string()).optional() }),
+          layer: z.union([z.string(), z.array(z.string())]).optional(),
+        })
+        .passthrough()
+        .optional()
+        .describe(
+          "A why_unconnected gap object instead of from/to: routes island to island (each end may start anywhere on its own island; a point from never targets its own island)",
+        ),
+      direct: z
+        .boolean()
+        .optional()
+        .describe(
+          "Straight any-angle link between the two islands (shortest anchor pair on a shared layer that passes the exact clearance check), no grid search; needs both ends, not a plane",
+        ),
+      toPlane: z
+        .union([z.literal("auto"), z.literal(false), z.string()])
+        .optional()
+        .describe(
+          "A pad of a plane net with from alone: 'auto' (default) first tries a via to the net's inner plane, then the nearest copper; a layer name forces that plane; false = nearest copper only",
+        ),
+      probe: z
+        .boolean()
+        .optional()
+        .describe(
+          "Plane targets: run a quick start-side flood first and fail fast with 'start side boxed in' and the blockers (default true)",
+        ),
+      unlockRadius: z
+        .number()
+        .optional()
+        .describe(
+          "If no path is found, also rip LOCKED other-net copper within this many mm of the ends (never plane nets; unlocked copper within the same radius too unless ripupRadius is given). Ripped nets are re-routed at their original widths and re-locked; keepIf defaults to fewerUnconnected. Failure diagnostics name the locked blockers (blockedByLocked {nets, items})",
+        ),
+      unlockNets: z
+        .array(z.string())
+        .optional()
+        .describe("With unlockRadius / ripupLocked: only these nets' locked copper may be ripped"),
+      ripCrossed: z
+        .boolean()
+        .optional()
+        .describe(
+          "If no path is found: plan a relaxed path, rip exactly the unlocked copper it crosses (never plane or protected nets), route, then re-route the ripped nets; keepIf defaults to fewerUnconnected",
+        ),
+      rerouteLayers: z
+        .record(z.array(z.string()))
+        .optional()
+        .describe(
+          'Per-net layer hints for re-routing ripped nets, e.g. {"VIN": ["B.Cu"]} (unlockRadius / ripupLocked / ripCrossed)',
+        ),
+      stuckAfter: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe(
+          "After this many failures on the same pin (default 3) the reply adds stuck: the blockers seen each time and what to try (unlockRadius, ripCrossed, move a part, pin swap, direct)",
+        ),
       audit: z
         .boolean()
         .optional()
@@ -536,10 +608,58 @@ export function registerRoutingWorkflowTools(server: McpServer, callKicadScript:
       otherLayerCost: routeParams.otherLayerCost,
       viaCost: routeParams.viaCost,
       gridStep: routeParams.gridStep,
+      avoidPinEscapes: routeConnectionExtras.avoidPinEscapes,
+      escapeReachMm: routeConnectionExtras.escapeReachMm,
+      writePartial: z
+        .boolean()
+        .optional()
+        .describe(
+          "Write the connections of a net that pass the exact check even when others of the same net collide (status partial, the colliding ones listed under rejectedConnections; default false = the whole net is rejected). Useful for large rip-and-reroute blocks where one collision would otherwise drop every connection of a net",
+        ),
       searchMargin: z
         .number()
         .optional()
         .describe("Search window margin around each net's copper in mm (default 8)"),
+      restore: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "Nets that must end at least as connected as before: if any ends worse, the whole write is reverted (reply restore {nets, worse})",
+        ),
+      maxLengthFactor: z
+        .number()
+        .optional()
+        .describe(
+          "Reject a net's route longer than this x its straight-line span (> 1; reported tooLong)",
+        ),
+      sequentialFallback: z
+        .boolean()
+        .optional()
+        .describe(
+          "A net the exact check rejects (or too long, or failed) is re-routed alone with the accepted routes as hard obstacles and kept if clean (default true; the negotiation then gets 85% of maxSeconds)",
+        ),
+      groupSize: z
+        .number()
+        .int()
+        .min(2)
+        .optional()
+        .describe(
+          "Negotiate in groups of this many nets (priority nets first, then along the board's long axis), each group's routes frozen for the next (default: groups of 10 above 16 nets)",
+        ),
+      ripRegion: z
+        .object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() })
+        .optional()
+        .describe(
+          "Rip-and-reroute a box: rip ripNets' copper inside it, route_nets the nets (writePartial), then route_connection per net still open; kept only if the opens fell (else everything is restored). Reply ripRegion {ripped, rippedNets, openBefore, openAfter, kept}",
+        ),
+      ripNets: z
+        .array(z.string())
+        .optional()
+        .describe("ripRegion: the nets whose copper is ripped (default: nets minus plane nets)"),
+      keepEqual: z
+        .boolean()
+        .optional()
+        .describe("ripRegion: also keep a result with the same number of opens"),
       locked: routeParams.locked,
       dryRun: routeParams.dryRun,
       limit: z.number().optional().describe("Max nets/iterations listed (default 10)"),
@@ -625,10 +745,46 @@ export function registerRoutingWorkflowTools(server: McpServer, callKicadScript:
       viaCost: routeParams.viaCost,
       gridStep: routeParams.gridStep,
       via: routeParams.via,
+      usbCJumper: z
+        .union([z.string(), z.object({ ref: z.string() })])
+        .optional()
+        .describe(
+          "USB-C receptacle reference: first join each B-row pin of the pair to its A-row partner (adjacent pins: one track; otherwise a via straight out of the B pad, across on the other layer, and a via in front of the A pin, on the inner side when the outer is taken; never round another pin). Without from/to only the jumpers are made. Reply usbCJumper [{net, jumper, status, kind, side, vias}]",
+        ),
       locked: routeParams.locked,
       dryRun: routeParams.dryRun,
       detail: z.enum(["summary", "full"]).optional().describe("'full' adds the paths"),
     },
     async (args: any) => formatKicadResult(await callKicadScript("route_diff_pair", args)),
+  );
+
+  server.tool(
+    "find_via_site",
+    "Read-only: ranked spots for one via of a net near a pad or point. Candidates on a grid within radius of near are kept when a via of the net's size (raised to the board minimum) clears other nets, holes, hole-to-hole, the board edge and no-via rule areas; avoidSmdPads (default true) also keeps it off the net's own SMD pads. connectTo {layer} keeps only spots where the via lands in the net's copper on that layer (filled zone or a track/pad/via). When near is a pad each site says whether a straight stub from the pad is clear (stubClear); clear stubs rank first, then distance; sites are at least one via diameter apart. Returns {sites:[{x, y, distMm, stubClear?, fillMarginMm?}], via:{size, drill}, checked, rejected:{reason: count}, connectTo?, notes?}.",
+    {
+      net: z.string().optional().describe("Net of the via (default: the near pad's net)"),
+      near: z
+        .union([
+          z.object({ ref: z.string(), pad: z.string() }),
+          z.object({ x: z.number(), y: z.number() }),
+        ])
+        .describe("{ref, pad} or {x, y} (mm)"),
+      radius: z.number().optional().describe("Search radius in mm (default 2, max 10)"),
+      step: z.number().optional().describe("Candidate grid step in mm (default 0.1)"),
+      connectTo: z
+        .object({ layer: z.string() })
+        .optional()
+        .describe("Only spots where the via lands in the net's copper on this layer (a plane)"),
+      avoidSmdPads: z
+        .boolean()
+        .optional()
+        .describe("Never on the net's own SMD pads (default true; false allows via-in-pad)"),
+      via: z
+        .object({ size: z.number().optional(), drill: z.number().optional() })
+        .optional()
+        .describe("Via size/drill in mm (default: the net class, raised to the board minimum)"),
+      limit: z.number().int().optional().describe("Most sites returned (default 5)"),
+    },
+    async (args: any) => formatKicadResult(await callKicadScript("find_via_site", args)),
   );
 }

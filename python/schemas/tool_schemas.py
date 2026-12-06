@@ -40,7 +40,7 @@ PROJECT_TOOLS = [
                 },
                 "template": {
                     "type": "string",
-                    "description": "Optional path to template board file to copy settings from",
+                    "description": "Optional path to a template .kicad_pcb. Its copper layers, layer names and types are copied, and the design rules and net classes from the .kicad_pro next to it. Custom rules in a .kicad_dru are not copied.",
                 },
                 "paper": {
                     "type": "string",
@@ -533,7 +533,11 @@ BOARD_TOOLS = [
     {
         "name": "set_active_layer",
         "title": "Set Active Layer",
-        "description": "Sets the currently active layer for drawing operations.",
+        "description": (
+            "Sets the active layer of the PCB editor in a running KiCad (IPC "
+            "backend). The active layer is editor state, so without a live KiCad "
+            "the call fails."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -919,7 +923,7 @@ COMPONENT_TOOLS = [
     {
         "name": "rotate_component",
         "title": "Rotate Component",
-        "description": "Rotates a component by specified angle. Rotation is cumulative with existing rotation.",
+        "description": "Sets a component's rotation to an absolute angle. The angle replaces the current rotation; it is not added to it.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -929,7 +933,7 @@ COMPONENT_TOOLS = [
                 },
                 "angle": {
                     "type": "number",
-                    "description": "Rotation angle in degrees (positive = counterclockwise)",
+                    "description": "Absolute rotation angle in degrees (positive = counterclockwise)",
                 },
             },
             "required": ["reference", "angle"],
@@ -1850,7 +1854,9 @@ ROUTING_TOOLS = [
                 },
                 "edgeMargin": {
                     "type": "number",
-                    "description": ("Keep-out from the board edge in mm. Default 0.5."),
+                    "description": (
+                        "Gap between a via's copper and the board edge in mm. Default 0.5."
+                    ),
                     "default": 0.5,
                 },
                 "maxVias": {

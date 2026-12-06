@@ -17,7 +17,7 @@ All coordinates are board millimetres (y down).
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 try:
     import numpy as np
@@ -90,18 +90,41 @@ def resolve_layers(
 
 
 def even_odd_mask(rings: Sequence[Sequence[Tuple[float, float]]], gx, gy):
-    """Boolean mask of grid points inside ``rings`` (even-odd: outlines and holes)."""
+    """Boolean mask of grid points inside ``rings`` (even-odd: outlines and holes).
+
+    Only edges that can cross a ray from a grid point to +x matter: a ring whose bounding
+    box misses the grid, an edge whose y span misses it or that lies wholly left of it
+    cannot change any point's parity. A plane's fill has a hole ring around every pad and
+    via of the board, so this keeps a plane-via goal mask in milliseconds instead of seconds
+    (MCP_ISSUES #105)."""
     inside = np.zeros(gx.shape, dtype=bool)
+    if gx.size == 0:
+        return inside
+    wx0, wx1 = float(gx.min()), float(gx.max())
+    wy0, wy1 = float(gy.min()), float(gy.max())
     for poly in rings:
         n = len(poly)
         if n < 3:
             continue
+        pts = np.asarray(poly, dtype=np.float64)
+        if (
+            pts[:, 0].max() < wx0
+            or pts[:, 1].max() < wy0
+            or pts[:, 1].min() > wy1
+            or pts[:, 0].min() > wx1
+        ):
+            # wholly left, above or below: no crossing; wholly right: an even number
+            continue
+        a = pts
+        b = np.roll(pts, -1, axis=0)
+        ymin = np.minimum(a[:, 1], b[:, 1])
+        ymax = np.maximum(a[:, 1], b[:, 1])
+        keep = (a[:, 1] != b[:, 1]) & (ymax >= wy0) & (ymin <= wy1)
+        keep &= np.maximum(a[:, 0], b[:, 0]) >= wx0
+        if not keep.any():
+            continue
         ring = np.zeros(gx.shape, dtype=bool)
-        for i in range(n):
-            ax, ay = poly[i]
-            bx, by = poly[(i + 1) % n]
-            if ay == by:
-                continue
+        for (ax, ay), (bx, by) in zip(a[keep].tolist(), b[keep].tolist()):
             ring ^= ((ay > gy) != (by > gy)) & (gx < ax + (gy - ay) * (bx - ax) / (by - ay))
         inside ^= ring
     return inside
@@ -186,6 +209,7 @@ def escape_corridors(
     net: str,
     window: Tuple[float, float, float, float],
     min_pads: int = 4,
+    reach: float = 0.0,
 ) -> List[cg.Shape]:
     """Capsules in front of every unrouted other-net pad of multi-pin footprints in ``window``.
 
@@ -237,7 +261,7 @@ def escape_corridors(
             )
             bb = pad.GetBoundingBox()
             w, h = cg.mm(bb.GetWidth()), cg.mm(bb.GetHeight())
-            corridor = escape_capsule((px, py), (cx, cy), w, h, pitch)
+            corridor = escape_capsule((px, py), (cx, cy), w, h, pitch, reach)
             if corridor is None:
                 continue
             layers = [name for name, lid in cu_ids.items() if pad.IsOnLayer(lid)]
@@ -261,8 +285,11 @@ def escape_capsule(
     w: float,
     h: float,
     pitch: float,
+    reach: float = 0.0,
 ):
-    """((start), (end), radius) of the escape corridor of one pad, or None (centre pad)."""
+    """((start), (end), radius) of the escape corridor of one pad, or None (centre pad).
+    The corridor runs half the pad length plus one pitch (0.3-2 mm) past the pad centre, or
+    ``reach`` mm past the pad end when that is longer (escapeReachMm)."""
     vx, vy = pad[0] - centroid[0], pad[1] - centroid[1]
     if math.hypot(vx, vy) < 1e-3:
         return None
@@ -276,7 +303,7 @@ def escape_capsule(
         d = (0.0, 1.0 if vy >= 0 else -1.0)
     half_len = (w if d[0] else h) / 2.0
     short = min(w, h)
-    length = half_len + max(0.3, min(pitch, 2.0))
+    length = half_len + max(0.3, min(pitch, 2.0), reach)
     end = (pad[0] + d[0] * length, pad[1] + d[1] * length)
     return (pad, end, short / 2.0)
 
@@ -435,7 +462,8 @@ def blocker_summary(
     if edges is None:
         edges = cg.SpatialIndex(cg.outline_edges(ctx["outlines"]))
         ctx["_edgeIndex"] = edges
-    hits: List[Tuple[str, str, float, float]] = []  # (net or kind, ref, x, y)
+    # (net or kind, ref, x, y, blocker kind, uuid of a locked item or "")
+    hits: List[Tuple[str, str, float, float, str, str]] = []
     for x, y, L in cells:
         found = False
         cands = idx.query(x - 1.5, y - 1.5, x + 1.5, y + 1.5)
@@ -458,13 +486,23 @@ def blocker_summary(
                 found = True
                 ref = s.ref.split(".")[0] if s.ref else ""
                 key = s.net or {"keepout": "(rule area)", "hole": "(hole)"}.get(s.role, "(no net)")
-                hits.append((key, ref or s.role, x, y))
+                kind, uid = _blocker_kind(s)
+                hits.append((key, ref or s.role, x, y, kind, uid))
         if not found:
             near_edge = any(
                 e.distance(x, y) < rules.edge_clearance + hw + 0.05
                 for e in edges.query(x - 1, y - 1, x + 1, y + 1)
             )
-            hits.append(("(board edge)" if near_edge else "(avoid region / outside)", "", x, y))
+            hits.append(
+                (
+                    "(board edge)" if near_edge else "(avoid region / outside)",
+                    "",
+                    x,
+                    y,
+                    "edge" if near_edge else "outside",
+                    "",
+                )
+            )
 
     def group(hs) -> Dict[str, Any]:
         return {
@@ -474,12 +512,51 @@ def blocker_summary(
 
     out: Dict[str, Any] = {"frontierCells": len(cells)}
     out.update(group(hits))
+    out["byKind"] = group_counts(hits, lambda h: h[4])
+    locked = locked_blockers(hits)
+    if locked:
+        out["blockedByLocked"] = locked
     if foci:
         for name, (fx, fy) in zip(("nearStart", "nearGoal"), foci):
             near = [h for h in hits if math.hypot(h[2] - fx, h[3] - fy) <= focus_radius]
             if near:
                 out[name] = group(near)
+                near_locked = locked_blockers(near)
+                if near_locked:
+                    out[name]["blockedByLocked"] = near_locked
     return out
+
+
+def _blocker_kind(s: cg.Shape) -> Tuple[str, str]:
+    """(kind, uuid of a locked track/via or "") of an obstacle for the blocker summary:
+    pad / lockedCopper / copper / keepout / hole / other."""
+    if s.role == "pad":
+        return "pad", ""
+    if s.role in ("track", "via"):
+        if s.meta.get("locked"):
+            return "lockedCopper", str(s.meta.get("uuid") or "")
+        return "copper", ""
+    if s.role in ("keepout", "hole"):
+        return s.role, ""
+    return "other", ""
+
+
+def locked_blockers(hits: Sequence[Tuple], limit: int = 20) -> Dict[str, Any]:
+    """``{nets, items, uuids}`` of the LOCKED tracks/vias among blocker hits (MCP_ISSUES #83:
+    pins boxed in by an earlier, locked routing tier; ``unlockRadius`` rips them); {} when
+    none."""
+    by_net: Dict[str, Set[str]] = {}
+    for h in hits:
+        if h[4] == "lockedCopper":
+            by_net.setdefault(h[0], set()).add(h[5] or f"{h[2]:.2f},{h[3]:.2f}")
+    if not by_net:
+        return {}
+    uuids = sorted({u for v in by_net.values() for u in v if "," not in u})
+    return {
+        "nets": sorted(by_net, key=lambda n: (-len(by_net[n]), n)),
+        "items": sum(len(v) for v in by_net.values()),
+        "uuids": uuids[:limit],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -566,13 +643,19 @@ def items_near(
     radius: float,
     skip_net: str,
     protect: Sequence[str] = (),
+    include_locked: bool = False,
+    skip_nets: Sequence[str] = (),
 ) -> List[Any]:
-    """Non-locked tracks/arcs/vias of other nets within ``radius`` mm of any of ``points``."""
+    """Tracks/arcs/vias of other nets within ``radius`` mm of any of ``points``: non-locked ones,
+    or locked ones too with ``include_locked`` (``skip_nets`` are never taken, e.g. plane nets)."""
     out = []
+    skip = set(skip_nets)
     for t in board.GetTracks():
         try:
             n = t.GetNetname()
-            if n == skip_net or t.IsLocked() or any(n.startswith(p) for p in protect if p):
+            if n == skip_net or n in skip or any(n.startswith(p) for p in protect if p):
+                continue
+            if t.IsLocked() and not include_locked:
                 continue
             if t.GetClass() == "PCB_VIA":
                 p = t.GetPosition()

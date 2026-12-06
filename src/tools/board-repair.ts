@@ -290,7 +290,12 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
       "copper that stays are not duplicated; nets missing here are skipped and listed; a UUID " +
       "already used by remaining copper gets a fresh one (uuidConflicts). Footprints in the " +
       "region placed differently in fromBoard are reported (placementDiffers). Returns {removed, " +
-      "added: {count, byKind, byNet, uuidsKept}, skipped, uuidConflicts}.",
+      "added: {count, byKind, byNet, uuidsKept}, skipped, uuidConflicts}. Clash check " +
+      "(MCP_ISSUES #88): the copied copper is checked against the copper the board holds now " +
+      "(pads with their own clearances, tracks/vias that stay, NPTH holes; net-class and " +
+      ".kicad_dru clearances; zone fills are not checked, a refill clears them) and reported in " +
+      "clashes: {count, shorts, items: [{uuid, net, kind, layer, with, at, gapMm, requiredMm, " +
+      "short}], onClash, skippedNets?}; onClash decides what happens (default skip).",
     {
       fromBoard: z.string().describe("Path of the routed .kicad_pcb to copy from"),
       region: region,
@@ -312,6 +317,14 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
         .boolean()
         .optional()
         .describe("Keep locked copper here instead of replacing it (default false)"),
+      onClash: z
+        .enum(["skip", "refuse", "report"])
+        .optional()
+        .describe(
+          "Copied items that clash with the board's current copper: skip (default) leaves every " +
+            "net with a clash as it is here (its region copper stays, its fromBoard copper is " +
+            "not copied); refuse changes nothing and fails; report merges anyway and lists them",
+        ),
       ...listing,
       ...mutation,
     },
@@ -427,6 +440,34 @@ export function registerBoardRepairTools(server: McpServer, callKicadScript: Com
       region: region.optional().describe("Only segments with an end inside this window"),
       includeLocked: z.boolean().optional().describe("Also widen locked segments (default false)"),
       stepMm: z.number().positive().optional().describe("Width rounding step (default 0.005)"),
+      pathsOnly: z
+        .boolean()
+        .optional()
+        .describe(
+          "Widen only segments on a from->to current path (paths / pathsFile / power_paths " +
+            "file / inferred, as check_current); others skip as offPath (default false)",
+        ),
+      paths: z
+        .array(
+          z.object({
+            net: z.string().optional(),
+            from: z.union([z.string(), z.array(z.string())]),
+            to: z.union([z.string(), z.array(z.string())]),
+            amps: z.number().positive().optional(),
+          }),
+        )
+        .optional()
+        .describe("pathsOnly: current paths [{net, from, to, amps}] ('REF.PAD' or 'REF')"),
+      pathsFile: z.string().optional().describe("pathsOnly: path file to read instead"),
+      escapeReachMm: z
+        .number()
+        .min(0)
+        .max(10)
+        .optional()
+        .describe(
+          "Never widen into another net's bare-pin escape corridor reaching this far past a " +
+            "fine pad (default 1.0 mm; 0 = off); limitedBy 'escape REF.PAD', escapeLimited",
+        ),
       ...cleanupGuards,
       ...listing,
       ...mutation,

@@ -274,6 +274,16 @@ class EscapePlanner:
         self._pin_ctx: Dict[int, Tuple[str, bool, bool]] = {}
         # pins that must leave through a via (no bare stub): REF.PAD labels
         self.via_only: Set[str] = set()
+        # prove every chosen escape reaches a free lane (MCP_ISSUES #100)
+        self.prove_lanes = True
+        names: Set[str] = {"F.Cu", "B.Cu"}
+        for p in self.pads:
+            names |= set(p.layers)
+        for c in copper:
+            names |= set(c.layers)
+        for regions in self.plane_regions.values():
+            names |= {layer for layer, _ in regions}
+        self.layers = sorted(names)
         self.exposed: Dict[str, PadRec] = {}
         by: Dict[str, List[PadRec]] = defaultdict(list)
         for p in self.pads:
@@ -431,6 +441,88 @@ class EscapePlanner:
                 if d < x.via[3] / 2 + y.via[3] / 2 + self.rules.hole_to_hole - 1e-6:
                     return True
         return False
+
+    # ------------------------------------------------------------------ lane proof
+
+    def _lane_blocker(
+        self,
+        p: PadRec,
+        c: _Cand,
+        layer: str,
+        a: Tuple[float, float],
+        b: Tuple[float, float],
+        others: Sequence[Tuple[str, str, _Cand]],
+    ) -> Optional[str]:
+        """None when a track of ``c``'s width from ``a`` to ``b`` on ``layer`` clears every
+        other-net pad, track, via and chosen escape; else what blocks it."""
+        seg = LineString([a, b]).buffer(c.w / 2, 6)
+        if self._inner is not None:
+            try:
+                if not self._inner.contains(seg):
+                    return "board edge"
+            except Exception:
+                return "board edge"
+        for kind, o, g in self._near(seg):
+            if o.net == p.net:
+                continue
+            if kind == "pad":
+                if layer not in o.layers:
+                    continue
+                if g.distance(seg) < self._clr(c, o.net) - 1e-6:
+                    return o.label
+                continue
+            if o.kind != "via" and layer not in o.layers:
+                continue
+            if g.distance(seg) < self._clr(c, o.net) - 1e-6:
+                return f"{o.kind} [{o.net}]"
+        for label, net, oc in others:
+            if net == p.net:
+                continue
+            clr = self._clr(c, net)
+            if oc.line is not None and oc.layer == layer and oc.line.distance(seg) < clr - 1e-6:
+                return f"escape {label}"
+            if oc.via is not None:
+                disc = Point(oc.via[0], oc.via[1]).buffer(oc.via[2] / 2, 12)
+                if disc.distance(seg) < clr - 1e-6:
+                    return f"escape {label}"
+        return None
+
+    def lane_proof(
+        self, p: PadRec, c: _Cand, plane: bool, others: Sequence[Tuple[str, str, _Cand]]
+    ) -> Optional[str]:
+        """None when the escape ``c`` of ``p`` reaches a free lane (MCP_ISSUES #100), else the
+        most common blocker. A plane via, a direct link and an exposed-pad stub are complete
+        escapes. A bare stub needs ``LANE_MM`` of free track on its layer straight on, 45 or
+        90 degrees off; a signal via needs ``LANE_MM`` past its rim on some copper layer in one
+        of eight directions."""
+        if c.kind in ("direct", "ep") or (plane and c.via is not None):
+            return None
+        tries: List[Tuple[str, Tuple[float, float], Tuple[float, float]]] = []
+        if c.via is not None:
+            vx, vy, vd = c.via[0], c.via[1], c.via[2]
+            length = vd / 2 + LANE_MM
+            for layer in sorted(self.layers, key=lambda L: L == c.layer):
+                for k in range(8):
+                    ang = k * math.pi / 4
+                    end = (vx + math.cos(ang) * length, vy + math.sin(ang) * length)
+                    tries.append((layer, (vx, vy), end))
+        elif len(c.pts) >= 2:
+            (ax, ay), (bx, by) = c.pts[-2], c.pts[-1]
+            d = math.hypot(bx - ax, by - ay) or 1.0
+            ux, uy = (bx - ax) / d, (by - ay) / d
+            for ang in (0.0, math.pi / 4, -math.pi / 4, math.pi / 2, -math.pi / 2):
+                ca, sa = math.cos(ang), math.sin(ang)
+                dx, dy = ux * ca - uy * sa, ux * sa + uy * ca
+                tries.append((c.layer, (bx, by), (bx + dx * LANE_MM, by + dy * LANE_MM)))
+        else:
+            return None
+        seen: Dict[str, int] = defaultdict(int)
+        for layer, a, b in tries:
+            why = self._lane_blocker(p, c, layer, a, b, others)
+            if why is None:
+                return None
+            seen[why] += 1
+        return max(seen.items(), key=lambda kv: kv[1])[0] if seen else "no lane"
 
     def target_dir(self, ref: str, p: PadRec) -> Optional[Tuple[float, float]]:
         others = [q for q in self.by_net[p.net] if q.ref != ref]
@@ -882,10 +974,28 @@ class EscapePlanner:
             plan.joint = {k: v for k, v in stats.items() if k != "groups"}
             if stats.get("groups"):
                 plan.joint["groups"] = stats["groups"][:6]
+        no_lane: Dict[int, str] = {}
+        if self.prove_lanes:
+            picked = [
+                (f"{ref}.{q.num}", q.net, chosen[j]) for j, q in enumerate(ring) if chosen.get(j)
+            ]
+            # earlier ICs' escapes are in self.committed, which _near already returns
+            for i, p in enumerate(ring):
+                c = chosen.get(i)
+                if c is None:
+                    continue
+                others = [t for t in picked if t[2] is not c]
+                why = self.lane_proof(p, c, planes[p.label], others)
+                if why is not None:
+                    no_lane[i] = why
         for i, p in enumerate(ring):
             c = chosen.get(i)
-            if c is None:
-                plan.unplanned.append({"pin": p.num, "net": p.net, "candidates": len(cands[i])})
+            if c is None or i in no_lane:
+                row: Dict[str, Any] = {"pin": p.num, "net": p.net, "candidates": len(cands[i])}
+                if i in no_lane:
+                    row["reason"] = "noLane"
+                    row["blocker"] = no_lane[i]
+                plan.unplanned.append(row)
                 continue
             entry: Dict[str, Any] = {
                 "pin": p.num,
@@ -940,15 +1050,18 @@ def plan_escapes(
     max_pitch: float = DEFAULT_MAX_PITCH,
     joint_mm: float = DEFAULT_JOINT_MM,
     via_only: Optional[Dict[str, Set[str]]] = None,
+    prove_lanes: bool = True,
 ) -> Dict[str, Dict[str, Any]]:
     """Plan every fine-pitch IC (biggest first; each IC's plan is an obstacle for the next).
 
     ``only_bare``: plan only pins with no copper of their net on them (``PadRec.served``
     False). Pins carrying locked same-net copper are never planned. ``pins``: ``{ref: {pad
     numbers}}`` restricts the demands (``resolve_boxed_pins`` plans one pin and its
-    neighbours)."""
+    neighbours). ``prove_lanes``: drop (as unplanned, ``reason: noLane`` with the blocker) an
+    escape whose end cannot reach a free lane (MCP_ISSUES #100)."""
     groups = fine_pitch_groups(pads, refs, max_pitch)
     planner.via_only = {f"{r}.{n}" for r, nums in (via_only or {}).items() for n in nums}
+    planner.prove_lanes = prove_lanes
     out: Dict[str, Dict[str, Any]] = {}
     for ref in sorted(groups, key=lambda r: -len(groups[r][0])):
         ic_pins, pitch = groups[ref]

@@ -17,7 +17,8 @@ const DESCRIPTION =
   "even then: it does not wait for the worker. Edits that were only in memory are lost (the " +
   "reply says whether there were any); every other edit was auto-saved. Refuses when worker " +
   "jobs (autoroute async, a background call, a job whose result was not applied yet) or a " +
-  "running call would be lost, and names them; force:true restarts anyway. A worker that " +
+  "running call would be lost, and names them (job_discard drops an unwanted finished result; the " +
+  "next reply repeats a refusal); force:true restarts anyway. A worker that " +
   "reports itself broken is restarted automatically; this tool is for the other cases. " +
   "Returns {success, message, previousWorker, reopened?, unsavedChanges, jobsLost?, warnings?}.";
 

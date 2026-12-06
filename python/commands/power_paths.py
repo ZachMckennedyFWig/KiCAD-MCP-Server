@@ -130,6 +130,7 @@ class TrackInfo:
     a: Tuple[float, float]
     b: Tuple[float, float]
     width: float
+    uuid: str = ""
 
 
 @dataclass
@@ -829,6 +830,173 @@ def corridor_polygons(
             continue
         out.append(Polygon(p.exterior.coords))
     return out
+
+
+def path_copper(
+    nc: NetCopper, specs: Sequence[Dict[str, Any]], tol: float = 0.005
+) -> Dict[str, Any]:
+    """The tracks and vias of ``nc`` that lie on a copper path from a spec's ``from`` pads to
+    its ``to`` pads (MCP_ISSUES #97): a sense divider or decap branch hanging off a power trunk
+    is not part of the current path and must not be buffered or widened.
+
+    Topology, not overlap (three tracks meeting at a junction all overlap each other, which
+    would make every branch a loop): nodes are junctions (track ends within ``tol``, a track
+    end landing on another track: a T, which splits that track), vias, pads and zone fills
+    (anything touching one of these is that node); each track is a chain of edges between the
+    nodes along it (a via or pad it passes over splits it too). Every node that is not a from /
+    to pad and has at most one edge is pruned, repeatedly, so dead-end branches fall away down
+    to their junction; the edges left in a component holding both a from and a to pad are the
+    path. Returns ``{"tracks": {index}, "vias": {index}, "found": bool, "missing": [labels]}``
+    (indexes into ``nc.tracks`` / ``nc.vias``); ``found`` is False when no spec's ends are
+    joined by copper yet."""
+    uf = _UF()
+    tracks = nc.tracks
+    via_discs = [Point(v.x, v.y).buffer(max(v.d, 1e-4) / 2, 12) for v in nc.vias]
+    pad_geo: List[Tuple[int, str, BaseGeometry]] = [
+        (i, L, g) for i, p in enumerate(nc.pads) for L, g in p.geoms.items() if g is not None
+    ]
+    zone_geo: List[Tuple[str, BaseGeometry]] = [
+        (L, g) for L, polys in nc.zones.items() for g in polys if g is not None
+    ]
+    # attachments along each track: (parameter 0..1, node key)
+    attach: Dict[int, List[Tuple[float, Any]]] = {
+        i: [(0.0, ("e", i, 0)), (1.0, ("e", i, 1))] for i in range(len(tracks))
+    }
+
+    def proj(p: Tuple[float, float], t: TrackInfo) -> Tuple[float, float]:
+        ax, ay = t.a
+        dx, dy = t.b[0] - ax, t.b[1] - ay
+        l2 = dx * dx + dy * dy
+        u = 0.0 if l2 == 0 else max(0.0, min(1.0, ((p[0] - ax) * dx + (p[1] - ay) * dy) / l2))
+        return u, math.hypot(ax + u * dx - p[0], ay + u * dy - p[1])
+
+    # track ends: junctions, vias, pads, zones, T onto another track
+    cell = max(tol, 1e-4) * 2
+    buckets: Dict[Tuple[str, int, int], List[Tuple[int, int]]] = defaultdict(list)
+    for i, t in enumerate(tracks):
+        for k, p in ((0, t.a), (1, t.b)):
+            buckets[(t.layer, int(p[0] // cell), int(p[1] // cell))].append((i, k))
+    for i, t in enumerate(tracks):
+        for k, p in ((0, t.a), (1, t.b)):
+            key = ("e", i, k)
+            gx, gy = int(p[0] // cell), int(p[1] // cell)
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for j, kk in buckets.get((t.layer, gx + dx, gy + dy), ()):
+                        q = tracks[j].a if kk == 0 else tracks[j].b
+                        if (j, kk) != (i, k) and math.dist(p, q) <= tol:
+                            uf.union(key, ("e", j, kk))
+            pt = Point(p)
+            for vi, v in enumerate(nc.vias):
+                if t.layer in v.layers and via_discs[vi].covers(pt):
+                    uf.union(key, ("v", vi))
+            for pi, L, g in pad_geo:
+                if L == t.layer and g.covers(pt):
+                    uf.union(key, ("p", pi))
+            for zi, (L, g) in enumerate(zone_geo):
+                if L == t.layer and g.covers(pt):
+                    uf.union(key, ("z", zi))
+            for j, o in enumerate(tracks):
+                if j == i or o.layer != t.layer:
+                    continue
+                u, d = proj(p, o)
+                if d <= o.width / 2 + tol and min(math.dist(p, o.a), math.dist(p, o.b)) > max(
+                    tol, o.width / 2
+                ):
+                    attach[j].append((u, key))
+    # vias and pads a track passes over without ending in them
+    for j, o in enumerate(tracks):
+        line = LineString([o.a, o.b]) if math.dist(o.a, o.b) > 1e-9 else Point(o.a)
+        for vi, v in enumerate(nc.vias):
+            if o.layer in v.layers:
+                u, d = proj((v.x, v.y), o)
+                if d <= o.width / 2 + v.d / 2 and 0.0 < u < 1.0:
+                    attach[j].append((u, ("v", vi)))
+        for pi, L, g in pad_geo:
+            if L == o.layer and line.intersects(g):
+                c = nc.pads[pi].center
+                u, _d = proj(c, o)
+                if 0.0 < u < 1.0:
+                    attach[j].append((u, ("p", pi)))
+    # contacts without a track: via in a pad, via / pad in a zone fill, layers of a pad
+    for vi, v in enumerate(nc.vias):
+        for pi, L, g in pad_geo:
+            if L in v.layers and via_discs[vi].intersects(g):
+                uf.union(("v", vi), ("p", pi))
+        for zi, (L, g) in enumerate(zone_geo):
+            if L in v.layers and g.covers(Point(v.x, v.y)):
+                uf.union(("v", vi), ("z", zi))
+    for pi, L, g in pad_geo:
+        for zi, (ZL, zg) in enumerate(zone_geo):
+            if ZL == L and zg.intersects(g):
+                uf.union(("p", pi), ("z", zi))
+    # edges
+    edges: List[Tuple[Any, Any, int]] = []
+    for i, lst in attach.items():
+        nodes_on = [uf.find(k) for _u, k in sorted(lst, key=lambda e: e[0])]
+        for a, b in zip(nodes_on, nodes_on[1:]):
+            if a != b:
+                edges.append((a, b, i))
+    out_tracks: Set[int] = set()
+    out_vias: Set[int] = set()
+    missing: List[str] = []
+    found = False
+    pad_index = {id(p): i for i, p in enumerate(nc.pads)}
+    for spec in specs:
+        frm, to = spec.get("from") or [], spec.get("to") or []
+        src, miss_a = resolve_pads(nc, [frm] if isinstance(frm, str) else frm)
+        dst, miss_b = resolve_pads(nc, [to] if isinstance(to, str) else to)
+        missing += miss_a + miss_b
+        if not src or not dst:
+            continue
+        src_n = {uf.find(("p", pad_index[id(p)])) for p in src}
+        dst_n = {uf.find(("p", pad_index[id(p)])) for p in dst}
+        terminals = src_n | dst_n
+        alive_e = set(range(len(edges)))
+        inc: Dict[Any, Set[int]] = defaultdict(set)
+        for ei, (a, b, _t) in enumerate(edges):
+            inc[a].add(ei)
+            inc[b].add(ei)
+        todo = deque(n for n in inc if len(inc[n]) <= 1 and n not in terminals)
+        while todo:
+            n = todo.popleft()
+            for ei in list(inc[n]):
+                if ei not in alive_e:
+                    continue
+                alive_e.discard(ei)
+                a, b, _t = edges[ei]
+                m = b if a == n else a
+                inc[m].discard(ei)
+                if len(inc[m]) <= 1 and m not in terminals:
+                    todo.append(m)
+            inc[n] = set()
+        adj: Dict[Any, List[int]] = defaultdict(list)
+        for ei in alive_e:
+            a, b, _t = edges[ei]
+            adj[a].append(ei)
+            adj[b].append(ei)
+        seen: Set[Any] = set()
+        for s in src_n:
+            if s in seen:
+                continue
+            comp_n = {s}
+            comp_e: Set[int] = set()
+            stack = [s]
+            while stack:
+                u = stack.pop()
+                for ei in adj[u]:
+                    comp_e.add(ei)
+                    a, b, _t = edges[ei]
+                    w = b if a == u else a
+                    if w not in comp_n:
+                        comp_n.add(w)
+                        stack.append(w)
+            seen |= comp_n
+            if comp_n & dst_n:
+                found = True
+                out_tracks |= {edges[ei][2] for ei in comp_e}
+                out_vias |= {vi for vi in range(len(nc.vias)) if uf.find(("v", vi)) in comp_n}
+    return {"tracks": out_tracks, "vias": out_vias, "found": found, "missing": sorted(set(missing))}
 
 
 def rect_polygon(x0: float, y0: float, x1: float, y1: float) -> Polygon:

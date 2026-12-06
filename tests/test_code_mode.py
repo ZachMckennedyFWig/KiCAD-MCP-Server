@@ -282,7 +282,7 @@ def test_search_no_match(cm):
 def test_real_catalog_default_replies_are_small():
     catalog = Catalog(lambda: list(code_mode._load_schemas()))
     assert len(catalog.search_text("route net")) < 2200
-    assert len(catalog.overview()) < 2600
+    assert len(catalog.overview()) < 2700  # grows a digit per category that reaches 10 tools
 
 
 # --------------------------------------------------------------------------- #

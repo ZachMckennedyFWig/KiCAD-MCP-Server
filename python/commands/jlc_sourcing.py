@@ -35,7 +35,7 @@ import os
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger("kicad_interface")
 
@@ -157,6 +157,13 @@ PARAM_CLASSES: List[Dict[str, Any]] = [
     },
     {"name": "led", "match": r"\bled\b", "same": ["Illumination Color"]},
     {
+        # Wishlist #22: a memory swap keeps the interface; a bigger size is a drop-in.
+        "name": "memory",
+        "match": r"nor flash|nand flash|eeprom|sram|dram|fram|\bmemory\b",
+        "same": ["Interface"],
+        "ge": ["Memory Size"],
+    },
+    {
         "name": "crystal",
         "match": r"crystal",
         "key": ["Frequency"],
@@ -259,6 +266,23 @@ def compare_parametric(
 # --------------------------------------------------------------------------- #
 # Catalog access
 # --------------------------------------------------------------------------- #
+
+
+#: A catalog's stock figures older than this are not a stock verdict (MCP_ISSUES #136).
+STOCK_STALE_DAYS = 3
+
+
+def date_info(stamp: float, source: Optional[str]) -> Dict[str, Any]:
+    """``{dataDate, ageDays, dateSource?}`` of a POSIX time (local date)."""
+    import time as _time
+
+    out: Dict[str, Any] = {
+        "dataDate": _time.strftime("%Y-%m-%d", _time.localtime(stamp)),
+        "ageDays": max(0, int((_time.time() - stamp) // 86400)),
+    }
+    if source:
+        out["dateSource"] = source
+    return out
 
 
 def _data_dir() -> Path:
@@ -383,7 +407,138 @@ class PartsDB:
         return 1 if row else 0
 
     def describe(self) -> Dict[str, Any]:
-        return {"path": str(self.path), "kind": self.kind, "hasAttributes": self.c_attrs != "NULL"}
+        out: Dict[str, Any] = {
+            "path": str(self.path),
+            "kind": self.kind,
+            "hasAttributes": self.c_attrs != "NULL",
+        }
+        date = self.data_date()
+        if date:
+            out.update(date)
+        return out
+
+    def data_date(self) -> Dict[str, Any]:
+        """When the catalog's stock figures were fetched (MCP_ISSUES #136).
+
+        ``{"dataDate": "YYYY-MM-DD", "ageDays": n, "dateSource": ...}``, or {} when the
+        catalog carries no date. The jlcparts cache stores a fetch time per part
+        (``fetched_at``, the newest is the catalog's date); the server's own
+        ``jlcpcb_parts.db`` only its conversion time (``last_updated``), which is no
+        younger than the data it holds; otherwise the file's modification time.
+        """
+        cached: Optional[Dict[str, Any]] = getattr(self, "_date", None)
+        if cached is not None:
+            return cached
+        stamp, source = None, None
+        for col, src in (("fetched_at", "fetched_at"), ("last_updated", "last_updated")):
+            if col in self.cols:
+                try:
+                    row = self.conn.execute(f"SELECT MAX({col}) FROM [{self.relation}]").fetchone()
+                except sqlite3.Error:
+                    row = None
+                if row and row[0]:
+                    stamp, source = float(row[0]), src
+                    break
+        if stamp is None:
+            try:
+                stamp, source = self.path.stat().st_mtime, "file modified"
+            except OSError:
+                stamp = None
+        self._date = date_info(stamp, source) if stamp else {}
+        return self._date
+
+    def part_date(self, lcsc: str) -> Optional[str]:
+        """The fetch date of one part's row (jlcparts cache), else None."""
+        if "fetched_at" not in self.cols:
+            return None
+        try:
+            row = self.conn.execute(
+                f"SELECT fetched_at FROM [{self.relation}] WHERE lcsc = ?", (self._key(lcsc),)
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        return date_info(float(row[0]), "")["dataDate"] if row and row[0] else None
+
+    def search(
+        self,
+        text: Optional[str] = None,
+        category: Optional[str] = None,
+        package: Optional[str] = None,
+        library: Optional[str] = None,
+        manufacturer: Optional[str] = None,
+        in_stock: bool = True,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Free-text search (the ``search_jlcpcb_parts`` fallback, MCP_ISSUES #130).
+
+        An LCSC number (``C114409`` / ``114409``) is looked up directly: the jlcparts cache
+        keys parts by an integer, so a text match on ``C114409`` finds nothing. Other
+        words must all appear in the MPN, description, package or manufacturer
+        (``LIKE``; the cache's FTS index is used when it is populated). ``library``:
+        ``Basic`` / ``Extended`` / ``Preferred`` (case-insensitive) or None.
+        """
+        limit = max(1, min(int(limit or 20), 500))
+        words = [w for w in (text or "").split() if w]
+        if len(words) == 1 and re.fullmatch(r"[Cc]?\d+", words[0]):
+            part = self.get(words[0])
+            return [part] if part and (part["stock"] > 0 or not in_stock) else []
+        where = [f"({self.present_sql})"]
+        args: List[Any] = []
+        ids = self._fts_ids(words, limit * 20) if words else None
+        if ids is not None:
+            if not ids:
+                return []
+            where.append(f"(rowid IN ({','.join('?' * len(ids))}))")
+            args += ids
+        else:
+            for w in words:
+                where.append(
+                    f"({self.c_mfr} LIKE ? OR description LIKE ? OR package LIKE ? "
+                    f"OR {self.c_manufacturer} LIKE ?)"
+                )
+                args += [f"%{w}%"] * 4
+        if category:
+            where.append("(category LIKE ? OR subcategory LIKE ?)")
+            args += [f"%{category}%"] * 2
+        if package:
+            where.append("(package LIKE ?)")
+            args.append(f"%{package}%")
+        if manufacturer:
+            where.append(f"({self.c_manufacturer} LIKE ?)")
+            args.append(f"%{manufacturer}%")
+        lib = (library or "").strip().lower()
+        if lib == "basic":
+            where.append(f"({self.basic_sql})")
+        elif lib == "preferred":
+            where.append(f"({self.pref_sql}) AND NOT ({self.basic_sql})")
+        elif lib == "extended":
+            where.append(f"NOT ({self.basic_sql}) AND NOT ({self.pref_sql})")
+        if in_stock:
+            where.append("(stock > 0)")
+        sql = f"{self._select()} WHERE {' AND '.join(where)} ORDER BY stock DESC LIMIT ?"
+        args.append(limit)
+        return [self._row(r) for r in self.conn.execute(sql, args)]
+
+    def _fts_ids(self, words: List[str], cap: int) -> Optional[List[int]]:
+        """Row ids from the cache's FTS index, or None when there is no usable index."""
+        fts = f"{self.relation}_fts"
+        try:
+            names = {
+                r[0]
+                for r in self.conn.execute("SELECT name FROM sqlite_master WHERE name = ?", (fts,))
+            }
+            if fts not in names:
+                return None
+            from commands.jlcpcb_parts import _build_fts_match_query
+
+            rows = self.conn.execute(
+                f"SELECT rowid FROM [{fts}] WHERE [{fts}] MATCH ? LIMIT ?",
+                (_build_fts_match_query(" ".join(words)), int(cap)),
+            ).fetchall()
+        except sqlite3.Error:
+            return None
+        # An unpopulated index answers nothing for everything: fall back to LIKE.
+        return [r[0] for r in rows] if rows else None
 
     # -- queries ----------------------------------------------------------- #
 
@@ -582,6 +737,144 @@ def suggest_from_pool(
             found.append((cand, notes))
     found.sort(key=lambda cn: _rank(cn[0], qty))
     return [_compact(c, qty, n) for c, n in found[:limit]]
+
+
+def swap_review(
+    ref: Dict[str, Any],
+    pool: List[Dict[str, Any]],
+    qty: int,
+    fee: float,
+    limit: int,
+    live: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Priced fee-free swaps for an extended BOM line, or why there is none (wishlist #22).
+
+    Candidates: Basic/Preferred parts of the same subcategory and package that pass the
+    parametric class (value; dielectric, tolerance, voltage; memory interface/size). Each is
+    priced: ``deltaTotal`` = (its unit price - the line's) x ``qty`` (qty per board x boards),
+    ``netSaving`` = fee - deltaTotal; a swap is worth it when that is positive. *live*
+    (``{LCSC: live part}``) overrides the catalog's library type, stock and prices of the
+    candidates (JLC promotes and demotes Basic parts). Returns ``{alternatives, swap?,
+    noSwapReason?}``.
+    """
+    cls = param_class(ref["subcategory"])
+    live = live or {}
+    if cls is None:
+        return {
+            "alternatives": [],
+            "noSwapReason": "no parametric class for this subcategory (an IC or connector): "
+            "no automatic drop-in, check jlc_find_alternative by hand",
+        }
+    ref_price = unit_price(ref["prices"], qty)
+    same_pkg = [
+        c
+        for c in pool
+        if c["lcsc"] != ref["lcsc"]
+        and c["subcategory"] == ref["subcategory"]
+        and c["package"] == ref["package"]
+    ]
+    if not same_pkg:
+        return {
+            "alternatives": [],
+            "noSwapReason": f"no Basic/Preferred part in package {ref['package'] or '?'}",
+        }
+    accepted, rejected = [], []
+    for cand in same_pkg:
+        lv = live.get(cand["lcsc"])
+        if lv:
+            cand = dict(cand, libraryType=lv["libraryType"], stock=lv["stock"])
+            if lv.get("prices"):
+                cand["prices"] = lv["prices"]
+        ok, notes = compare_parametric(ref, cand, cls)
+        if not ok:
+            rejected.append((cand, notes[0] if notes else "parameters differ"))
+            continue
+        if cand["libraryType"] not in _FEE_FREE:
+            rejected.append((cand, "no longer Basic/Preferred at JLC (live)"))
+            continue
+        if cand["stock"] < qty:
+            rejected.append((cand, f"stock {cand['stock']} < {qty}"))
+            continue
+        accepted.append((cand, notes))
+    priced = []
+    for cand, notes in accepted:
+        item = _compact(cand, qty, notes)
+        if cand["lcsc"] in live:
+            item["stockSource"] = "live"
+        price = item["unitPrice"]
+        if price is not None and ref_price is not None:
+            delta = (price - ref_price) * qty
+            item["deltaUnit"] = round(price - ref_price, 4)
+            item["deltaTotal"] = round(delta, 2)
+            item["netSaving"] = round(fee - delta, 2)
+        priced.append(item)
+    priced.sort(
+        key=lambda a: (
+            -(float(a["netSaving"]) if a.get("netSaving") is not None else -math.inf),
+            _rank_lib(a["libraryType"]),
+        )
+    )
+    out: Dict[str, Any] = {"alternatives": priced[:limit]}
+    best = next((a for a in priced if (a.get("netSaving") or 0) > 0), None)
+    if best:
+        out["swap"] = {
+            k: best.get(k) for k in ("lcsc", "libraryType", "mfr", "deltaTotal", "netSaving")
+        }
+    elif priced:
+        a = priced[0]
+        if a.get("deltaTotal") is not None:
+            out["noSwapReason"] = (
+                f"cheapest fee-free swap {a['lcsc']} costs ${a['deltaTotal']:.2f} more for {qty} "
+                f"part(s), more than the ${fee:.2f} fee"
+            )
+        else:
+            out["noSwapReason"] = f"fee-free swap {a['lcsc']} has no price to compare"
+    else:
+        cand, why = rejected[0]
+        lib = "Basic" if cand["libraryType"] == "basic" else "Preferred"
+        out["noSwapReason"] = f"{lib} {cand['lcsc']} in this package: {why}"
+        if len(rejected) > 1:
+            out["noSwapReason"] += f" (and {len(rejected) - 1} more rejected)"
+    return out
+
+
+def _rank_lib(lib: str) -> int:
+    return {"basic": 0, "preferred": 1}.get(lib, 2)
+
+
+#: Extended lines that are usually cheaper to hand-solder than to pay the fee for.
+_HAND_SOLDER_SUB = re.compile(
+    r"connector|header|socket|jack|switch|button|encoder|potentiometer|buzzer|speaker|"
+    r"terminal|battery|holder|USB|FFC|FPC|keys?\b",
+    re.I,
+)
+
+
+def hand_solder_candidate(
+    line: Dict[str, Any], part: Dict[str, Any], fee: float
+) -> Optional[Dict[str, Any]]:
+    """An extended line worth hand-soldering instead of paying the loading fee (wishlist
+    #22): through-hole, or a large part class (connector, jack, switch, key, encoder,
+    battery holder), few per board."""
+    if part.get("libraryType") != "extended" or line.get("qtyPerBoard", 0) > 4:
+        return None
+    text = " ".join(
+        [part.get("subcategory", ""), part.get("category", ""), line.get("footprint", "")]
+    )
+    why = None
+    if part.get("assembly") == "THT" or re.search(r"THT|_THT|PinHeader|TerminalBlock", text):
+        why = "through-hole"
+    elif _HAND_SOLDER_SUB.search(text):
+        why = "large part (" + (part.get("subcategory") or "connector/switch") + ")"
+    if not why:
+        return None
+    return {
+        "lcsc": line["lcsc"],
+        "refs": line.get("refs", [])[:8],
+        "reason": why,
+        "saves": round(fee, 2),
+        "note": f"saves ${fee:.2f} if hand-soldered (fab_package options.handSolder)",
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -885,20 +1178,42 @@ def build_report(
     n_alternatives: int,
     db: PartsDB,
     detail: str = "summary",
+    live_fn: Optional[Callable[[List[str]], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Annotate BOM lines with catalog data and compute totals."""
+    """Annotate BOM lines with catalog (or live) data and compute totals.
+
+    *live_fn* (``jlc_live.live_parts``-like: LCSC list -> ``{parts, notListed, errors,
+    fetchedAt}``) makes the stock, library type and prices of every line, and of every
+    fee-free swap candidate, come from JLC live (MCP_ISSUES #136); a line it could not check
+    keeps the catalog figures and says so (``stockSource``/``stockDate``).
+    Extended lines get priced swaps or a ``noSwapReason`` (wishlist #22), and through-hole or
+    large extended parts are listed in ``handSolderCandidates``.
+    """
     from commands.jlc_assembly_class import classify
 
     pool = db.query(library="nofee", min_stock=1) if n_alternatives > 0 else []
+    catalog = db.describe()
+    cat_date = catalog.get("dataDate")
+    live: Dict[str, Any] = {}
+    live_res: Optional[Dict[str, Any]] = None
+    if live_fn is not None:
+        live_res = live_fn(list(lines))
+        live = dict(live_res.get("parts") or {})
+    not_listed = set((live_res or {}).get("notListed") or [])
     out_lines = []
     fee_total = 0.0
     parts_cost = 0.0
     priced_all = True
     extended_lines = stock_short = not_found = with_alt = standard_only = 0
     savings = 0.0
+    net_saving = 0.0
+    hand_candidates: List[Dict[str, Any]] = []
+    reviews: Dict[str, Tuple[Dict[str, Any], int, float]] = {}
+    live_checked = 0
     for lcsc, line in lines.items():
         qty_total = line["qtyPerBoard"] * boards
         part = db.get(lcsc)
+        lv = live.get(lcsc)
         entry: Dict[str, Any] = {
             "lcsc": lcsc,
             "refs": line["refs"],
@@ -912,11 +1227,30 @@ def build_report(
                 "values": line.get("values") or [],
                 "footprints": line.get("footprints") or [],
             }
-        if part is None:
+        if part is None and lv is not None:
+            # Not in the (old) catalog but listed live: use the live figures.
+            part = {
+                "lcsc": lcsc,
+                "mfr": lv.get("mfr", ""),
+                "package": lv.get("package", ""),
+                "subcategory": "",
+                "category": "",
+                "description": lv.get("description", ""),
+                "attributes": {},
+                "assembly": None,
+                "libraryType": lv["libraryType"],
+                "stock": lv["stock"],
+                "prices": lv.get("prices") or [],
+            }
+        if part is None or lcsc in not_listed:
             not_found += 1
             priced_all = False
             status = ["not_found"]
-            notes = ["not in the parts database (discontinued, or the catalog is stale)"]
+            notes = (
+                ["JLC's live parts search does not list it (discontinued or a wrong number)"]
+                if lcsc in not_listed
+                else ["not in the parts database (discontinued, or the catalog is stale)"]
+            )
             econ = classify(None, line.get("footprint", ""))
             if econ:
                 standard_only += 1
@@ -924,8 +1258,19 @@ def build_report(
                 entry["assemblyClass"] = econ
                 notes.append(f"{econ['reason']}; {econ['suggest']}")
             entry.update(libraryType=None, fee=None, status=",".join(status), notes=notes)
+            if lcsc in not_listed:
+                entry["stockSource"] = "live"
+                live_checked += 1
             out_lines.append(entry)
             continue
+        if lv is not None:
+            live_checked += 1
+            part = dict(part, libraryType=lv["libraryType"], stock=lv["stock"])
+            if lv.get("prices"):
+                part["prices"] = lv["prices"]
+            entry.update(stockSource="live", stockDate=lv.get("checkedAt"))
+        else:
+            entry.update(stockSource="catalog", stockDate=db.part_date(lcsc) or cat_date)
         lib = part["libraryType"]
         line_fee = fee if lib == "extended" else 0.0
         price = unit_price(part["prices"], qty_total)
@@ -963,23 +1308,50 @@ def build_report(
             standard_only += 1
             issues.append("standard_only")
             entry["assemblyClass"] = econ
-        if lib == "extended" and n_alternatives > 0:
-            alts = suggest_from_pool(part, pool, qty_total, n_alternatives)
-            if alts:
-                with_alt += 1
-                savings += line_fee
-            entry["alternatives"] = alts
+        if (lib == "extended" or not stock_ok) and n_alternatives > 0:
+            reviews[lcsc] = (part, qty_total, line_fee)
             if param_class(part["subcategory"]) is None:
                 entry["notes"] = [
                     "no parametric class for this subcategory, so no drop-in is suggested; "
                     "jlc_find_alternative lists same-package candidates to check by hand"
                 ]
-        elif not stock_ok and n_alternatives > 0:
-            entry["alternatives"] = suggest_from_pool(part, pool, qty_total, n_alternatives)
+        if lib == "extended":
+            cand = hand_solder_candidate(dict(line, lcsc=lcsc), part, fee)
+            if cand:
+                hand_candidates.append(cand)
         if econ:
             entry.setdefault("notes", []).append(f"{econ['reason']}; {econ['suggest']}")
         entry["status"] = ",".join(issues) if issues else "ok"
         out_lines.append(entry)
+
+    # Fee-free swaps, priced; their candidates checked live too when live_fn is given.
+    live_cands: Dict[str, Any] = {}
+    if reviews and live_fn is not None:
+        first = {
+            k: swap_review(p, pool, q, max(f, 0.0), n_alternatives + 2)
+            for k, (p, q, f) in reviews.items()
+        }
+        wanted = sorted({a["lcsc"] for r in first.values() for a in r["alternatives"]})
+        if wanted:
+            res = live_fn(wanted)
+            live_cands = dict(res.get("parts") or {})
+            for gone in res.get("notListed") or []:
+                live_cands[gone] = {"libraryType": "gone", "stock": 0, "prices": []}
+    by_lcsc = {e["lcsc"]: e for e in out_lines}
+    for lcsc, (part, qty_total, line_fee) in reviews.items():
+        entry = by_lcsc[lcsc]
+        rev = swap_review(part, pool, qty_total, line_fee, n_alternatives, live_cands)
+        entry["alternatives"] = rev["alternatives"]
+        if part["libraryType"] != "extended":
+            continue  # a stock-short fee-free line: alternatives only
+        if rev["alternatives"]:
+            with_alt += 1
+        if rev.get("swap"):
+            entry["swap"] = rev["swap"]
+            savings += line_fee
+            net_saving += rev["swap"]["netSaving"] or 0.0
+        elif rev.get("noSwapReason"):
+            entry["noSwapReason"] = rev["noSwapReason"]
 
     totals = {
         "lines": len(lines),
@@ -996,20 +1368,72 @@ def build_report(
         "notFound": not_found,
         "extendedWithFeeFreeAlternative": with_alt,
         "potentialFeeSaving": round(savings, 2),
+        "netSavingWithSwaps": round(net_saving, 2),
         "standardOnlyLines": standard_only,
+        "handSolderCandidates": len(hand_candidates),
     }
     conflicts = lcsc_conflicts(lines)
     totals["lcscConflicts"] = len(conflicts)
+    stock = stock_summary(catalog, live_res, live_checked, len(lines), stock_short)
     if detail == "summary":
         shown = [l for l in out_lines if l.get("status") != "ok"]
     else:
         shown = out_lines
     return {
         "totals": totals,
+        "stock": stock,
         "lines": shown,
         "linesShown": len(shown),
         "lcscConflicts": conflicts,
+        "handSolderCandidates": hand_candidates,
     }
+
+
+def stock_summary(
+    catalog: Dict[str, Any],
+    live_res: Optional[Dict[str, Any]],
+    live_checked: int,
+    lines: int,
+    short: int,
+) -> Dict[str, Any]:
+    """Where the stock figures came from, their date, and a verdict that says so (#136).
+
+    A "0 short" from a catalog older than ``STOCK_STALE_DAYS`` is labelled as not a stock
+    check (``stale: true``)."""
+    out: Dict[str, Any] = {
+        "catalogDate": catalog.get("dataDate"),
+        "catalogAgeDays": catalog.get("ageDays"),
+    }
+    if live_res is not None:
+        out.update(
+            source="live" if live_checked >= lines else ("mixed" if live_checked else "catalog"),
+            liveCheckedAt=live_res.get("fetchedAt"),
+            liveChecked=live_checked,
+            liveErrors=len(live_res.get("errors") or {}),
+        )
+        if live_res.get("offline"):
+            out["offline"] = live_res["offline"]
+    else:
+        out["source"] = "catalog"
+    age = catalog.get("ageDays")
+    unchecked = out["source"] != "live"
+    out["stale"] = bool(unchecked and (age is None or age > STOCK_STALE_DAYS))
+    when = (
+        f"JLC live {out.get('liveCheckedAt')}"
+        if out["source"] == "live"
+        else f"catalog of {catalog.get('dataDate') or 'unknown date'}"
+        + (f", {age} days old" if age is not None else "")
+    )
+    if out["source"] == "mixed":
+        when = f"JLC live for {live_checked}/{lines} lines, the rest from the " + when
+    verdict = f"{short} short ({when})"
+    if out["stale"]:
+        verdict += (
+            "; NOT a current stock check: the catalog is older than "
+            f"{STOCK_STALE_DAYS} days, run with liveStock:true"
+        )
+    out["verdict"] = verdict
+    return out
 
 
 # Order of the lines shown first in the summary view: the worst problem first.
@@ -1035,7 +1459,11 @@ def compact_report_line(line: Dict[str, Any], max_refs: int = 6) -> Dict[str, An
         out["refsCount"] = len(refs)
     if "alternatives" in line:
         out["alternatives"] = [
-            {k: a.get(k) for k in ("lcsc", "libraryType", "mfr", "stock", "unitPrice")}
+            {
+                k: a.get(k)
+                for k in ("lcsc", "libraryType", "mfr", "stock", "unitPrice", "netSaving")
+                if k in a
+            }
             for a in line.get("alternatives") or []
         ]
     return out
@@ -1048,6 +1476,15 @@ def status_counts(lines: Iterable[Dict[str, Any]]) -> Dict[str, int]:
         for tag in str(line.get("status") or "ok").split(","):
             counts[tag] = counts.get(tag, 0) + 1
     return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+
+
+def live_stock_fn(flag: Any) -> Optional[Callable[[List[str]], Dict[str, Any]]]:
+    """``jlc_live.live_parts`` when *flag* asks for live stock (``liveStock: true``)."""
+    if not flag:
+        return None
+    from commands.jlc_live import live_parts
+
+    return lambda lcscs: live_parts(lcscs)
 
 
 def jlc_bom_report(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -1094,7 +1531,9 @@ def jlc_bom_report(params: Dict[str, Any]) -> Dict[str, Any]:
     except (FileNotFoundError, sqlite3.Error, ValueError) as exc:
         return {"success": False, "message": str(exc)}
     with db:
-        report = build_report(lines, boards, fee, n_alt, db, detail)
+        report = build_report(
+            lines, boards, fee, n_alt, db, detail, live_fn=live_stock_fn(params.get("liveStock"))
+        )
         database = db.describe()
     t = report["totals"]
     message = (
@@ -1103,7 +1542,7 @@ def jlc_bom_report(params: Dict[str, Any]) -> Dict[str, Any]:
         f"extended -> loading fee ${t['loadingFee']:.2f}"
         + (f" (save up to ${t['potentialFeeSaving']:.2f})" if t["potentialFeeSaving"] else "")
         + f"; parts ~${t['partsCost']:.2f}"
-        + (f"; {t['stockShort']} short on stock" if t["stockShort"] else "")
+        + f"; stock: {report['stock']['verdict']}"
         + (f"; {t['notFound']} not in catalog" if t["notFound"] else "")
         + (f"; {len(missing)} without LCSC" if missing else "")
         + (f"; {t['standardOnlyLines']} Standard-PCBA-only" if t.get("standardOnlyLines") else "")
@@ -1114,6 +1553,10 @@ def jlc_bom_report(params: Dict[str, Any]) -> Dict[str, Any]:
         )
     )
     warnings: List[str] = []
+    if report["stock"].get("stale"):
+        warnings.append("Stock " + report["stock"]["verdict"])
+    if report["stock"].get("offline"):
+        warnings.append(report["stock"]["offline"] + ": stock from the catalog")
     if report["lcscConflicts"]:
         warnings.append(conflict_message(report["lcscConflicts"]))
     std_only = [l for l in report["lines"] if l.get("assemblyClass")]
@@ -1151,6 +1594,7 @@ def jlc_bom_report(params: Dict[str, Any]) -> Dict[str, Any]:
     out["missingLcsc"] = missing[:limit]
     out["missingLcscTruncated"] = len(missing) > limit
     out["lcscConflicts"] = report["lcscConflicts"][:limit]
+    out["handSolderCandidates"] = report["handSolderCandidates"][:limit]
     if out["linesTruncated"] or out["missingLcscTruncated"]:
         full = dict(out, lines=attention, missingLcsc=missing)
         if json_size(full) > 4_000:

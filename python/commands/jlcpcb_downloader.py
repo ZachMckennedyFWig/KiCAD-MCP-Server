@@ -151,6 +151,11 @@ def _relation_names(src: sqlite3.Connection) -> List[str]:
     ]
 
 
+def _quote_identifier(name: str) -> str:
+    """Quote a table or view name for SQLite, doubling any ``"`` inside it."""
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _ensure_components_view(src: sqlite3.Connection) -> None:
     """Create a denormalized ``v_components`` view for the yaqwsx full catalog.
 
@@ -202,7 +207,7 @@ def _pick_source_relation(src: sqlite3.Connection) -> str:
     best, best_count = None, -1
     for name in names:
         try:
-            count = src.execute(f"SELECT COUNT(*) FROM [{name}]").fetchone()[0]
+            count = src.execute(f"SELECT COUNT(*) FROM {_quote_identifier(name)}").fetchone()[0]
         except sqlite3.Error:
             continue
         if count > best_count:
@@ -279,7 +284,7 @@ def convert_source_sqlite(
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """
 
-            for row in src.execute(f"SELECT * FROM [{relation}]"):
+            for row in src.execute(f"SELECT * FROM {_quote_identifier(relation)}"):
                 rd = dict(row)
 
                 lcsc = rd.get("lcsc") or rd.get("LCSC_Part") or rd.get("lcsc_id")
@@ -385,6 +390,17 @@ def install_database(built: Path, target: Path) -> None:
         replace_with_retry(built, target)
         return
     except PermissionError as exc:
+        # Another server process holds the live file open (WinError 32): the file
+        # cannot be replaced, but SQLite can still write into it. Copy the parts in
+        # one transaction instead, so a failed swap never leaves the empty schema-only
+        # database behind (MCP_ISSUES #130).
+        try:
+            copy_into_live(built, target, COPY_TIMEOUT_S)
+            _unlink_quietly(built)
+            logger.info(f"{target} was in use; copied the new catalog into it instead")
+            return
+        except sqlite3.Error as copy_exc:
+            logger.warning(f"Copying the new catalog into {target} failed too: {copy_exc}")
         pending = Path(pending_db_path(str(target)))
         parked = built
         try:
@@ -398,6 +414,58 @@ def install_database(built: Path, target: Path) -> None:
             target=str(target),
             pending=str(parked),
         ) from exc
+
+
+#: How long the copy-into-live fallback waits for another process's open transaction.
+COPY_TIMEOUT_S = 30.0
+
+_COMPONENT_COLUMNS = (
+    "lcsc, category, subcategory, mfr_part, package, solder_joints, manufacturer, "
+    "library_type, description, datasheet, stock, price_json, last_updated"
+)
+
+
+def copy_into_live(built: Path, target: Path, timeout: float = 30.0) -> int:
+    """Replace the parts of the live database ``target`` with those of ``built`` through
+    SQLite (one transaction), for when the file itself cannot be swapped because another
+    process holds it open. Idle readers in other processes do not block this; a reader in
+    the middle of a query only delays it up to ``timeout`` seconds. Returns the part count.
+    Raises ``sqlite3.Error`` when the live file is busy or not a parts database; the live
+    data is then unchanged (the transaction rolls back).
+    """
+    con = sqlite3.connect(str(target), timeout=timeout, isolation_level=None)
+    try:
+        con.execute("ATTACH DATABASE ? AS src", (str(built),))
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS components (
+                lcsc TEXT PRIMARY KEY, category TEXT, subcategory TEXT, mfr_part TEXT,
+                package TEXT, solder_joints INTEGER, manufacturer TEXT, library_type TEXT,
+                description TEXT, datasheet TEXT, stock INTEGER, price_json TEXT,
+                last_updated INTEGER
+            )
+            """)
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            con.execute("DELETE FROM main.components")
+            con.execute(
+                f"INSERT INTO main.components ({_COMPONENT_COLUMNS}) "
+                f"SELECT {_COMPONENT_COLUMNS} FROM src.components"
+            )
+            con.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS main.components_fts USING fts5(
+                    lcsc, description, mfr_part, manufacturer, content=components
+                )
+                """)
+            con.execute("INSERT INTO main.components_fts(components_fts) VALUES('rebuild')")
+            count = con.execute("SELECT COUNT(*) FROM main.components").fetchone()[0]
+            con.execute("COMMIT")
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+        con.execute("DETACH DATABASE src")
+        return int(count)
+    finally:
+        con.close()
 
 
 def find_processes_holding(path: Path) -> List[Dict[str, Any]]:

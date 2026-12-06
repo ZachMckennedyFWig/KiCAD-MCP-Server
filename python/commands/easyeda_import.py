@@ -380,6 +380,8 @@ class Converter:
         self.holes: List[Tuple[float, float, float]] = []
         self.graphics: List[str] = []
         self.bbox_pts: List[Tuple[float, float]] = []
+        #: silk/fab points per layer: the body outline for a body-hugging courtyard
+        self.layer_pts: Dict[str, List[Tuple[float, float]]] = {}
         self.model: Optional[Dict[str, Any]] = None
         self.skipped: Dict[str, int] = {}
         self.duplicate_numbers: List[str] = []
@@ -545,6 +547,7 @@ class Converter:
     def _track_bbox(self, layer: str, pts: Sequence[Tuple[float, float]]) -> None:
         if layer in ("F.SilkS", "B.SilkS", "F.Fab", "B.Fab"):
             self.bbox_pts.extend(pts)
+            self.layer_pts.setdefault(layer, []).extend(pts)
 
     # TRACK~width~layer~net~points~id~locked
     def _do_track(self, f: Sequence[str]) -> None:
@@ -825,6 +828,7 @@ def render_footprint(
     model_path: Optional[str] = None,
     courtyard_margin: float = 0.25,
     seated_z: Optional[float] = None,
+    courtyard_poly: Optional[List[Tuple[float, float]]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """KiCad 8+ ``.kicad_mod`` text and a summary. *seated_z*: the model z offset measured
     from the STEP (``commands.model_alignment.seat_z``); without it EasyEDA's own z is
@@ -869,10 +873,17 @@ def render_footprint(
             f"\t(fp_rect (start {_fmt(min(bx))} {_fmt(min(by))}) (end {_fmt(max(bx))} "
             f'{_fmt(max(by))}) (stroke (width 0.1) (type solid)) (layer "F.Fab") (fill none))'
         )
-    lines.append(
-        f"\t(fp_rect (start {_fmt(x0)} {_fmt(y0)}) (end {_fmt(x1)} {_fmt(y1)}) "
-        '(stroke (width 0.05) (type solid)) (layer "F.CrtYd") (fill none))'
-    )
+    if courtyard_poly:
+        outline = " ".join(f"(xy {_fmt(x)} {_fmt(y)})" for x, y in courtyard_poly)
+        lines.append(
+            f"\t(fp_poly (pts {outline}) "
+            '(stroke (width 0.05) (type solid)) (layer "F.CrtYd") (fill none))'
+        )
+    else:
+        lines.append(
+            f"\t(fp_rect (start {_fmt(x0)} {_fmt(y0)}) (end {_fmt(x1)} {_fmt(y1)}) "
+            '(stroke (width 0.05) (type solid)) (layer "F.CrtYd") (fill none))'
+        )
     lines.extend(_pad_sexpr(p) for p in conv.pads)
     for x, y, d in conv.holes:
         lines.append(
@@ -906,6 +917,7 @@ def render_footprint(
         "slots": sum(1 for p in pads if p.get("drill") and p["drill"][0] == "oval"),
         "graphics": len(conv.graphics),
         "courtyardMm": [round(x1 - x0, 2), round(y1 - y0, 2)],
+        "courtyard": "body" if courtyard_poly else "rectangle",
         "attr": "smd" if smd_only else "through_hole",
     }
     if conv.duplicate_numbers:
@@ -1027,6 +1039,11 @@ def _import_many(
         res = _import_one(dict(params, lcsc=raw), fetch, getter)
         registration = registration or res.get("registration")
         item: Dict[str, Any] = {"lcsc": str(raw), "success": bool(res.get("success"))}
+        if res.get("written") is False:
+            item["written"] = False
+        for key in ("existing", "compareTo", "stockComparison"):
+            if res.get(key) and not res[key].get("same", True):
+                item[key] = res[key].get("message")
         for key in ("footprint", "path", "source", "message", "model", "modelError"):
             if res.get(key):
                 item[key] = res[key]
@@ -1042,7 +1059,8 @@ def _import_many(
         if res.get("model3d"):
             item["model3d"] = res["model3d"].get("reference")
         results.append(item)
-    ok = [r for r in results if r["success"]]
+    ok = [r for r in results if r["success"] and r.get("written") is not False]
+    not_written = [r["lcsc"] for r in results if r.get("written") is False]
     failed = [r for r in results if not r["success"]]
     models: Dict[str, int] = {}
     for r in ok:
@@ -1059,10 +1077,15 @@ def _import_many(
     if models.get("notRequested"):
         model_bits.append(f"{models['notRequested']} not requested")
     out: Dict[str, Any] = {
-        "success": bool(ok),
+        "success": bool(ok) or bool(not_written),
         "message": (
             f"Imported {len(ok)} of {len(results)} part(s)"
             + (f"; {len(failed)} failed (see results)" if failed else "")
+            + (
+                f"; {len(not_written)} not written (exist; compared): {', '.join(not_written[:6])}"
+                if not_written
+                else ""
+            )
             + (f"; 3D models: {', '.join(model_bits)}" if model_bits else "")
             + f" in {_now() - started:.0f} s"
         ),
@@ -1169,6 +1192,192 @@ def _seat_model(conv: Converter, model_file: Path) -> Dict[str, Any]:
     return dict(s, zFrom="step", easyedaOffsetZ=-oz if smd_only else 0.0)
 
 
+def _body_courtyard(
+    conv: Converter, margin: float
+) -> Tuple[Optional[List[Tuple[float, float]]], Dict[str, Any]]:
+    """Body-hugging courtyard (wishlist #21): the body outline (F.Fab, else F.SilkS), the pad
+    rows and the tabs, grown by ``margin``. ``(polygon or None, info)``."""
+    from commands.footprint_compare import body_courtyard, polygon_area
+
+    # The body: the smaller of the F.Fab and F.SilkS outlines (EasyEDA's fab layer often
+    # carries the 3D shell, larger than the body; the silk can carry pin marks).
+    body = None
+    body_from = "pads"
+    for layer in ("F.Fab", "F.SilkS"):
+        pts = conv.layer_pts.get(layer) or []
+        if not pts:
+            continue
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        box = [min(xs), min(ys), max(xs), max(ys)]
+        area = (box[2] - box[0]) * (box[3] - box[1])
+        if area < 0.5:
+            continue
+        if body is None or area < (body[2] - body[0]) * (body[3] - body[1]):
+            body, body_from = box, layer
+    poly = body_courtyard(body, conv.pads, conv.holes, margin=margin)
+    if poly is None:
+        return None, {"reason": "shapely missing or the pads do not join the body"}
+    xs, ys = [p[0] for p in poly], [p[1] for p in poly]
+    return poly, {
+        "areaMm2": round(polygon_area(poly), 2),
+        "sizeMm": [round(max(xs) - min(xs), 2), round(max(ys) - min(ys), 2)],
+        "vertices": len(poly),
+        "bodyFrom": body_from,
+    }
+
+
+#: EasyEDA package names -> KiCad stock footprint (chip and small-outline families).
+_CHIP_LIBS = {
+    "R": ("Resistor_SMD", "R_{size}_{metric}Metric"),
+    "C": ("Capacitor_SMD", "C_{size}_{metric}Metric"),
+    "L": ("Inductor_SMD", "L_{size}_{metric}Metric"),
+    "LED": ("LED_SMD", "LED_{size}_{metric}Metric"),
+    "F": ("Fuse", "Fuse_{size}_{metric}Metric"),
+}
+_CHIP_METRIC = {
+    "0201": "0603",
+    "0402": "1005",
+    "0603": "1608",
+    "0805": "2012",
+    "1206": "3216",
+    "1210": "3225",
+    "2010": "5025",
+    "2512": "6332",
+}
+_PACKAGE_MAP = {
+    "SOT-23": "Package_TO_SOT_SMD:SOT-23",
+    "SOT-23-3": "Package_TO_SOT_SMD:SOT-23",
+    "SOT-23-5": "Package_TO_SOT_SMD:SOT-23-5",
+    "SOT-23-6": "Package_TO_SOT_SMD:SOT-23-6",
+    "SOT-223": "Package_TO_SOT_SMD:SOT-223-3_TabPin2",
+    "SOT-323": "Package_TO_SOT_SMD:SOT-323_SC-70",
+    "SOT-363": "Package_TO_SOT_SMD:SOT-363_SC-70-6",
+    "SOD-123": "Diode_SMD:D_SOD-123",
+    "SOD-323": "Diode_SMD:D_SOD-323",
+    "SOD-523": "Diode_SMD:D_SOD-523",
+    "SMA": "Diode_SMD:D_SMA",
+    "SMB": "Diode_SMD:D_SMB",
+    "SOIC-8": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+    "SOIC-14": "Package_SO:SOIC-14_3.9x8.7mm_P1.27mm",
+    "SOIC-16": "Package_SO:SOIC-16_3.9x9.9mm_P1.27mm",
+    "TSSOP-8": "Package_SO:TSSOP-8_4.4x3mm_P0.65mm",
+    "TSSOP-14": "Package_SO:TSSOP-14_4.4x5mm_P0.65mm",
+    "TSSOP-16": "Package_SO:TSSOP-16_4.4x5mm_P0.65mm",
+    "TSSOP-20": "Package_SO:TSSOP-20_4.4x6.5mm_P0.65mm",
+    "MSOP-8": "Package_SO:MSOP-8_3x3mm_P0.65mm",
+    "MSOP-10": "Package_SO:MSOP-10_3x3mm_P0.5mm",
+}
+
+
+def stock_equivalents(
+    package: str, mpn: str, project_dir: Optional[Path], limit: int = 3
+) -> List[str]:
+    """KiCad stock footprints that are obviously the same part (MCP_ISSUES #135): the
+    package family (``R0603`` -> ``Resistor_SMD:R_0603_1608Metric``, ``SOIC-8_...``), then
+    footprints whose name contains at least five leading characters of the MPN."""
+    out: List[str] = []
+    pkg = (package or "").upper()
+    m = re.match(r"^(LED|R|C|L|F)(0201|0402|0603|0805|1206|1210|2010|2512)\b", pkg)
+    if m:
+        lib, pattern = _CHIP_LIBS[m.group(1)]
+        out.append(f"{lib}:" + pattern.format(size=m.group(2), metric=_CHIP_METRIC[m.group(2)]))
+    family = re.match(r"^([A-Z]+-\d+(?:-\d+)?)", pkg)
+    for key in ([family.group(1)] if family else []) + [pkg.split("_")[0]]:
+        if key in _PACKAGE_MAP and _PACKAGE_MAP[key] not in out:
+            out.append(_PACKAGE_MAP[key])
+    needle_full = re.sub(r"[^A-Z0-9]", "", (mpn or "").upper())
+    if len(needle_full) >= 5:
+        try:
+            from commands import easyeda_pads as ep
+
+            index = ep._footprint_index(project_dir)
+            for length in range(len(needle_full), 4, -1):
+                needle = needle_full[:length]
+                rx = ep._needle_regex(needle)
+                hits = [f"{n}:{nm}" for n, nm, _p, pat in index if ep._contains(pat, needle, rx)]
+                if hits:
+                    out += [h for h in hits if h not in out]
+                    break
+        except Exception as exc:  # library tables unreadable: no stock comparison
+            logger.debug(f"stock footprint search failed: {exc}")
+    return out[: max(limit, 1)]
+
+
+def _numbered_pads(geo: Dict[str, Any]) -> int:
+    return sum(1 for p in geo.get("pads") or [] if p.get("number"))
+
+
+def _compare_import(
+    text: str,
+    out_file: Path,
+    compare_only: bool,
+    result: Dict[str, Any],
+    lcsc: str,
+    params: Dict[str, Any],
+    project_dir: Optional[Path],
+) -> Dict[str, Any]:
+    """Pad-by-pad comparisons of the new import (wishlist #27, MCP_ISSUES #135):
+
+    * ``existing``: against the footprint already in the library (when not overwritten);
+    * ``compareTo``: against the footprint given (``Lib:Name`` or ``.kicad_mod``);
+    * ``stockComparison``: against an obvious KiCad stock equivalent with the same pad count
+      (``compareStock``, default true), the best fitting one.
+    """
+    from commands import footprint_compare as fc
+
+    new_geo = fc.geometry_from_text(text)
+    label_new = f"import {lcsc}"
+    try:
+        threshold = float(params.get("thresholdMm", fc.DEFAULT_THRESHOLD_MM))
+    except (TypeError, ValueError):
+        threshold = fc.DEFAULT_THRESHOLD_MM
+    out: Dict[str, Any] = {}
+
+    def brief(geo: Dict[str, Any], label: str) -> Dict[str, Any]:
+        cmp = fc.compare_geometry(geo, new_geo, threshold=threshold)
+        rep = fc.comparison_reply(cmp, label, label_new, 6)
+        return {
+            k: rep[k]
+            for k in ("message", "same", "alignment", "pads", "flaggedCount", "flagged", "layers")
+            if k in rep and rep[k] not in ({}, None)
+        }
+
+    if compare_only:
+        try:
+            out["existing"] = brief(
+                fc.geometry_from_text(out_file.read_text(encoding="utf-8")), str(out_file.name)
+            )
+        except (OSError, fc.FootprintSpecError, ValueError) as exc:
+            out["existing"] = {"message": f"existing footprint not readable: {exc}"}
+    target = params.get("compareTo")
+    if target:
+        try:
+            geo, label = fc.resolve_geometry(str(target), project_dir, None)
+            out["compareTo"] = brief(geo, label)
+        except (fc.FootprintSpecError, OSError, ValueError) as exc:
+            out["compareTo"] = {"message": f"compareTo {target}: {exc}"}
+    elif params.get("compareStock", True) is not False:
+        pkg = footprint_name(result, lcsc)
+        head = ((result.get("dataStr") or {}).get("head") or {}).get("c_para") or {}
+        mpn = str(head.get("Manufacturer Part") or result.get("title") or "")
+        best: Optional[Dict[str, Any]] = None
+        for lib_id in stock_equivalents(pkg, mpn, project_dir):
+            try:
+                geo, label = fc.resolve_geometry(lib_id, project_dir, None)
+            except (fc.FootprintSpecError, OSError, ValueError):
+                continue
+            if _numbered_pads(geo) != _numbered_pads(new_geo):
+                continue
+            rep = brief(geo, label)
+            key = (rep.get("flaggedCount", 0), (rep.get("pads") or {}).get("maxOffsetMm", 0))
+            if best is None or key < best["_key"]:
+                best = dict(rep, _key=key)
+        if best is not None:
+            best.pop("_key", None)
+            out["stockComparison"] = best
+    return out
+
+
 def _import_one(
     params: Dict[str, Any],
     fetch: Callable[..., Tuple[Dict[str, Any], str]],
@@ -1194,19 +1403,21 @@ def _import_one(
             }
         warnings += pad_info.get("warnings") or []
         out_file = pretty / f"{name}.kicad_mod"
-        if out_file.exists() and not params.get("overwrite", False):
-            return {
-                "success": False,
-                "message": f"{out_file} exists; pass overwrite=true to replace it",
-                "footprint": f"{nickname}:{name}",
-            }
+        # An existing footprint is not overwritten without overwrite=true; the new import is
+        # compared with it instead of failing (wishlist #27).
+        compare_only = out_file.exists() and not params.get("overwrite", False)
+        courtyard_mode = str(params.get("courtyard") or "keep").lower()
+        if courtyard_mode not in ("keep", "body"):
+            raise EasyEdaError("courtyard must be 'keep' or 'body'")
         model_ref = None
         model_info: Optional[Dict[str, Any]] = None
         seated_z: Optional[float] = None
         # 3D model status (MCP_ISSUES #52): written / none / failed / notRequested.
         model_status = "notRequested" if conv.model is not None else "none"
         model_error: Optional[str] = None
-        if params.get("model3d") and conv.model is not None:
+        if compare_only:
+            model_status = "notWritten"
+        elif params.get("model3d") and conv.model is not None:
             model_file: Optional[Path] = pretty.with_suffix(".3dshapes") / f"{name}.step"
             try:
                 download_step(conv.model["uuid"], model_file, getter, bool(params.get("refresh")))
@@ -1230,19 +1441,63 @@ def _import_one(
         elif params.get("model3d"):
             warnings.append("EasyEDA has no 3D model for this part: the footprint has none")
         title = str((result.get("title") or "")).replace('"', "'")
+        margin = float(params.get("courtyardMargin", 0.25) or 0.25)
+        body_poly, court_info = _body_courtyard(conv, margin)
+        if courtyard_mode == "body" and body_poly is None:
+            warnings.append(
+                f"courtyard 'body' not built ({court_info.get('reason')}): kept the rectangle"
+            )
         text, summary = render_footprint(
             conv,
             name,
             lcsc,
             title,
             model_ref,
-            float(params.get("courtyardMargin", 0.25) or 0.25),
+            margin,
             seated_z,
+            courtyard_poly=body_poly if courtyard_mode == "body" else None,
+        )
+        if body_poly is not None:
+            court_info["rectangleMm2"] = round(
+                summary["courtyardMm"][0] * summary["courtyardMm"][1], 2
+            )
+            summary["courtyardBody"] = court_info
+            if (
+                courtyard_mode == "keep"
+                and court_info["areaMm2"] < 0.8 * court_info["rectangleMm2"]
+            ):
+                warnings.append(
+                    f"the courtyard rectangle ({court_info['rectangleMm2']} mm2) is much larger "
+                    f"than the body + pads + tabs ({court_info['areaMm2']} mm2): pass "
+                    "courtyard='body' for a body-hugging courtyard"
+                )
+        comparisons = _compare_import(
+            text, out_file, compare_only, result, lcsc, params, project_dir
         )
     except EasyEdaError as exc:
         return {"success": False, "message": str(exc)}
     except (OSError, KeyError, TypeError, ValueError) as exc:
         return {"success": False, "message": f"import failed: {exc}"}
+
+    if compare_only:
+        existing = comparisons.get("existing") or {}
+        out_nw: Dict[str, Any] = {
+            "success": True,
+            "written": False,
+            "message": (
+                f"Not written: {nickname}:{name} exists (pass overwrite=true to replace it). "
+                + (existing.get("message") or "Compared the new import with it.")
+            ),
+            "footprint": f"{nickname}:{name}",
+            "path": str(out_file),
+            "source": source,
+            "summary": summary,
+            "attribution": ATTRIBUTION,
+        }
+        out_nw.update({k: v for k, v in comparisons.items() if v})
+        if warnings:
+            out_nw["warnings"] = warnings
+        return out_nw
 
     pretty.mkdir(parents=True, exist_ok=True)
     tmp = out_file.with_suffix(".kicad_mod.tmp")
@@ -1284,6 +1539,7 @@ def _import_one(
     renamed = report.get("mapping") or {}
     out: Dict[str, Any] = {
         "success": True,
+        "written": True,
         "message": (
             f"Wrote {nickname}:{name} ({summary['pads']} pads"
             + (f", {summary['polygonPads']} polygon" if summary["polygonPads"] else "")
@@ -1307,6 +1563,12 @@ def _import_one(
         out["model3d"] = model_info
     if registration:
         out["registration"] = registration
+    for key in ("compareTo", "stockComparison"):
+        if comparisons.get(key):
+            out[key] = comparisons[key]
+            line = comparisons[key].get("message")
+            if line and not comparisons[key].get("same"):
+                warnings.append(line)
     if warnings:
         out["warnings"] = warnings
     return out

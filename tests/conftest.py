@@ -42,6 +42,12 @@ _hide_console_windows()
 os.environ.setdefault("KICAD_BACKEND", "swig")
 # Tests never download the Freerouting JAR.
 os.environ.setdefault("KICAD_MCP_FREEROUTING_AUTO_UPDATE", "0")
+# Reply shapes Code Mode records (utils/reply_shapes.py) go to a throw-away file, not the
+# developer's ~/.kicad-mcp store.
+os.environ.setdefault(
+    "KICAD_MCP_REPLY_SHAPES",
+    os.path.join(__import__("tempfile").gettempdir(), f"kicad-mcp-test-shapes-{os.getpid()}.json"),
+)
 
 # ---------------------------------------------------------------------------
 # pcbnew stub — kicad_interface.py accesses pcbnew.__file__ and

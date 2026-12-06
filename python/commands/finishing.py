@@ -114,6 +114,18 @@ class FinishingCommands:
             self.interface._last_auto_save_status = status
         except Exception:
             pass
+        if status.get("deferred"):
+            # MCP_ISSUES #123: inside kicad_execute the save is deferred to the program's
+            # end, and a save:false program never writes it: nothing reached the file yet.
+            result["saved"] = False
+            result["saveDeferred"] = True
+            result["autoSave"] = {
+                "saved": False,
+                "deferred": True,
+                "note": "in memory; the kicad_execute program saves it at its end (not with "
+                "save:false)",
+            }
+            return result
         result["saved"] = bool(status.get("saved"))
         if not status.get("saved"):
             if status.get("warning"):
@@ -1067,6 +1079,7 @@ class FinishingCommands:
             return in_box(s.x, s.y, region) or in_box(e.x, e.y, region)
 
         removed: List[Any] = []  # detached with Remove(); re-added on rollback
+        removed_net: Dict[int, str] = {}  # id(item) -> net name, for the per-net rollback
         trimmed: List[Tuple[Any, bool, Any]] = []  # (track, start?, old point)
         actions: List[Dict[str, Any]] = []
         unresolved: List[Dict[str, Any]] = []
@@ -1089,22 +1102,39 @@ class FinishingCommands:
             return d
 
         def detach(item: Any) -> None:
+            removed_net[id(item)] = item.GetNetname()
             removed.append(detach_board_item(board, item))
 
         corner_kept: List[Dict[str, Any]] = []
         corner_kept_ids: set = set()
         copper_model: List[Any] = [None]
         stale: List[Dict[str, Any]] = []
-        stale_items: List[Any] = []
+        stale_items: List[Tuple[Any, str]] = []  # (item, reason)
+        chains: List[Dict[str, Any]] = []
         if stale_mode != "ignore":
+            # MCP_ISSUES #127: whole same-net chains whose only pad contact is another net's
+            # pad (no pad or zone of their own net): every item is stale, not only the
+            # fan-out-length ones.
+            chains = self._stale_chains(board, conn, in_scope)
+            chain_of = {u: k for k, ch in enumerate(chains) for u in ch["uuids"]}
+            listed = set()
             for item, info in self._stale_fanout(board, in_scope):
+                k = chain_of.get(info["uuid"])
+                if k is not None:
+                    info = dict(info, fanout=True, chain=k)
                 stale.append(describe(item, "staleFanout", **info))
+                listed.add(info["uuid"])
                 if stale_mode == "remove" and info["fanout"]:
-                    stale_items.append(item)
+                    stale_items.append((item, "staleFanout" if k is None else "staleChain"))
+            if stale_mode == "remove":
+                for ch in chains:
+                    for item in ch["items"]:
+                        if item.m_Uuid.AsString() not in listed:
+                            stale_items.append((item, "staleChain"))
 
         try:
-            for item in stale_items:
-                actions.append(describe(item, "removed", reason="staleFanout"))
+            for item, stale_why in stale_items:
+                actions.append(describe(item, "removed", reason=stale_why))
                 detach(item)
             for _ in range(max(max_iter, 1)):
                 changed = False
@@ -1218,13 +1248,43 @@ class FinishingCommands:
                 for n, c in groups_after.items()
                 if c > groups_before.get(n, c)
             }
-            rolled_back = bool(worse) or unconnected_after > unconnected_before
+            # MCP_ISSUES #106: roll back only the nets that got worse, keep the rest.
+            skipped: Dict[str, Dict[str, Any]] = {}
+            if worse:
+                self._undo_nets(board, set(worse), removed, removed_net, trimmed)
+                for n, ba in worse.items():
+                    skipped[n] = dict(ba, reason="pad groups split")
+                board.BuildConnectivity()
+                conn = board.GetConnectivity()
+                unconnected_after = int(conn.GetUnconnectedCount(False))
+            if unconnected_after > unconnected_before:
+                # A rise the pad groups do not show (an island cut off a zone, ...): undo the
+                # remaining touched nets one at a time until the count is back.
+                touched_nets = sorted(
+                    {removed_net.get(id(i), "") for i in removed}
+                    | {t.GetNetname() for t, _a, _o in trimmed}
+                )
+                for n in touched_nets:
+                    if unconnected_after <= unconnected_before:
+                        break
+                    self._undo_nets(board, {n}, removed, removed_net, trimmed)
+                    board.BuildConnectivity()
+                    now = int(board.GetConnectivity().GetUnconnectedCount(False))
+                    skipped[n] = {
+                        "reason": "board unconnected count rose",
+                        "unconnected": [unconnected_after, now],
+                    }
+                    unconnected_after = now
+            for n, info in skipped.items():
+                info["actions"] = sum(1 for a in actions if a["net"] == n)
+            actions = [a for a in actions if a["net"] not in skipped]
+            rolled_back = bool(skipped) and not actions
         except Exception:
             self._undo_cleanup(board, removed, trimmed)
             raise
 
         result: Dict[str, Any] = {
-            "success": not rolled_back,
+            "success": dry_run or not rolled_back,
             "dryRun": dry_run,
             "unit": "mm",
             "removedTracks": sum(
@@ -1245,17 +1305,32 @@ class FinishingCommands:
             "actions": actions[:limit],
             "actionsTruncated": len(actions) > limit,
         }
+        if skipped:
+            # nets whose changes were rolled back (kept as they were) because they carried
+            # connectivity; the other nets' changes stand
+            result["netsSkipped"] = dict(list(skipped.items())[:limit])
+            result["netsSkippedCount"] = len(skipped)
         if corner_kept:
             result["cornerViasKept"] = corner_kept[:limit]
         if not rolled_back:
             new_clr = self._clearance_new(board, trimmed, copper_model[0])
             result["clearanceNew"] = {"count": len(new_clr), "items": new_clr[:limit]}
         if stale_mode != "ignore":
+            stale_done = sum(1 for a in actions if a.get("reason") in ("staleFanout", "staleChain"))
             result["staleFanout"] = {
                 "count": len(stale),
-                "removed": len(stale_items) if not (dry_run or rolled_back) else 0,
+                "removed": stale_done if not (dry_run or rolled_back) else 0,
                 "items": stale[:limit],
             }
+            if dry_run and stale_mode == "remove":
+                result["staleFanout"]["wouldRemove"] = stale_done
+            if chains:
+                result["staleFanout"]["chains"] = {
+                    "count": len(chains),
+                    "items": [
+                        {k: v for k, v in ch.items() if k != "items"} for ch in chains[:limit]
+                    ],
+                }
             if stale:
                 result["staleFanout"]["note"] = (
                     "copper whose own pad is gone and that overlaps another net's pad (a "
@@ -1266,13 +1341,24 @@ class FinishingCommands:
                         else ". Pass staleFanout: 'remove' to delete the fan-out ones"
                     )
                 )
+        if skipped:
+            result["message"] = (
+                f"{len(skipped)} net(s) left as they were: changing them would have broken "
+                f"connectivity ({', '.join(sorted(skipped)[:5])}); "
+                + ("the other nets' changes " + ("would be made" if dry_run else "were made"))
+            )
         if rolled_back or dry_run:
             self._undo_cleanup(board, removed, trimmed)
             board.BuildConnectivity()
-            if rolled_back:
+            if dry_run:
+                result["message"] = (
+                    "dry run: nothing changed. " + str(result.get("message") or "")
+                ).strip()
+            elif rolled_back:
                 result["rolledBack"] = True
                 result["message"] = (
-                    "Cleanup would have broken connectivity; every change was rolled back"
+                    "Cleanup would have broken connectivity on every net it touched "
+                    f"({', '.join(sorted(skipped)[:5])}); nothing was changed"
                 )
             return result
         # Commit: hand detached items back to C++ and delete them properly
@@ -1395,6 +1481,102 @@ class FinishingCommands:
             board.Add(item)
         removed.clear()
         trimmed.clear()
+
+    @staticmethod
+    def _undo_nets(
+        board: Any,
+        nets: set,
+        removed: List[Any],
+        removed_net: Dict[int, str],
+        trimmed: List[Tuple[Any, bool, Any]],
+    ) -> None:
+        """Put back the changes of ``nets`` only (connectivity is per net, so the other nets'
+        changes stay valid); the undone entries leave ``removed`` / ``trimmed``."""
+        keep_t: List[Tuple[Any, bool, Any]] = []
+        for entry in reversed(trimmed):
+            t, at_start, old = entry
+            if t.GetNetname() in nets:
+                (t.SetStart if at_start else t.SetEnd)(old)
+            else:
+                keep_t.append(entry)
+        trimmed[:] = list(reversed(keep_t))
+        keep_r: List[Any] = []
+        for item in reversed(removed):
+            if removed_net.get(id(item), item.GetNetname()) in nets:
+                board.Add(item)
+            else:
+                keep_r.append(item)
+        removed[:] = list(reversed(keep_r))
+
+    def _stale_chains(
+        self, board: Any, conn: Any, in_scope: Callable[[Any], bool]
+    ) -> List[Dict[str, Any]]:
+        """MCP_ISSUES #127: connected same-net groups of tracks/vias with no pad and no zone
+        of their own net that touch another net's pad (re-netted parts leave such chains:
+        KiCad does not call them dangling because their ends sit in pad copper). Each is
+        ``{net, items, count, lengthMm, overlaps, locked, uuids}``; ``items`` holds the
+        board items (removed whole with staleFanout 'remove')."""
+        seen: set = set()
+        out: List[Dict[str, Any]] = []
+        for t in board.GetTracks():
+            uid = t.m_Uuid.AsString()
+            nc = t.GetNetCode()
+            if uid in seen or nc <= 0:
+                continue
+            group: Dict[str, Any] = {uid: t}
+            own = False
+            try:
+                for it in conn.GetConnectedItems(t):
+                    cls = it.GetClass()
+                    if it.GetNetCode() != nc:
+                        continue
+                    if cls in ("PCB_TRACK", "PCB_ARC", "PCB_VIA"):
+                        group.setdefault(it.m_Uuid.AsString(), it)
+                    elif cls in ("PAD", "ZONE") or "ZONE" in cls:
+                        own = True
+            except Exception:
+                own = True  # cannot tell: never call it stale
+            seen.update(group)
+            if own or not any(in_scope(it) for it in group.values()):
+                continue
+            overlaps: set = set()
+            for it in group.values():
+                if is_via(it) and self._in_own_zone(board, it):
+                    own = True
+                    break
+                try:
+                    pads = list(conn.GetConnectedPads(it))
+                except Exception:
+                    pads = []
+                for p in pads:
+                    if p.GetNetCode() == nc:
+                        own = True
+                        break
+                    fp = p.GetParentFootprint()
+                    ref = fp.GetReference() if fp is not None else "?"
+                    overlaps.add("%s.%s [%s]" % (ref, p.GetNumber(), p.GetNetname()))
+                if own:
+                    break
+            if own or not overlaps:
+                continue
+            items = list(group.values())
+            length = sum(
+                math.hypot(i.GetEnd().x - i.GetStart().x, i.GetEnd().y - i.GetStart().y)
+                for i in items
+                if not is_via(i)
+            )
+            out.append(
+                {
+                    "net": t.GetNetname(),
+                    "count": len(items),
+                    "lengthMm": to_mm(length, 2),
+                    "overlaps": sorted(overlaps)[:4],
+                    "locked": any(bool(i.IsLocked()) for i in items),
+                    "uuids": [i.m_Uuid.AsString() for i in items],
+                    "items": items,
+                }
+            )
+        return out
 
     @staticmethod
     def _net_items(board: Any) -> Dict[int, List[Tuple[str, Any]]]:

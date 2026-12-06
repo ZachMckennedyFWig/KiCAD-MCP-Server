@@ -702,6 +702,24 @@ def test_remove_items_keeps_locked_and_filters_kinds(edit):
     assert reply["removed"]["byKind"] == {"arc": 1}
 
 
+def test_remove_items_reports_skipped_items_loudly(edit):
+    """MCP_ISSUES #87 / #111 / #129: skipped items are counted, named in the message and the
+    warnings, and a remove that removed nothing fails."""
+    commands, board = edit
+    reply = commands.remove_items({"uuids": ["bbbb1111"]})  # the locked arc only
+    assert reply["success"] is False
+    assert reply["skipped"] == {"locked": 1}
+    assert "1 locked: pass includeLocked" in reply["message"]
+    assert "includeLocked" in reply["errorDetails"]
+    assert not board.deleted
+    reply = commands.remove_items({"uuids": ["bbbb1111", "aaaa1111"]})
+    assert reply["success"] is True and reply["removed"]["count"] == 1
+    assert reply["skipped"] == {"locked": 1}
+    assert any("1 locked" in w for w in reply["warnings"])
+    reply = commands.remove_items({"uuids": ["aaaa1111"], "dryRun": True})
+    assert "skipped" not in reply
+
+
 def test_remove_items_dry_run_and_detail(edit):
     commands, board = edit
     reply = commands.remove_items(

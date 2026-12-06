@@ -55,7 +55,8 @@ def test_known_parts_and_project_lcsc_table_beat_the_footprint_table():
     # MCP_ISSUES #9: three SOT-23-6 parts on one board needed +180, 0 and 0.
     assert rot["U2"] == 180 and corr["U2"]["rule"] == "known C131941"
     assert rot["U3"] == 0 and "U3" not in corr
-    assert rot["U10"] == 90 and "U10" not in corr
+    # C7519 was 0 on CD_Mainboard; the BC_Player_v3 preview (#137) needed -90 (bottom: +90).
+    assert rot["U10"] == 180 and corr["U10"]["rule"] == "known C7519"
     assert rot["D2"] == 180 and rot["D4"] == 180 and rot["D9"] == 0
     assert rot["Q1"] == 180 and corr["Q1"]["rule"] == "^SOT-23"  # unknown part: table
     # The project's own table wins over the built-in one; a ref override over both.
@@ -78,6 +79,43 @@ def test_known_parts_and_project_lcsc_table_beat_the_footprint_table():
         known=fab.KNOWN_LCSC_ROTATIONS,
     )
     assert float(rows[0][4]) == 0 and not corr
+
+
+def test_issue_137_parts_in_the_known_table():
+    pos = "\n".join(
+        [
+            "Ref,Val,Package,PosX,PosY,Rot,Side",
+            '"U101","BQ25890","Texas_RTW_WQFN-24-1EP_4x4mm_P0.5mm_EP2.7x2.7mm",1,-1,0,top',
+            '"U501","PCM5242","Texas_RHB0032E_VQFN-32-1EP_5x5mm_P0.5mm_EP3.45x3.45mm",2,-1,0,top',
+            '"U401","TUSB9261","TUSB9261_HTQFP-64_7x7mm_P0.4mm_EP3.9mm",3,-1,0,top',
+            '"U303","TS3USB221A","Texas_UQFN-10_1.5x2mm_P0.5mm",4,-1,0,top',
+            '"U108","LM27762","WSON-12-1EP_3x2mm_P0.5mm_EP1x2.65_ThermalVias",5,-1,0,top',
+            '"U901","IS31FL3733","QFN-48-1EP_6x6mm_P0.4mm_EP4.6x4.6mm",6,-1,0,top',
+            '"U902","OTHER","QFN-48-1EP_6x6mm_P0.4mm_EP4.6x4.6mm",7,-1,0,top',
+        ]
+    )
+    lcsc = {
+        "U101": "C130451",
+        "U501": "C471871",
+        "U401": "C140577",
+        "U303": "C128396",
+        "U108": "C473398",
+        "U901": "C506251",
+        "U902": "C1",
+    }
+    rows, corr, _ = fab.build_cpl(
+        pos,
+        list(lcsc),
+        fab.rotation_rules("default"),
+        {},
+        lcsc_by_ref=lcsc,
+        known=fab.KNOWN_LCSC_ROTATIONS,
+    )
+    rot = {r[0]: float(r[4]) for r in rows}
+    for ref in ("U101", "U501", "U401", "U303", "U108"):
+        assert rot[ref] == 270, ref  # -90
+    assert rot["U901"] == 0  # the "^QFN-" +270 rule no longer turns it
+    assert rot["U902"] == 270 and {c["ref"]: c["rule"] for c in corr}["U902"] == "^QFN-"
 
 
 def _pin(num, name, y):

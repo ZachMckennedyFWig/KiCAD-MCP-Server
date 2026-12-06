@@ -247,3 +247,25 @@ def test_tools_are_routed_and_refuse_without_board():
     for name in names:
         res = iface.command_routes[name]({})
         assert res["success"] is False and "No board" in res["message"]
+
+
+def test_persist_reports_a_deferred_code_mode_save_as_not_saved():
+    """MCP_ISSUES #123: inside kicad_execute the save is deferred (and never happens with
+    save:false); the reply must not say saved:true."""
+    from commands.finishing import FinishingCommands
+
+    class _Iface:
+        board = object()
+
+        def _auto_save_board(self):
+            return {"saved": True, "deferred": True}
+
+    res = FinishingCommands(_Iface())._persist({"success": True})
+    assert res["saved"] is False and res["saveDeferred"] is True
+    assert res["autoSave"]["deferred"] is True
+
+    class _Saved(_Iface):
+        def _auto_save_board(self):
+            return {"saved": True, "boardPath": "x"}
+
+    assert FinishingCommands(_Saved())._persist({})["saved"] is True

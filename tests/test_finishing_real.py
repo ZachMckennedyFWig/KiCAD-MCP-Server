@@ -1165,3 +1165,118 @@ def test_cleanup_dangling_reports_stale_fanout(pcbnew, stale_fanout_board):
     assert res["connectivity"]["netsWorse"] == {}
 
     assert fc.cleanup_dangling({"staleFanout": "bogus"})["success"] is False
+
+
+# --------------------------------------------------------------------------- #
+# cleanup_dangling: stale chains (#127), per-net rollback and dry-run plan (#106)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def stale_chain_board(pcbnew):
+    """A chain of net X (its pad R4.1 is elsewhere, untouched) runs from inside R2.1 (A)
+    to inside R3.1 (B): no end is dangling, no X pad or zone touches it."""
+    b = pcbnew.BOARD()
+    outline(pcbnew, b)
+    n = nets(pcbnew, b, ["A", "B", "X"])
+    r2 = footprint(
+        pcbnew, b, "Resistor_SMD", "R_0603_1608Metric", "R2", 10, 10, pad_nets={"1": n["A"]}
+    )
+    r3 = footprint(
+        pcbnew, b, "Resistor_SMD", "R_0603_1608Metric", "R3", 25, 10, pad_nets={"1": n["B"]}
+    )
+    footprint(pcbnew, b, "Resistor_SMD", "R_0603_1608Metric", "R4", 25, 25, pad_nets={"1": n["X"]})
+    p2 = [p for p in r2.Pads() if p.GetNumber() == "1"][0].GetPosition()
+    p3 = [p for p in r3.Pads() if p.GetNumber() == "1"][0].GetPosition()
+    x2, y2 = pcbnew.ToMM(p2.x), pcbnew.ToMM(p2.y)
+    x3, y3 = pcbnew.ToMM(p3.x), pcbnew.ToMM(p3.y)
+    chain = [
+        track(pcbnew, b, n["X"], (x2, y2), (x2, y2 + 5)),
+        track(pcbnew, b, n["X"], (x2, y2 + 5), (x3, y2 + 5)),
+        track(pcbnew, b, n["X"], (x3, y2 + 5), (x3, y3)),
+    ]
+    b.BuildConnectivity()
+    return b, chain
+
+
+def test_cleanup_dangling_follows_a_stale_chain_between_other_nets_pads(pcbnew, stale_chain_board):
+    from commands.finishing import FinishingCommands
+
+    board, chain = stale_chain_board
+    fc = FinishingCommands(Iface(board))
+    dry = fc.cleanup_dangling({"dryRun": True})
+    assert dry["success"] is True, dry
+    ch = dry["staleFanout"]["chains"]
+    assert ch["count"] == 1
+    item = ch["items"][0]
+    assert item["net"] == "X" and item["count"] == 3
+    assert sorted(item["uuids"]) == sorted(t.m_Uuid.AsString() for t in chain)
+    assert item["overlaps"] == ["R2.1 [A]", "R3.1 [B]"]
+    assert len(tracks_of(pcbnew, board)) == 3
+
+    res = fc.cleanup_dangling({"staleFanout": "remove"})
+    assert res["success"] is True, res
+    assert res["staleFanout"]["removed"] == 3
+    assert {a["reason"] for a in res["actions"]} == {"staleChain"}
+    assert tracks_of(pcbnew, board) == []
+    assert res["connectivity"]["netsWorse"] == {}
+
+
+def test_cleanup_dangling_chain_reaching_its_own_pad_is_not_stale(pcbnew, stale_fanout_board):
+    from commands.finishing import FinishingCommands
+
+    board, _ = stale_fanout_board
+    res = FinishingCommands(Iface(board)).cleanup_dangling({"dryRun": True})
+    assert "chains" not in res["staleFanout"], res["staleFanout"]
+
+
+def _add_b_stub(pcbnew, board):
+    """A net B pad with a 4 mm dangling stub: a change that is always safe."""
+    nb = pcbnew.NETINFO_ITEM(board, "B")
+    board.Add(nb)
+    r9 = footprint(
+        pcbnew, board, "Resistor_SMD", "R_0603_1608Metric", "R9", 10, 25, pad_nets={"1": nb}
+    )
+    p = [q for q in r9.Pads() if q.GetNumber() == "1"][0].GetPosition()
+    x, y = pcbnew.ToMM(p.x), pcbnew.ToMM(p.y)
+    return track(pcbnew, board, nb, (x, y), (x - 4, y))
+
+
+def test_cleanup_dangling_rolls_back_only_the_net_that_got_worse(pcbnew, stub_board):
+    from commands.finishing import FinishingCommands
+
+    board, _ = stub_board
+    stub = _add_b_stub(pcbnew, board)
+    stub_id = stub.m_Uuid.AsString()
+    board.BuildConnectivity()
+    a_before = sorted(
+        (pcbnew.ToMM(t.GetStart()), pcbnew.ToMM(t.GetEnd()))
+        for t in tracks_of(pcbnew, board)
+        if t.GetNetname() == "A"
+    )
+    real = FinishingCommands._trim_plan
+
+    def wrong_for_a(self, b, t, items, free_xy=None):
+        if t.GetNetname() == "A":
+            return ("remove", False, None)  # would cut R1-R2
+        return real(self, b, t, items, free_xy)
+
+    fc = FinishingCommands(Iface(board))
+    with patch.object(FinishingCommands, "_trim_plan", wrong_for_a):
+        dry = fc.cleanup_dangling({"removeVias": False, "dryRun": True})
+        assert dry["success"] is True and not dry.get("rolledBack"), dry
+        assert "A" in dry["netsSkipped"] and "A" in dry["connectivity"]["netsWorse"]
+        assert dry["removedTracks"] == 1  # the B stub, the plan
+        assert len(tracks_of(pcbnew, board)) == 4  # dry run: nothing changed
+
+        res = fc.cleanup_dangling({"removeVias": False})
+    assert res["success"] is True and not res.get("rolledBack"), res
+    assert res["netsSkipped"]["A"]["reason"] == "pad groups split"
+    assert res["netsSkippedCount"] == 1
+    assert all(a["net"] == "B" for a in res["actions"])
+    left = tracks_of(pcbnew, board)
+    assert stub_id not in {t.m_Uuid.AsString() for t in left}
+    a_after = sorted(
+        (pcbnew.ToMM(t.GetStart()), pcbnew.ToMM(t.GetEnd())) for t in left if t.GetNetname() == "A"
+    )
+    assert a_after == a_before

@@ -35,6 +35,14 @@
     stopped it short of the target) or ``skipped`` (already wide, blocked, below
     ``minWidth``, locked, an arc, or near a fine-pitch pad: ``nearFinePitch``).
 
+    Copper never grows into another net's bare-pin escape corridor (``escapeReachMm``,
+    default 1 mm past the pad end, 0 = off; ``astar_support.escape_corridors``): a segment
+    next to an unrouted fine-pitch pin is capped where the corridor starts (``limitedBy:
+    "escape U1.5"``; counted in ``escapeLimited``). ``pathsOnly: true`` widens only the
+    segments on a from -> to copper path of the power paths (``paths`` / ``pathsFile`` /
+    ``power_paths.yaml`` / inferred, as power_corridors): a sense or decap branch off the
+    trunk is skipped as ``offPath`` (MCP_ISSUES #97, wishlist Router speed plan #12).
+
     ``toClassWidth: true`` switches to the class-width mode of ``commands.widen_class``
     (MCP_UPGRADE_SPEC 3.1): power-class segments up to their net-class width, then a KiCad
     DRC run that reverts every segment a new error names, a retry at ``retryFactors``, and
@@ -66,6 +74,8 @@ logger = logging.getLogger("kicad_interface")
 
 Point = Tuple[float, float]
 DEFAULT_TOL_MM = 0.001
+# How far past a bare pin's pad end its escape corridor reaches for widen_tracks (mm).
+DEFAULT_ESCAPE_REACH_MM = 1.0
 
 
 def _r(v: float, nd: int = 4) -> float:
@@ -280,7 +290,7 @@ def _key(p: Point) -> Tuple[int, int]:
 class CopperModel:
     """Other-net obstacles of a board with per-pair clearances (see clearance_model)."""
 
-    def __init__(self, board: Any, pcbnew: Any) -> None:
+    def __init__(self, board: Any, pcbnew: Any, escape_reach: float = 0.0) -> None:
         self.board = board
         self.rules = cg.Rules(board)
         self.cm = ClearanceModel.for_board(board, self.rules)
@@ -308,6 +318,18 @@ class CopperModel:
             self.edges = cg.SpatialIndex(cg.outline_edges(cg.board_outlines(board, pcbnew)))
         except Exception:
             self.edges = cg.SpatialIndex([])
+        # bare pins' escape corridors (other nets): copper must not grow into them
+        self.escapes = cg.SpatialIndex([])
+        if escape_reach > 0:
+            try:
+                from commands.astar_support import escape_corridors
+
+                caps = escape_corridors(
+                    board, {"cu_ids": self.cu_ids}, "", (-1e5, -1e5, 1e5, 1e5), reach=escape_reach
+                )
+                self.escapes = cg.SpatialIndex(caps)
+            except Exception:
+                logger.debug("widen: escape corridors unavailable", exc_info=True)
         biggest = [self.rules.default["clearance"], self.rules.hole_clearance]
         biggest += [c["clearance"] for c in self.rules.classes.values()]
         biggest += [r.mm for r in self.cm.dru_rules]
@@ -332,6 +354,13 @@ class CopperModel:
         x0, y0 = min(a[0], b[0]) - reach, min(a[1], b[1]) - reach
         x1, y1 = max(a[0], b[0]) + reach, max(a[1], b[1]) + reach
         best, why = math.inf, None
+        if kind == "track":
+            for s in self.escapes.query(x0, y0, x1, y1):
+                if s.net == net or layer not in s.layers:
+                    continue
+                d = s.segment_distance(a, b)
+                if d < best:
+                    best, why = d, f"escape {s.ref}"
         for s in self.index.query(x0, y0, x1, y1):
             if s.meta.get("dead") or (s.meta.get("uuid") and s.meta["uuid"] in skip):
                 continue
@@ -818,8 +847,9 @@ def widen_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     dry = bool(params.get("dryRun", False))
     limit = resolve_limit(params)
     keep_mode = keep_if_mode(params)
+    on_path = power_path_filter(board, params)
 
-    model = CopperModel(board, pcbnew)
+    model = CopperModel(board, pcbnew, escape_reach(params))
     if layer_names:
         bad = [n for n in layer_names if n not in model.cu_ids]
         if bad:
@@ -868,6 +898,9 @@ def widen_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
             continue
         if cur >= target - 1e-6:
             skipped.append({**row, "reason": "alreadyWide"})
+            continue
+        if off_path(on_path, net, _uuid(t)):
+            skipped.append({**row, "reason": "offPath"})
             continue
         near_pad = guard.near(a, b, layer, net) if guard else None
         if near_pad:
@@ -969,6 +1002,11 @@ def widen_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
             "keptNarrow": reasons.get("nearFinePitch", 0),
             **guard.describe(),
         }
+    esc = sum(1 for r in limited + skipped if str(r.get("limitedBy") or "").startswith("escape "))
+    if esc:
+        result["escapeLimited"] = esc
+    if on_path is not None:
+        result["paths"] = path_filter_summary(on_path, reasons.get("offPath", 0))
     if keep_report is not None:
         _keep_report_out(result, keep_report, dry)
     if changes:
@@ -979,6 +1017,46 @@ def widen_tracks(board: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         )
     result["_changed"] = bool(changes) and not dry
     return result
+
+
+def escape_reach(params: Dict[str, Any]) -> float:
+    """``escapeReachMm`` (default DEFAULT_ESCAPE_REACH_MM; 0 = no escape-corridor guard)."""
+    v = params.get("escapeReachMm", DEFAULT_ESCAPE_REACH_MM)
+    if v is None:
+        return DEFAULT_ESCAPE_REACH_MM
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= float(v) <= 10:
+        raise ValueError("escapeReachMm must be a number of mm in [0, 10]")
+    return float(v)
+
+
+def power_path_filter(board: Any, params: Dict[str, Any]) -> Optional[Dict[str, Dict[str, Any]]]:
+    """With ``pathsOnly``: ``{net: {"on": {uuid}, "found": bool}}`` of the nets that have a
+    current path (``power_finishing.path_track_uuids``), else None."""
+    if not params.get("pathsOnly"):
+        return None
+    from commands.power_finishing import path_track_uuids, resolve_paths
+
+    sub = {k: params[k] for k in ("paths", "pathsFile", "nets") if params.get(k) is not None}
+    resolved = resolve_paths(board, sub)
+    return path_track_uuids(board, resolved["paths"])
+
+
+def off_path(on_path: Optional[Dict[str, Dict[str, Any]]], net: str, uuid: str) -> bool:
+    """A segment of a net with a found current path that is not on it (a branch)."""
+    if not on_path or net not in on_path or not on_path[net]["found"]:
+        return False
+    return uuid not in on_path[net]["on"]
+
+
+def path_filter_summary(on_path: Dict[str, Dict[str, Any]], off: int) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "nets": len(on_path),
+        "offPathSkipped": off,
+    }
+    missing = sorted(n for n, v in on_path.items() if not v["found"])
+    if missing:
+        out["pathNotFound"] = missing[:10]
+    return out
 
 
 def _allowed_width(hmax: float, target: float, step: float) -> float:

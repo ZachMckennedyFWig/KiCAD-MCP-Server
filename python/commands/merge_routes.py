@@ -85,6 +85,164 @@ def _copy(pcbnew: Any, item: Any) -> Any:
     return dup
 
 
+ON_CLASH = ("skip", "refuse", "report")
+#: How far a gap may fall short of its rule before it counts (KiCad's DRC epsilon is 0.5 um).
+CLASH_TOL_MM = 0.0005
+#: Neighbourhood searched around each copied item (mm): more than any clearance rule.
+CLASH_REACH_MM = 2.0
+
+
+def _kind(t: Any) -> str:
+    return {"PCB_VIA": "via", "PCB_ARC": "arc"}.get(t.GetClass(), "track")
+
+
+def find_clashes(
+    board: Any,
+    copies: List[Any],
+    staying: List[Any],
+    rules: Any = None,
+    model: Any = None,
+) -> List[Dict[str, Any]]:
+    """MCP_ISSUES #88: the copied items (``copies``: tracks/arcs/vias, of any board, same
+    layer ids and net names as ``board``) that would sit closer to ``board``'s other-net
+    copper than the clearance rules allow: its pads (exact shapes, own clearances), the
+    tracks/vias in ``staying`` and NPTH holes. Zone fills are not checked (a refill clears
+    around new copper). Per clashing copy the worst gap:
+    ``{uuid, net, kind, layer, with, at, gapMm, requiredMm, short}``."""
+    import pcbnew
+
+    from utils import copper_geometry as cg
+    from utils.clearance_model import ClearanceModel, own_clearance_mm
+
+    if not copies:
+        return []
+    cu = {lid: board.GetLayerName(lid) for lid in board.GetEnabledLayers().CuStack()}
+    ids = {name: lid for lid, name in cu.items()}
+    rules = rules or cg.Rules(board)
+    if model is None:
+        try:
+            model = ClearanceModel.for_board(board, rules)
+        except Exception:
+            model = None
+    shapes: List[Tuple[Any, Any]] = []  # (copy item, shape)
+    for t in copies:
+        for s in cg.track_shapes(board, t, pcbnew, cu):
+            shapes.append((t, s))
+    if not shapes:
+        return []
+    x0 = min(s.bbox[0] for _, s in shapes) - CLASH_REACH_MM
+    y0 = min(s.bbox[1] for _, s in shapes) - CLASH_REACH_MM
+    x1 = max(s.bbox[2] for _, s in shapes) + CLASH_REACH_MM
+    y1 = max(s.bbox[3] for _, s in shapes) + CLASH_REACH_MM
+
+    def near(bb: Tuple[float, float, float, float]) -> bool:
+        return bb[2] >= x0 and bb[0] <= x1 and bb[3] >= y0 and bb[1] <= y1
+
+    obstacles: List[Any] = []
+    pad_of: Dict[int, Any] = {}
+    for fp in board.GetFootprints():
+        for pad in fp.Pads():
+            bb = pad.GetBoundingBox()
+            if not near(
+                (
+                    cg.mm(bb.GetLeft()),
+                    cg.mm(bb.GetTop()),
+                    cg.mm(bb.GetRight()),
+                    cg.mm(bb.GetBottom()),
+                )
+            ):
+                continue
+            for s in cg.pad_shapes(board, pad, pcbnew, cu):
+                obstacles.append(s)
+                pad_of[id(s)] = pad
+    for t in staying:
+        for s in cg.track_shapes(board, t, pcbnew, cu):
+            if near(s.bbox):
+                s.meta.setdefault("label", f"{_kind(t)} {_uuid(t)[:8]}")
+                obstacles.append(s)
+    index = cg.SpatialIndex(obstacles)
+    own_cache: Dict[Tuple[int, str], float] = {}
+
+    def own(s: Any, layer: str) -> float:
+        pad = pad_of.get(id(s))
+        if pad is None or layer not in ids:
+            return 0.0
+        key = (id(s), layer)
+        if key not in own_cache:
+            own_cache[key] = own_clearance_mm(pad, ids[layer])
+        return own_cache[key]
+
+    worst: Dict[str, Dict[str, Any]] = {}
+    for t, s in shapes:
+        net = t.GetNetname() or ""
+        kind = _kind(t)
+        b = s.bbox
+        for o in index.query(
+            b[0] - CLASH_REACH_MM,
+            b[1] - CLASH_REACH_MM,
+            b[2] + CLASH_REACH_MM,
+            b[3] + CLASH_REACH_MM,
+        ):
+            if o.role == "hole":
+                common = set(s.layers)
+                need = float(rules.hole_clearance)
+            else:
+                if net and o.net == net:
+                    continue
+                common = s.layers & o.layers
+                if not common:
+                    continue
+                need = 0.0
+            g = s.geom
+            if s.kind == "circle":
+                gap = o.distance(g[0], g[1]) - g[2]
+                at = (g[0], g[1])
+            else:
+                gap = o.segment_distance((g[0], g[1]), (g[2], g[3])) - g[4]
+                ob = o.bbox
+                cx, cy = (ob[0] + ob[2]) / 2, (ob[1] + ob[3]) / 2
+                at = _closest((cx, cy), (g[0], g[1]), (g[2], g[3]))
+            layer = sorted(common)[0]
+            if o.role != "hole":
+                for L in common:
+                    req = rules.clearance(net, o.net)
+                    if model is not None:
+                        req = max(req, model.pair(net, kind, o.net, o.role, L, 0.0, own(o, L)))
+                    if req > need:
+                        need, layer = req, L
+            if gap >= need - CLASH_TOL_MM:
+                continue
+            uid = _uuid(t)
+            prev = worst.get(uid)
+            if prev is not None and prev["gapMm"] <= round(gap, 4):
+                continue
+            if o.role == "pad":
+                label = f"pad {o.ref} [{o.net}]"
+            elif o.role == "hole":
+                label = f"hole {o.ref}"
+            else:
+                label = f"{o.meta.get('label', o.role)} [{o.net}]"
+            worst[uid] = {
+                "uuid": uid,
+                "net": net,
+                "kind": kind,
+                "layer": layer,
+                "with": label,
+                "at": [round(at[0], 3), round(at[1], 3)],
+                "gapMm": round(gap, 4),
+                "requiredMm": round(need, 4),
+                "short": gap <= 0 and o.role != "hole",
+            }
+    return sorted(worst.values(), key=lambda c: (not c["short"], c["gapMm"]))
+
+
+def _closest(p: Tuple[float, float], a: Tuple[float, float], b: Tuple[float, float]):
+    vx, vy = b[0] - a[0], b[1] - a[1]
+    l2 = vx * vx + vy * vy
+    u = 0.0 if l2 == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / l2))
+    return (a[0] + u * vx, a[1] + u * vy)
+
+
 def merge_routes(cmd: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     """Replace the routing inside ``region`` with the routing of ``fromBoard`` there."""
     import pcbnew
@@ -111,6 +269,9 @@ def merge_routes(cmd: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     keep_locked = bool(params.get("keepLocked", False))
     include_zones = bool(params.get("includeZones", False))
     dry = bool(params.get("dryRun", False))
+    on_clash = str(params.get("onClash") or "skip").lower()
+    if on_clash not in ON_CLASH:
+        raise ValueError(f"onClash must be one of {', '.join(ON_CLASH)}")
     limit = resolve_limit(params)
 
     flt: Dict[str, Any] = {"region": params["region"], "regionMode": mode, "locked": "any"}
@@ -223,6 +384,70 @@ def merge_routes(cmd: Any, params: Dict[str, Any]) -> Dict[str, Any]:
                 }
             )
 
+    # MCP_ISSUES #88: the copied copper must clear what the board holds now (copper added
+    # since the source was saved). "skip" leaves every net with a clashing item as it is in
+    # the board (its region copper stays, its source copper is not copied) and checks again
+    # until nothing clashes; "refuse" changes nothing; "report" merges and lists them.
+    clashes: List[Dict[str, Any]] = []
+    skipped_nets: List[str] = []
+    try:
+        from utils import copper_geometry as cg
+
+        rules = cg.Rules(board)
+    except Exception:
+        rules = None
+    skip: set = set()
+    seen_clash: Dict[str, Dict[str, Any]] = {}
+    for _ in range(64):
+        active = [t for t, _, _ in copies if (t.GetNetname() or "") not in skip]
+        kept_old = [t for t in remove if (t.GetNetname() or "") in skip]
+        found = find_clashes(board, active, staying + kept_old, rules=rules)
+        for c in found:
+            seen_clash.setdefault(c["uuid"], c)
+        if on_clash != "skip" or not found:
+            break
+        more = {c["net"] for c in found} - skip
+        if not more:
+            break
+        skip |= more
+    clashes = sorted(seen_clash.values(), key=lambda c: (not c["short"], c["gapMm"]))
+    if skip:
+        skipped_nets = sorted(skip)
+        copies = [c for c in copies if (c[0].GetNetname() or "") not in skip]
+        remove = [t for t in remove if (t.GetNetname() or "") not in skip]
+    clash_reply: Dict[str, Any] = {
+        "count": len(clashes),
+        "shorts": sum(1 for c in clashes if c["short"]),
+        "items": clashes[: limit if limit is not None else len(clashes)],
+        "onClash": on_clash,
+    }
+    if skipped_nets:
+        clash_reply["skippedNets"] = skipped_nets[:50]
+        clash_reply["note"] = (
+            "the skipped nets keep their board copper in the region; their routing from "
+            "fromBoard was not copied"
+        )
+    if clashes and on_clash == "refuse":
+        if dry:
+            return {
+                "success": True,
+                "dryRun": True,
+                "wouldRefuse": True,
+                "message": f"merge_routes would refuse: {len(clashes)} copied item(s) clash "
+                "with the board's copper (onClash: refuse)",
+                "clashes": clash_reply,
+                "_skipAutoSave": True,
+            }
+        return {
+            "success": False,
+            "message": f"merge_routes refused: {len(clashes)} copied item(s) clash with the "
+            f"board's copper ({clash_reply['shorts']} short(s)); nothing was changed",
+            "errorDetails": "pass onClash: 'skip' to leave the clashing nets out, or 'report' "
+            "to merge anyway",
+            "clashes": clash_reply,
+            "_skipAutoSave": True,
+        }
+
     def row(t: Any) -> Dict[str, Any]:
         kind = {"PCB_VIA": "via", "PCB_ARC": "arc"}.get(t.GetClass(), "track")
         return {"uuid": _uuid(t), "kind": kind, "net": t.GetNetname()}
@@ -255,6 +480,13 @@ def merge_routes(cmd: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         "uuidConflicts": conflicts,
         **summarize_items(added_rows, limit, "addedItems"),
     }
+    result["clashes"] = clash_reply
+    if clashes:
+        result["message"] += (
+            f"; {len(clashes)} clashing item(s)"
+            + (f", nets left as they were: {', '.join(skipped_nets[:6])}" if skipped_nets else "")
+            + (" (merged anyway: onClash report)" if on_clash == "report" else "")
+        )
     if keep_locked:
         result["keptLocked"] = kept_locked
     if include_zones:

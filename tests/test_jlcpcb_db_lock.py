@@ -71,6 +71,15 @@ def _lock_target(monkeypatch, target: Path, fail_times: int = 10**6):
     return calls
 
 
+def _block_copy(monkeypatch):
+    """Make the copy-into-live fallback fail like a busy database (the parked path)."""
+
+    def _busy(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(jlcpcb_downloader, "copy_into_live", _busy)
+
+
 def test_manager_close_releases_handle_after_reads(tmp_path):
     """stats + search + lookup, then close(): the file must be replaceable."""
     db = tmp_path / "jlcpcb_parts.db"
@@ -104,6 +113,7 @@ def test_convert_keeps_old_db_and_parks_new_one_when_locked(tmp_path, monkeypatc
     target = tmp_path / "jlcpcb_parts.db"
     _old_db(target)
     _lock_target(monkeypatch, target)
+    _block_copy(monkeypatch)
 
     with pytest.raises(DatabaseLockedError) as excinfo:
         jlcpcb_downloader.convert_source_sqlite(src, target)
@@ -121,19 +131,52 @@ def test_convert_keeps_old_db_and_parks_new_one_when_locked(tmp_path, monkeypatc
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows file-sharing semantics")
+def test_real_open_handle_on_windows_copies_into_live_db(tmp_path):
+    """An idle sqlite handle (another server process) blocks the file swap, but the
+    parts are copied into the live file instead: never an empty DB left (#130)."""
+    src = tmp_path / "cdfer.sqlite3"
+    _make_cdfer_like_source(src)
+    target = tmp_path / "jlcpcb_parts.db"
+    JLCPCBPartsManager(db_path=str(target)).close()  # empty schema-only database
+    holder = sqlite3.connect(str(target))
+    holder.execute("SELECT COUNT(*) FROM components").fetchone()
+    try:
+        stats = jlcpcb_downloader.convert_source_sqlite(src, target)
+        assert stats["total"] == 2
+        # The other process sees the parts through its own open handle.
+        assert holder.execute("SELECT COUNT(*) FROM components").fetchone()[0] == 2
+    finally:
+        holder.close()
+    assert not (tmp_path / "jlcpcb_parts.db.tmp").exists()
+    assert not (tmp_path / "jlcpcb_parts.db.new").exists()
+    mgr = JLCPCBPartsManager(db_path=str(target))
+    try:
+        assert mgr.search_parts(query="C11111")  # FTS index rebuilt in place
+    finally:
+        mgr.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file-sharing semantics")
 def test_real_open_handle_on_windows_is_reported_not_raised(tmp_path, monkeypatch):
-    """A genuinely open sqlite handle (like a stale server's) blocks the swap."""
+    """A handle in the middle of a write transaction blocks the copy too: parked."""
+    monkeypatch.setattr(jlcpcb_downloader, "COPY_TIMEOUT_S", 0.2)
     src = tmp_path / "cdfer.sqlite3"
     _make_cdfer_like_source(src)
     target = tmp_path / "jlcpcb_parts.db"
     _old_db(target)
-    holder = sqlite3.connect(str(target))
-    holder.execute("SELECT COUNT(*) FROM components").fetchone()
+    holder = sqlite3.connect(str(target), isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
     try:
         with pytest.raises(DatabaseLockedError):
             jlcpcb_downloader.convert_source_sqlite(src, target)
     finally:
+        holder.execute("ROLLBACK")
         holder.close()
+    con = sqlite3.connect(str(target))
+    try:  # the live data is unchanged
+        assert con.execute("SELECT COUNT(*) FROM components").fetchone()[0] == 1
+    finally:
+        con.close()
     # Once the holder is gone, the next manager open installs the parked DB.
     mgr = JLCPCBPartsManager(db_path=str(target))
     try:
@@ -159,6 +202,7 @@ def test_download_database_reports_cache_path_and_recovery_hint(tmp_path, monkey
     target = tmp_path / "jlcpcb_parts.db"
     _old_db(target)
     _lock_target(monkeypatch, target)
+    _block_copy(monkeypatch)
 
     result = jlcpcb_downloader.download_database(prefer_source="cdfer")
 
@@ -194,6 +238,7 @@ def test_download_database_names_holding_process(tmp_path, monkeypatch):
     target = tmp_path / "jlcpcb_parts.db"
     _old_db(target)
     _lock_target(monkeypatch, target)
+    _block_copy(monkeypatch)
 
     result = jlcpcb_downloader.download_database(prefer_source="cdfer")
     assert "PID 4242" in result["message"]

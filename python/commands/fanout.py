@@ -172,6 +172,7 @@ class FanoutCommands:
             "excluded": 0,
         }
         no_room: List[str] = []
+        clamped: Set[str] = set()
 
         def via_ok(
             net: str, x: float, y: float, vr: float, drill: float, own_ref: str
@@ -286,6 +287,10 @@ class FanoutCommands:
                 rules_n = rules.for_net(net)
                 vsize = float(via_p.get("size") or rules_n["via_diameter"])
                 vdrill = float(via_p.get("drill") or rules_n["via_drill"])
+                # MCP_ISSUES #90/#115: never below the board's minimum drill / via / annulus
+                vsize, vdrill, clamp_note = cg.clamp_via(rules, vsize, vdrill)
+                if clamp_note:
+                    clamped.add(clamp_note)
                 vr = vsize / 2
                 # PAD.GetLayer() says F.Cu for pads of a flipped footprint (KiCad 10),
                 # which put B.Cu pads' stubs on F.Cu; read the layer from IsOnLayer.
@@ -301,6 +306,33 @@ class FanoutCommands:
                     if math.hypot(v[0] - x, v[1] - y) < max(served_r, min(w, h) / 2)
                 ]
                 centred = math.hypot(x - fcx, y - fcy) < 0.5 and len(pads) > 3
+
+                def centre_via() -> bool:
+                    # MCP_ISSUES #115: one via at the exposed pad's centre when no grid point
+                    # fits (a WSON 0.9 x 1.6 mm pad has room for exactly one)
+                    if via_ok(net, x, y, vr, vdrill, ref) is not None:
+                        return False
+                    add_via(net, x, y, vr, vdrill)
+                    planned.append(
+                        {
+                            "pad": label,
+                            "net": net,
+                            "kind": "exposedPadCentre",
+                            "via": {"x": round(x, 4), "y": round(y, 4)},
+                            "_v": (x, y, vsize, vdrill),
+                        }
+                    )
+                    return True
+
+                if (
+                    centred
+                    and ep_pitch > 0
+                    and min(w, h) < 1.5
+                    and min(w, h) >= vsize * 0.9
+                    and not served
+                    and centre_via()
+                ):
+                    continue
                 if centred and min(w, h) >= 1.5 and ep_pitch > 0:
                     margin = vr + 0.1
                     nx = max(1, int((w - 2 * margin) / ep_pitch) + 1)
@@ -331,7 +363,7 @@ class FanoutCommands:
                                     }
                                 )
                                 got += 1
-                    if not got:
+                    if not got and not centre_via():
                         skipped["noRoom"] += 1
                         no_room.append(f"{label} ({net})")
                     continue
@@ -449,6 +481,7 @@ class FanoutCommands:
             "items": items[:limit],
             "itemsTruncated": max(0, len(items) - limit),
             "locked": locked,
+            **({"viaClamped": sorted(clamped)} if clamped else {}),
             "rules": {
                 "source": rules.source,
                 "edgeClearance": rules.edge_clearance,

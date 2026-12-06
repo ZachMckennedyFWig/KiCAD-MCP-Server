@@ -121,9 +121,14 @@ def test_global_route_then_finish_top_two(pcbnew, tmp_path):
     snap = _wait(started["jobId"], timeout=1800)
     res = snap["result"]
     assert len(res["global"]["attempts"]) == 2
-    assert [c["label"] for c in res["candidates"]] == ["cand1", "cand2"], res
+    labels = [c["label"] for c in res["candidates"]]
+    if labels == ["cand1"]:
+        # MCP_ISSUES #80: two identical global attempts are finished once, and the reply says so
+        assert any("duplicate" in n for n in res.get("notes", [])), res
+    else:
+        assert labels == ["cand1", "cand2"], res
     assert all(c.get("final") and c["final"]["realOpens"] is not None for c in res["candidates"])
-    assert res["best"] in ("cand1", "cand2")
+    assert res["best"] in labels
     best = min(
         res["candidates"],
         key=lambda c: (c["final"]["realOpens"], c["final"]["drcErrorCount"]),
@@ -134,7 +139,7 @@ def test_global_route_then_finish_top_two(pcbnew, tmp_path):
     assert "trackPerLayer" in res["final"] and "underWidth" in res["final"]
     log = _lines(res["logFile"])
     cands = {x.get("candidate") for x in log if x.get("candidate")}
-    assert cands == {"cand1", "cand2"}
+    assert cands == set(labels)
     assert log[0]["stage"] == "global" and log[-1]["stage"] == "result"
     applied = iface.handle_command("job_apply", {"jobId": started["jobId"]})
     assert applied["success"], applied

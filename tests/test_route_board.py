@@ -333,9 +333,12 @@ def test_failed_tool_reply_counts_as_an_error(tmp_path):
     row = _log(cfg)[-1]
     assert row["kept"] is False and "resolve_boxed_pins failed: no template" in row["reason"]
     log = str(Path(cfg["stageLog"]).with_name("resolve_boxed_pins.jsonl"))
-    assert env.calls == [
-        ("resolve_boxed_pins", {"logFile": log, "sourceBoard": "T:/old.kicad_pcb"})
-    ]
+    assert len(env.calls) == 1 and env.calls[0][0] == "resolve_boxed_pins"
+    sent = env.calls[0][1]
+    assert sent["logFile"] == log and sent["sourceBoard"] == "T:/old.kicad_pcb"
+    # MCP_ISSUES #95: window logs next to the stage log, the candidate's stop file
+    assert sent["windowLogDir"] == str(Path(log).with_name("windows"))
+    assert "stopFile" in sent and "parallel" not in sent
 
 
 def test_window_tools_run_synchronously_with_the_run_layers(tmp_path, monkeypatch):
@@ -351,19 +354,22 @@ def test_window_tools_run_synchronously_with_the_run_layers(tmp_path, monkeypatc
     )
     env = FakeEnv(cfg, _state(), handlers={"complete_opens": opens_down})
     rb.run_chain(env, cfg)
-    assert env.calls == [
-        (
-            "complete_opens",
-            {
-                "rounds": 2,
-                "corridor": True,
-                "parallel": False,  # a pool worker cannot start a nested pool
-                "signalLayers": ["F.Cu", "B.Cu"],
-                "logFile": str(Path(cfg["stageLog"]).with_name("complete_opens.jsonl")),
-                "budget": 600,
-            },
-        )
-    ]
+    assert len(env.calls) == 1 and env.calls[0][0] == "complete_opens"
+    sent = env.calls[0][1]
+    expected = {
+        "rounds": 2,
+        "corridor": True,
+        "parallel": False,  # a pool worker cannot start a nested pool
+        "signalLayers": ["F.Cu", "B.Cu"],
+        "logFile": str(Path(cfg["stageLog"]).with_name("complete_opens.jsonl")),
+        "budget": 600,
+    }
+    assert {k: sent[k] for k in expected} == expected
+    # MCP_ISSUES #95 / #93 window options (state saves only with keepStates)
+    extra = set(sent) - set(expected)
+    assert {"windowLogDir", "stopFile"} <= extra
+    assert extra <= {"windowLogDir", "stopFile", "stateDir", "statePrefix", "skipWindowsFile"}
+    assert ("stateDir" in extra) == bool(cfg.get("keepStates"))
     # an option this build's tool does not declare is dropped (user overrides are kept)
     monkeypatch.setattr(rb, "_schema_params", lambda tool: {"rounds", "corridor", "budget"})
     env2 = FakeEnv(cfg, _state(), handlers={"complete_opens": opens_down})
@@ -527,7 +533,7 @@ def test_global_params_for_autoroute(tmp_path):
         "attempts": 3,
         "timeout": 60.0,
         "importMode": "always",
-        "keepAttemptBoards": 2,
+        "keepAttemptBoards": 3,
         "signalLayers": ["F.Cu", "B.Cu"],
         "routerSettings": {"x": 1},
     }
@@ -899,3 +905,108 @@ def test_candidates_see_the_projects_power_paths_and_schematic(tmp_path):
     assert (dst / "sch" / "deep.kicad_sch").is_file()
     assert not (dst / "unrelated.kicad_sch").exists()
     assert rb.copy_schematic_tree(str(tmp_path), "none", str(dst)) == 0
+
+
+# ------------------------------------------- MCP_ISSUES #80 / #95: duplicates, window states
+
+_BOARD_TMPL = '(kicad_pcb\n\t(segment\n\t\t(start 0 0)\n\t\t(end {x} 0)\n\t\t(uuid "{u}")\n\t)\n)\n'
+
+
+def test_copper_hash_ignores_uuids_and_order(tmp_path):
+    a = tmp_path / "a.kicad_pcb"
+    b = tmp_path / "b.kicad_pcb"
+    c = tmp_path / "c.kicad_pcb"
+    a.write_text(_BOARD_TMPL.format(x=1, u="u1"))
+    b.write_text(_BOARD_TMPL.format(x=1, u="u2"))
+    c.write_text(_BOARD_TMPL.format(x=2, u="u1"))
+    assert rb.copper_hash(str(a)) == rb.copper_hash(str(b))
+    assert rb.copper_hash(str(a)) != rb.copper_hash(str(c))
+    assert rb.copper_hash(str(tmp_path / "missing.kicad_pcb")) is None
+
+
+def test_finish_top_k_drops_duplicate_attempts(tmp_path):
+    files = []
+    for n, x in enumerate((1, 1, 2, 3), 1):
+        f = tmp_path / f"att{n}.kicad_pcb"
+        f.write_text(_BOARD_TMPL.format(x=x, u=f"u{n}"))
+        files.append(str(f))
+    grades = [
+        {"realOpens": 3, "drcErrors": 1},
+        {"realOpens": 3, "drcErrors": 2},  # same copper as attempt 1
+        {"realOpens": 3, "drcErrors": 1},  # same metrics as attempt 1
+        {"realOpens": 4, "drcErrors": 0},
+    ]
+    result = {
+        "attemptBoards": [
+            {"attempt": n + 1, "rank": n + 1, "board": files[n], "grade": grades[n]}
+            for n in range(4)
+        ]
+    }
+    notes: List[str] = []
+    out = rb._global_boards({"finishTopK": 2}, result, notes)
+    assert [r["attempt"] for r in out] == [1, 4]
+    assert [r["label"] for r in out] == ["cand1", "cand2"]
+    assert "same copper as attempt 1" in notes[0] and "same metrics as attempt 1" in notes[0]
+    notes = []
+    out = rb._global_boards({"finishTopK": 3}, result, notes)
+    assert len(out) == 2 and "only 2 distinct" in notes[-1]
+
+
+def test_same_attempts_warning():
+    same = {"attempts": [{"realOpens": 5, "drcErrors": 2}, {"realOpens": 5, "drcErrors": 2}]}
+    assert "same result" in rb.same_attempts_warning(same)
+    diff = {"attempts": [{"realOpens": 5, "drcErrors": 2}, {"realOpens": 4, "drcErrors": 2}]}
+    assert rb.same_attempts_warning(diff) is None
+    assert rb.same_attempts_warning({"attempts": [{"realOpens": 5}]}) is None
+
+
+def test_window_defaults_carry_logs_states_stop_and_deadline(tmp_path):
+    cfg = {
+        "stageLog": str(tmp_path / "cand1" / "stages.jsonl"),
+        "statesDir": str(tmp_path / "cand1" / "states"),
+        "keepStates": True,
+        "_index": 3,
+        "_stage": "completeOpens",
+        "stopFile": str(tmp_path / "stop"),
+        "workDir": str(tmp_path),
+        "deadline": time.time() + 100,
+    }
+    out = rb._complete_defaults(cfg)
+    assert out["windowLogDir"] == str(tmp_path / "cand1" / "windows")
+    assert out["stateDir"] == cfg["statesDir"] and out["statePrefix"] == "03_completeOpens"
+    assert out["stopFile"] == cfg["stopFile"]
+    assert out["skipWindowsFile"] == str(tmp_path / "reverted_windows.txt")
+    assert 90 < out["maxSeconds"] <= 100
+    cfg["deadline"] = time.time() - 5
+    assert rb._complete_defaults(cfg)["maxSeconds"] == 10.0
+
+
+def test_stopped_candidate_adopts_its_best_window_state(tmp_path):
+    states = tmp_path / "states"
+    states.mkdir()
+    s1 = states / "w01.kicad_pcb"
+    s2 = states / "w02.kicad_pcb"
+    s1.write_text("one")
+    s2.write_text("two")
+    rows = [
+        {"state": str(s1), "window": "w1", "after": {"realOpens": 4, "drcErrorCount": 0}},
+        {"state": str(s2), "window": "w2", "after": {"realOpens": 2, "drcErrorCount": 0}},
+    ]
+    (states / "windows.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    best = tmp_path / "best.kicad_pcb"
+    best.write_text("start")
+    cand = {"label": "cand1", "bestBoard": str(best), "chainCfg": {"statesDir": str(states)}}
+    chain = {"final": {"realOpens": 6, "drcErrorCount": 0}, "bestBoard": str(best)}
+    rb._adopt_window_state(cand, chain)
+    assert best.read_text() == "two"
+    assert chain["final"]["realOpens"] == 2 and chain["fromWindowState"]["window"] == "w2"
+    # a chain that already finished better keeps its own board
+    best.write_text("start")
+    chain = {"final": {"realOpens": 1, "drcErrorCount": 0}, "bestBoard": str(best)}
+    rb._adopt_window_state(cand, chain)
+    assert best.read_text() == "start" and "fromWindowState" not in chain
+
+
+def test_normalize_is_an_optional_stage():
+    assert "normalize" in rb.STAGE_ORDER and rb.STAGE_TOOLS["normalize"] == "normalize_copper"
+    assert "normalize" not in rb.DEFAULT_FINISH

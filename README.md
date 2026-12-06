@@ -43,8 +43,8 @@ The [Model Context Protocol](https://modelcontextprotocol.io/) is an open standa
 
 **Key Capabilities:**
 
-- 368 tools registered, every one of them indexed for keyword discovery
-- 368 tools across 31 categories with JSON Schema validation
+- 395 tools registered, every one of them indexed for keyword discovery
+- 395 tools across 31 categories with JSON Schema validation
 - Keyword tool discovery via `search_tools` / `get_category_tools`
 - Optional toolboxes: start with a 37-tool core and open the rest by category,
   to save context and stay under client tool limits
@@ -62,6 +62,75 @@ The [Model Context Protocol](https://modelcontextprotocol.io/) is an open standa
 ## Try out Arduino MCP - now you can get Claude to help in the IDE, real time!:
 
 https://github.com/mixelpixx/arduino-ide
+
+## What's New in v2.10.0
+
+KiCad 10 assembly variants, a schematic legibility check, and a large batch of
+fixes for the live KiCad (IPC) board, Windows and macOS, and tools whose
+parameters were ignored. Thanks to @dp-web4, @Razepriv, @SerdarEvcil,
+@IG-ABHINAV, @danielboston38, @YORROY123, @karu2003, @alainchen6,
+@kunaltaydetayde7552-ship-it, @Ujas-PersistentCoder, @Chandra-Prakash-TS,
+@zerone0x, @devskale, @bentech and @andy83-projects.
+
+### New tools
+
+- A `variants` toolbox for KiCad 10 assembly variants: list and create
+  variants, set a part's DNP status or field overrides per variant, and export
+  a variant's BOM (@karu2003).
+- `check_schematic_legibility` finds what a reader trips over: text over text
+  or over a symbol, bodies on top of each other, wires through text, and items
+  off the frame (@dp-web4).
+- `set_schematic_paper` sets the sheet size and orientation, and
+  `create_project` and `create_schematic` take a `paper` option
+  (@danielboston38).
+- `list_schematic_rectangles` and `set_schematic_rectangle` (@Razepriv),
+  `add_copper_keepout` on the live board (@bentech), and
+  `uninstall_gui_driver` (@IG-ABHINAV).
+
+### Autorouting and board sync
+
+- `autoroute` passes the board's `.kicad_dru` and `.kicad_pro` rules and any
+  Freerouting settings, keeps what was routed when its time runs out, and
+  works on the board named by `boardPath` (@dp-web4).
+- `sync_schematic_to_board` can preview with `dryRun`, replace changed
+  footprints and delete removed ones. Net classes reach KiCad 9 and 10, and an
+  SES import keeps each via's drill (@dp-web4).
+
+### Live KiCad board (IPC)
+
+- Board commands with no IPC route are refused while KiCad owns the board,
+  instead of reporting success on a copy KiCad never shows (@SerdarEvcil).
+- `save_board`, `delete_trace`, `route_pad_to_pad` and `get_component_pads`
+  work on the live board, and IPC lists return bare UUIDs (@SerdarEvcil).
+- Backend failures reach the client as MCP errors (`isError: true`)
+  (@dp-web4).
+
+### Fixes
+
+- Tools now read the parameters their schemas declare: `run_drc`,
+  `export_gerber`, `export_pdf`, `add_board_text`, `search_footprints`,
+  `get_footprint_info` and `list_library_footprints`. `group_components` and
+  `replace_component` work, and `add_component_annotation`, which never
+  worked, is removed (@Razepriv).
+- Placement and courtyards match KiCad: `suggest_placement` rotates parts the
+  way KiCad does (@Chandra-Prakash-TS), and `check_courtyard_overlaps` agrees
+  with KiCad's DRC on courtyards that only touch (@YORROY123).
+- Fewer false reports from the schematic checks: LED wires,
+  bus entries, no-connect flags, and items inside `sheet_instances`
+  (@YORROY123, @Ujas-PersistentCoder, @IG-ABHINAV).
+- Windows: files keep LF line endings, no console window flashes, and the
+  setup scripts no longer stop at KiCad detection or on a Python warning
+  (@dp-web4, @IG-ABHINAV, @Razepriv). macOS: KiCad is found in
+  `/Applications/KiCad.app`, and process detection no longer matches this
+  server (@IG-ABHINAV, @danielboston38).
+- Schematic edits are atomic and keep line endings (@andy83-projects); new
+  symbol libraries match the project's KiCad version (@devskale);
+  `add_library_symbol_property` no longer breaks the file (@zerone0x); and
+  `batch_connect` explains PWR_FLAG instead of recommending one (@alainchen6).
+- Moving and autoplacing a symbol's fields handles rotated and mirrored
+  symbols (@kunaltaydetayde7552-ship-it).
+
+Full details in the [CHANGELOG](CHANGELOG.md).
 
 ## What's New in v2.9.0
 
@@ -900,10 +969,10 @@ Access project state without executing tools:
 
 ## Available Tools
 
-The server exposes every tool directly, so your assistant can call any of them without a discovery step -- just ask for what you want to accomplish. All **368 tools** are also indexed into 31 functional categories, so `search_tools` and `get_category_tools` can find one by keyword, and each category doubles as a [toolbox](#toolboxes).
+The server exposes every tool directly, so your assistant can call any of them without a discovery step -- just ask for what you want to accomplish. All **395 tools** are also indexed into 31 functional categories, so `search_tools` and `get_category_tools` can find one by keyword, and each category doubles as a [toolbox](#toolboxes).
 
 The lists below are a curated tour of the most useful tools, not the full set.
-For the complete, generated reference of all 368 tools -- including how each one
+For the complete, generated reference of all 395 tools -- including how each one
 is discovered -- see [Tool Inventory](docs/TOOL_INVENTORY.md).
 For a worked example of per-variant DNP, field overrides and BOM export, see
 [KiCad 10 design variants](docs/DESIGN_VARIANTS.md).
@@ -2242,7 +2311,7 @@ windows" under the Windows installation steps.
 
 ## Project Status
 
-**Current Version:** 2.9.0
+**Current Version:** 2.10.0
 
 See [STATUS_SUMMARY.md](docs/STATUS_SUMMARY.md) for the complete status matrix and [CHANGELOG.md](CHANGELOG.md) for detailed release notes.
 
@@ -2351,6 +2420,6 @@ If you use this project in your research or publication, please cite:
   author = {mixelpixx},
   year = {2026},
   url = {https://github.com/mixelpixx/KiCAD-MCP-Server},
-  version = {2.9.0}
+  version = {2.10.0}
 }
 ```

@@ -346,7 +346,25 @@ class StagePlacementCommands:
                 }
             )
         limit = resolve_limit(params)
-        overlaps = prob.blockers(best)
+        exact = self._exact_courtyards(board if board is not None else self.board, prob, best)
+        if exact["changed"]:
+            best = exact["state"]
+            after = prob.evaluate(best, detail=True)
+            moves = [
+                mv
+                for mv in (
+                    {
+                        "ref": r,
+                        "from": {"x": _r(prob.start[r][0]), "y": _r(prob.start[r][1]),
+                                 "rotation": prob.start[r][2]},
+                        "to": {"x": _r(best[r][0]), "y": _r(best[r][1]), "rotation": best[r][2]},
+                        "movedMm": _r(fg.dist(prob.start[r][:2], best[r][:2]), 2),
+                    }
+                    for r in prob.mov
+                )
+                if mv["movedMm"] > 0 or mv["from"]["rotation"] != mv["to"]["rotation"]
+            ]  # fmt: skip
+        overlaps = exact["overlaps"]
         did_apply = False
         dangling = 0
         if applied and moves and board is not None:
@@ -424,7 +442,87 @@ class StagePlacementCommands:
         if dangling:
             reply["danglingTrackEnds"] = dangling
             reply["hint"] = "Moved parts left track ends behind: run cleanup_dangling and re-route"
+        reply["courtyardModel"] = "exact"
+        if exact["repaired"] or exact["reverted"]:
+            reply["courtyardRepair"] = {
+                "nudged": exact["repaired"],
+                "keptAtStart": exact["reverted"],
+            }
         return reply
+
+    @staticmethod
+    def _exact_courtyards(board: Any, prob: psp.StageProblem, state: Dict[str, Any]):
+        """Check the search's result with the exact courtyard model (utils.part_geometry,
+        the one check_courtyard_overlaps uses; MCP_ISSUES #91: 0.1 mm overlaps were left).
+        A moved part that overlaps is nudged to the nearest clear spot within 1 mm (same
+        rotation, inside the region), else put back where it started when that is clear.
+        Returns {state, changed, overlaps, repaired, reverted}."""
+        from utils import part_geometry as pgm
+
+        out: Dict[str, Any] = {"state": dict(state), "changed": False, "overlaps": [],
+                               "repaired": [], "reverted": []}  # fmt: skip
+        if board is None or not pgm.available():
+            out["overlaps"] = prob.blockers(state)
+            return out
+        models = pgm.read_parts(board)
+        if any(r not in models for r in prob.mov):
+            out["overlaps"] = prob.blockers(state)
+            return out
+        fixed = [m for r, m in models.items() if r not in set(prob.mov)]
+        R = prob.region
+        region_geom = pgm.board_region(board)
+
+        def legal(part: Any, others: List[Any]) -> bool:
+            geom = part.outline()
+            if geom is not None:
+                b = geom.bounds
+                if (
+                    b[0] < R[0] - 1e-6
+                    or b[1] < R[1] - 1e-6
+                    or b[2] > R[2] + 1e-6
+                    or (b[3] > R[3] + 1e-6)
+                ):
+                    return False
+                if region_geom is not None and not region_geom.buffer(1e-4).covers(geom):
+                    return False
+            return not pgm.conflicts_of(part, others)
+
+        st = out["state"]
+        placed = {r: models[r].moved(*st[r]) for r in prob.mov}
+        for r in prob.mov:
+            others = fixed + [placed[o] for o in prob.mov if o != r]
+            if not pgm.conflicts_of(placed[r], others):
+                continue
+            base = placed[r]
+            fixed_spot = None
+            for dx, dy, d in pgm.iter_spiral(max(prob.grid, 0.05), 1.0):
+                if d == 0:
+                    continue
+                cand = base.moved(base.x + dx, base.y + dy)
+                if legal(cand, others):
+                    fixed_spot = cand
+                    break
+            if fixed_spot is not None:
+                placed[r] = fixed_spot
+                st[r] = (round(fixed_spot.x, 4), round(fixed_spot.y, 4), st[r][2])
+                out["repaired"].append(r)
+                out["changed"] = True
+                continue
+            start = models[r].moved(*prob.start[r])
+            if (st[r][0], st[r][1], st[r][2]) != tuple(prob.start[r]) and not pgm.conflicts_of(
+                start, others
+            ):
+                placed[r] = start
+                st[r] = tuple(prob.start[r])
+                out["reverted"].append(r)
+                out["changed"] = True
+        for r in prob.mov:
+            others = fixed + [placed[o] for o in prob.mov if o != r]
+            for other, _side, region in pgm.conflicts_of(placed[r], others):
+                if other in prob.mov and other < r:
+                    continue
+                out["overlaps"].append({"ref": r, "with": other, "areaMm2": round(region.area, 4)})
+        return out
 
     # ================================================================ suggest_orientation
 

@@ -150,8 +150,9 @@ export function registerPowerFinishingTools(server: McpServer, callKicadScript: 
       "(or `widths`). The fill widens the copper wherever clearance allows; the track stays the " +
       "backbone. Zones are named PWR_<net>_<layer>_<i>, priority above every other zone on the " +
       "layer (distinct per net, higher current wins), minWidth 0.2, solid pad connection. " +
-      "Rebuilding replaces the net's existing corridors on that layer. remove:true deletes the " +
-      "corridors (of `nets`, touching `region`) instead: every rip-and-reroute in a window must " +
+      "Rebuilding replaces the net's existing corridors on that layer. Only the from->to path " +
+      "segments are buffered (pathsOnly; offPath lists what was left out per net). remove:true " +
+      "deletes the corridors (of `nets`, touching `region`) instead: every rip-and-reroute in a window must " +
       "remove them first (stale corridors block routers), then rebuild with region. Zones are " +
       "refilled unless refill:false. Path parameters as check_current (amps per net). Returns " +
       "{zones, pairs, replaced, byNet: {net: {width, zones}}, skipped} or {removed, zones}.",
@@ -170,6 +171,22 @@ export function registerPowerFinishingTools(server: McpServer, callKicadScript: 
         .describe(
           "Only corridors touching this box: rebuild the net/layer pairs routed through it, or " +
             "with remove, delete the corridors touching it",
+        ),
+      pathsOnly: z
+        .boolean()
+        .optional()
+        .describe(
+          "Buffer only the track segments on a from->to path of the net's current paths " +
+            "(default true): sense/feedback branches are left out and reported in offPath",
+        ),
+      escapeReachMm: z
+        .number()
+        .min(0)
+        .max(10)
+        .optional()
+        .describe(
+          "Cut a hole for other nets' bare-pin escape corridors reaching this far past a fine " +
+            "pad (default 1.0 mm; 0 = no cut)",
         ),
       remove: z.boolean().optional().describe("Delete corridor zones instead of building them"),
       refill: z.boolean().optional().describe("Refill all zones afterwards (default true)"),
@@ -197,6 +214,22 @@ export function registerPowerFinishingTools(server: McpServer, callKicadScript: 
         .optional()
         .describe("Corridor widths in mm: one value or {net: mm} (default: IPC width)"),
       layers: z.array(z.string()).optional().describe("Corridor layers (default F.Cu, B.Cu)"),
+      pathsOnly: z
+        .boolean()
+        .optional()
+        .describe(
+          "Buffer only the track segments on a from->to path of the net's current paths " +
+            "(default true): sense/feedback branches are left out and reported in offPath",
+        ),
+      escapeReachMm: z
+        .number()
+        .min(0)
+        .max(10)
+        .optional()
+        .describe(
+          "Cut a hole for other nets' bare-pin escape corridors reaching this far past a fine " +
+            "pad (default 1.0 mm; 0 = no cut)",
+        ),
       searchMm: z
         .number()
         .positive()

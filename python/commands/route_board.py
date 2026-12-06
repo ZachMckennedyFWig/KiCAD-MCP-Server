@@ -76,6 +76,7 @@ STAGE_ORDER = (
     "widen",
     "viaInPad",
     "powerFinish",
+    "normalize",
 )
 DEFAULT_FINISH = [
     "slivers",
@@ -100,6 +101,7 @@ STAGE_TOOLS = {
     "widen": "widen_tracks",
     "viaInPad": "fix_via_in_pad",
     "powerFinish": "power_finish",
+    "normalize": "normalize_copper",
 }
 #: Stages judged by the completion rule (fewer real opens); the rest are quality stages.
 COMPLETION_STAGES = {"targeted", "cableNets", "completeOpens", "corridors", "boxedPins"}
@@ -567,7 +569,15 @@ def _supported(tool: str, defaults: Dict[str, Any]) -> Dict[str, Any]:
 def _tool_stage(tool: str, defaults: Callable[[Mapping[str, Any]], Dict[str, Any]], keys=()):
     def run(env: ChainEnv, before: Mapping[str, Any], cfg: Mapping[str, Any]) -> Dict:
         stage = cfg["_stage"]
-        params = {**_supported(tool, defaults(cfg)), **_stage_params(cfg, stage)}
+        base = _supported(tool, defaults(cfg))
+        own = _stage_params(cfg, stage)
+        params = {**base, **own}
+        if "maxSeconds" in base and "maxSeconds" in own:
+            # finishBudget still cuts the stage when the stage asks for more time
+            try:
+                params["maxSeconds"] = min(float(base["maxSeconds"]), float(own["maxSeconds"]))
+            except (TypeError, ValueError):
+                pass
         reply = env.call(tool, params)
         info = _reply_brief(reply, keys)
         if info.get("success") is False:
@@ -591,12 +601,29 @@ def _window_defaults(
 ) -> Dict[str, Any]:
     """Options of the window tools (complete_opens, resolve_boxed_pins) inside a pool worker:
     synchronous (a pool worker cannot start a nested pool), the run's signal layers, and their
-    own window log next to the candidate's stage log."""
+    own window log next to the candidate's stage log. MCP_ISSUES #95: each window's
+    Freerouting log under ``<candidate>/windows/``, a state after every kept window under the
+    candidate's states folder, the stop file (job_cancel ends the stage at the next window) and
+    the time left of finishBudget (the stage ends at the next window boundary after it).
+    MCP_ISSUES #93: windows a candidate reverted are listed in ``<workDir>/reverted_windows.txt``
+    and skipped by the others."""
     out: Dict[str, Any] = {"parallel": False} if parallel else {}
     if cfg.get("signalLayers"):
         out["signalLayers"] = list(cfg["signalLayers"])
     if cfg.get("stageLog"):
-        out["logFile"] = os.path.join(os.path.dirname(str(cfg["stageLog"])), log_name)
+        cdir = os.path.dirname(str(cfg["stageLog"]))
+        out["logFile"] = os.path.join(cdir, log_name)
+        out["windowLogDir"] = os.path.join(cdir, "windows")
+    if cfg.get("statesDir") and cfg.get("keepStates"):
+        out["stateDir"] = str(cfg["statesDir"])
+        out["statePrefix"] = f"{int(cfg.get('_index') or 0):02d}_{cfg.get('_stage') or 'window'}"
+    if cfg.get("stopFile"):
+        out["stopFile"] = str(cfg["stopFile"])
+    if cfg.get("workDir"):
+        out["skipWindowsFile"] = os.path.join(str(cfg["workDir"]), "reverted_windows.txt")
+    deadline = cfg.get("deadline")
+    if deadline:
+        out["maxSeconds"] = max(10.0, float(deadline) - time.time())
     return out
 
 
@@ -629,6 +656,9 @@ RUNNERS: Dict[str, Callable[[ChainEnv, Mapping[str, Any], Mapping[str, Any]], Di
     "widen": _tool_stage("widen_tracks", lambda c: {"toClassWidth": True}, ("kept", "underWidth")),
     "viaInPad": _tool_stage("fix_via_in_pad", lambda c: {"mode": "auto"}, ("kept", "needsPofv")),
     "powerFinish": _tool_stage("power_finish", _power_defaults, ("kept", "current", "flags")),
+    "normalize": _tool_stage(
+        "normalize_copper", lambda c: {"limit": 5}, ("changed", "netsTouched", "netsRolledBack")
+    ),
 }
 
 
@@ -759,7 +789,7 @@ def run_chain(env: ChainEnv, cfg: Mapping[str, Any]) -> Dict[str, Any]:
         info: Dict[str, Any] = {}
         error = None
         try:
-            info = dict(RUNNERS[stage](env, before, {**cfg, "_stage": stage}) or {})
+            info = dict(RUNNERS[stage](env, before, {**cfg, "_stage": stage, "_index": i}) or {})
             error = info.pop("_error", None)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
@@ -1258,9 +1288,53 @@ def _outcome(cand: Mapping[str, Any], runner_res: Mapping[str, Any], rows: List[
         if (runner_res or {}).get("error"):
             chain["error"] = runner_res["error"]
     chain["state"] = state
+    if chain.get("stopped") or chain.get("error"):
+        _adopt_window_state(cand, chain)
     if not chain.get("bestBoard") or not os.path.isfile(str(chain.get("bestBoard"))):
         chain["bestBoard"] = None
     return chain
+
+
+def _adopt_window_state(cand: Mapping[str, Any], chain: Dict[str, Any]) -> None:
+    """MCP_ISSUES #95: a candidate stopped (job_cancel, killed, finishBudget) inside a window
+    stage still saved the board after every kept window (``<states>/windows.jsonl``). When the
+    newest of those ranks better than what the chain finished with, it becomes the
+    candidate's best board."""
+    states = (cand.get("chainCfg") or {}).get("statesDir")
+    path = os.path.join(str(states), "windows.jsonl") if states else None
+    if not path or not os.path.isfile(path):
+        return
+    best = None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not os.path.isfile(str(row.get("state") or "")):
+                    continue
+                if best is None or rank_key(row.get("after")) <= rank_key(best.get("after")):
+                    best = row
+    except OSError:
+        return
+    if best is None:
+        return
+    current = chain.get("final") or {}
+    if rank_key(best.get("after")) >= rank_key(current) and chain.get("bestBoard"):
+        return
+    target = cand.get("bestBoard") or chain.get("bestBoard")
+    if not target:
+        return
+    try:
+        shutil.copyfile(str(best["state"]), str(target))
+    except OSError:
+        return
+    final = dict(current)
+    final.update({k: v for k, v in (best.get("after") or {}).items() if v is not None})
+    chain["final"] = final
+    chain["bestBoard"] = target
+    chain["fromWindowState"] = {"state": best["state"], "window": best.get("window")}
 
 
 def _progress_message(cands: Sequence[Mapping[str, Any]]) -> Tuple[float, str]:
@@ -1317,6 +1391,7 @@ def _make_candidates(cfg: Mapping[str, Any], boards: Sequence[Mapping[str, Any]]
             "stopFile": os.path.join(cdir, "STOP"),
             "chainFile": os.path.join(cdir, "chain.json"),
             "deadline": deadline,
+            "workDir": cfg["workDir"],
         }
         out.append(
             {
@@ -1368,16 +1443,90 @@ def _wait_global(ctx: Any, cfg: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _global_boards(cfg: Mapping[str, Any], result: Mapping[str, Any]) -> List[Dict[str, Any]]:
+def copper_hash(path: str) -> Optional[str]:
+    """Hash of a board file's tracks, vias and arcs (uuids dropped, order ignored): two
+    attempts that routed the same copper hash the same."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    items = []
+    for m in re.finditer(r"\n\t\((segment|via|arc)\b(.*?)\n\t\)", text, re.S):
+        body = re.sub(r"\(uuid [^)]*\)", "", m.group(2))
+        items.append(m.group(1) + " ".join(body.split()))
+    if not items:
+        return None
+    return hashlib.sha256("\n".join(sorted(items)).encode("utf-8")).hexdigest()
+
+
+def _grade_key(grade: Any) -> Optional[Tuple[Any, ...]]:
+    if not isinstance(grade, Mapping):
+        return None
+    keys = ("realOpens", "drcErrors", "underWidthMm", "viaInPad", "vias", "trackMm")
+    vals = tuple(grade.get(k) for k in keys)
+    return None if all(v is None for v in vals) else vals
+
+
+def _global_boards(
+    cfg: Mapping[str, Any], result: Mapping[str, Any], notes: Optional[List[str]] = None
+) -> List[Dict[str, Any]]:
+    """The finishTopK best distinct global attempts (MCP_ISSUES #80): an attempt with the same
+    grade metrics or the same copper as a better one is dropped (two candidates would follow
+    one trajectory), and the next distinct attempt takes its place."""
     rows = list(result.get("attemptBoards") or [])
     if not rows and result.get("routedCopy"):
         best = next((a for a in result.get("attempts") or [] if a.get("best")), {})
         rows = [{"attempt": best.get("attempt"), "rank": 1, "board": result["routedCopy"]}]
-    out = []
-    for i, r in enumerate(rows[: int(cfg["finishTopK"])], 1):
-        if r.get("board") and os.path.isfile(r["board"]):
-            out.append({**r, "label": f"cand{i}"})
+    out: List[Dict[str, Any]] = []
+    seen_grade: Dict[Any, Any] = {}
+    seen_hash: Dict[str, Any] = {}
+    dropped = []
+    for r in rows:
+        if len(out) >= int(cfg["finishTopK"]):
+            break
+        if not (r.get("board") and os.path.isfile(r["board"])):
+            continue
+        gk = _grade_key(r.get("grade"))
+        hk = copper_hash(r["board"])
+        same = seen_hash.get(hk) if hk else None
+        if same is None and gk is not None:
+            same = seen_grade.get(gk)
+        if same is not None:
+            why = "same copper" if hk and hk in seen_hash else "same metrics"
+            dropped.append(f"attempt {r.get('attempt')} ({why} as attempt {same})")
+            continue
+        if gk is not None:
+            seen_grade[gk] = r.get("attempt")
+        if hk:
+            seen_hash[hk] = r.get("attempt")
+        out.append({**r, "label": f"cand{len(out) + 1}"})
+    if notes is not None:
+        if dropped:
+            notes.append("finishTopK: dropped duplicate global attempts: " + "; ".join(dropped[:6]))
+        if len(out) < int(cfg["finishTopK"]) and dropped:
+            notes.append(
+                f"finishTopK {cfg['finishTopK']}: only {len(out)} distinct global route(s) to finish"
+            )
     return out
+
+
+def same_attempts_warning(result: Mapping[str, Any]) -> Optional[str]:
+    """MCP_ISSUES #80: every global attempt graded the same (the seed / pass schedule had no
+    effect), so best-of-N bought nothing."""
+    rows = [a for a in result.get("attempts") or [] if a.get("ok", True)]
+    if len(rows) < 2:
+        return None
+    keys = {
+        tuple(a.get(k) for k in ("realOpens", "drcErrors", "underWidthMm", "viaInPad"))
+        for a in rows
+    }
+    if len(keys) == 1 and next(iter(keys)) != (None, None, None, None):
+        return (
+            f"all {len(rows)} global attempts returned the same result: the attempts' seed / "
+            "pass schedule had no effect (try passSchedule or routerSettings in stages.global)"
+        )
+    return None
 
 
 def route_board_job(
@@ -1426,7 +1575,10 @@ def route_board_job(
                 + str(res.get("message") or g.get("error") or g.get("state")),
                 **{"global": global_info},
             )
-        boards = _global_boards(cfg, res)
+        boards = _global_boards(cfg, res, notes)
+        same = same_attempts_warning(res)
+        if same:
+            warnings.append(same)
         if not boards:
             return _fail("global routing produced no board to finish", **{"global": global_info})
         before = (res.get("kicad") or {}).get("before") or {}
@@ -1631,6 +1783,14 @@ class RouteBoardCommands:
         except ValueError as exc:
             return _fail("Invalid route_board request", errorDetails=str(exc))
         plan = stage_plan(cfg, _schema_has)
+        try:
+            # MCP_ISSUES #84: a class too wide for the fine-pitch pins it lands on
+            from utils.neck_preflight import neck_down_preflight
+
+            neck = neck_down_preflight(board, board_path)
+            cfg.setdefault("warnings", []).extend(neck.get("warnings") or [])
+        except Exception as exc:
+            logger.debug(f"route_board: neck-down preflight skipped: {exc}")
         global_params = self._global_params(cfg)
         if cfg["dryRun"]:
             return {
@@ -1714,8 +1874,10 @@ class RouteBoardCommands:
             params["signalLayers"] = list(cfg["signalLayers"])
         params.update(_stage_params(cfg, "global"))
         params["async"] = True
+        # MCP_ISSUES #80: spares, so a duplicate attempt can be replaced by the next distinct one
         params["keepAttemptBoards"] = max(
-            int(params.get("keepAttemptBoards") or 0), cfg["finishTopK"]
+            int(params.get("keepAttemptBoards") or 0),
+            min(int(cfg["attempts"]), 2 * int(cfg["finishTopK"])),
         )
         return params
 

@@ -84,6 +84,11 @@ DEFAULT_TERMS = {
 }
 
 STAGE_PREFIXES = ("C", "L", "R", "FB", "D")
+# MCP_ISSUES #77: a hot loop is never thinner than this (mm) along its path, and the
+# hot-loop cap's pad should sit within HOT_CAP_MAX_MM of its power pin.
+LOOP_WIDTH_MM = 0.5
+HOT_CAP_MAX_MM = 2.0
+HOT_CAP_WEIGHT = 10.0
 # Soft-rule penalty per escape lane a part sits in (a crossing costs 6).
 LANE_PENALTY = 2.0
 
@@ -102,6 +107,15 @@ def role_of(net: str, pin_names: Sequence[str] = (), exclude: Sequence[str] = ()
         if role not in exclude and rx.search(leaf):
             return role
     return "other"
+
+
+def _named_role(name: str, role: str) -> bool:
+    """The pin name itself says the role (``VIN``, ``PVIN``), not only the net name."""
+    name = (name or "").strip().lstrip("~{").rstrip("}")
+    for r, rx in _PIN_ROLE_RES:
+        if r == role:
+            return bool(name and rx.match(name))
+    return False
 
 
 def settle_switch_nets(
@@ -370,6 +384,11 @@ class StageProblem:
         self.ic_pins: Dict[str, List[Point]] = {}
         self.ic_pin_rects: Dict[str, List[Rect]] = {}
         self.ic_gnd: List[Point] = []
+        # MCP_ISSUES #77: the power pins of a net are the pins named for its role (VIN /
+        # PVIN for the input), not every pin on the net: EN often shares VIN's net, and a
+        # loop or decap measured to EN is not the hot loop.
+        self.power_pins: Dict[str, List[Point]] = {}
+        self.power_pin_rects: Dict[str, List[Rect]] = {}
         for pad in ic["pads"]:
             n = pad["net"]
             xy = (pad["x"], pad["y"])
@@ -377,6 +396,11 @@ class StageProblem:
                 self.ic_pins.setdefault(n, []).append(xy)
             if pg.is_connected_net(n):
                 self.ic_pin_rects.setdefault(n, []).append(fg.pad_rect(pad))
+                role = self.roles.get(n)
+                name = pad.get("pinName") or ""
+                if role and _named_role(name, role):
+                    self.power_pins.setdefault(n, []).append(xy)
+                    self.power_pin_rects.setdefault(n, []).append(fg.pad_rect(pad))
             if n in self.gnd_nets:
                 self.ic_gnd.append(xy)
         # the IC's other pins' connections: lines the stage must not cross
@@ -484,17 +508,28 @@ class StageProblem:
 
     # ----------------------------------------------------------------- objective
 
+    def anchors_of(self, net: str) -> List[Point]:
+        """The IC pins a cap on ``net`` serves: the named power pins (#77), else every pin
+        of the net."""
+        return self.power_pins.get(net) or self.ic_pins.get(net, [])
+
     def _loop_area(
         self, cap_pads: Dict[str, Tuple[Point, Rect]], net: str, anchors: List[Point]
     ) -> Optional[float]:
-        """Area of cap(net) -> nearest anchor on net -> IC ground -> cap(GND)."""
+        """Area of cap(net) -> nearest anchor on net -> IC ground -> cap(GND).
+
+        A loop whose corners are collinear has no hull area but is still a loop: the
+        area never drops below LOOP_WIDTH_MM times the path from the cap's pads to the
+        pins (MCP_ISSUES #77: a cap 4.2 mm from VIN scored 0.0)."""
         hot = cap_pads.get(net)
         g_pad = next((v for n, v in cap_pads.items() if n in self.gnd_nets), None)
         if hot is None or g_pad is None or not anchors or not self.ic_gnd:
             return None
         a = min(anchors, key=lambda q: fg.dist(q, hot[0]))
         b = min(self.ic_gnd, key=lambda q: fg.dist(q, g_pad[0]))
-        return fg.hull_area([hot[0], a, b, g_pad[0]])
+        hull = fg.hull_area([hot[0], a, b, g_pad[0]])
+        path = fg.dist(hot[0], a) + fg.dist(b, g_pad[0])
+        return max(hull, LOOP_WIDTH_MM * path)
 
     def evaluate(self, state: Dict[str, Tuple[float, float, float]], detail: bool = False) -> Any:
         W = self.weights
@@ -539,7 +574,7 @@ class StageProblem:
             if self.kind[r] != "C":
                 continue
             for net in self.hot_nets:
-                area = self._loop_area(placed[r], net, self.ic_pins.get(net, []))
+                area = self._loop_area(placed[r], net, self.anchors_of(net))
                 if area is not None:
                     hot_areas.append((area, r))
         hot = min(hot_areas) if hot_areas else None
@@ -573,7 +608,7 @@ class StageProblem:
 
     def _rules(self, state, placed, hot_cap: Optional[str]) -> Dict[str, float]:
         out = {"inductorSw": 0.0, "bootCap": 0.0, "quietSide": 0.0, "escapeLane": 0.0,
-               "capsInLoop": 0.0, "decapAtPin": 0.0}  # fmt: skip
+               "capsInLoop": 0.0, "decapAtPin": 0.0, "hotCapAtPin": 0.0}  # fmt: skip
         sw_rects = [rc for n in self.sw_nets for rc in self.ic_pin_rects.get(n, [])]
         sw_pts = list(self.sw_pts)
         inductor_pads: Dict[str, List[Point]] = {}
@@ -617,17 +652,21 @@ class StageProblem:
             for lane, net in self.lanes:
                 if net not in nets and fg.rects_overlap(bx, lane):
                     out["escapeLane"] += LANE_PENALTY
-            # a decap (one pad on ground) sits at its IC pin, not halfway to another load
+            # a decap (one pad on ground) sits at its IC's power pin (the pin named for the
+            # net's role, #77), not halfway to another load or at an EN pin on the net
             if self.kind[r] == "C" and nets & self.gnd_nets:
                 for net in nets - self.gnd_nets:
-                    pins = self.ic_pin_rects.get(net)
+                    pins = self.power_pin_rects.get(net) or self.ic_pin_rects.get(net)
                     if pins and net in pads and net not in self.planes:
                         gap = min(fg.rect_gap(pads[net][1], q) for q in pins)
                         out["decapAtPin"] += self.weights.get(net, 1.0) * max(0.0, gap - 1.5)
+                        if r == hot_cap and net in self.hot_nets:
+                            # the hot-loop cap: a hard-ish rule beyond HOT_CAP_MAX_MM
+                            out["hotCapAtPin"] += HOT_CAP_WEIGHT * max(0.0, gap - HOT_CAP_MAX_MM)
             # power caps inside the loop (the hot-loop cap is counted by loopArea)
             if self.kind[r] == "C" and r != hot_cap:
                 for net in nets & self.power_nets:
-                    anchors = self.ic_pins.get(net) or [q for q in inductor_pads.get(net, [])]
+                    anchors = self.anchors_of(net) or [q for q in inductor_pads.get(net, [])]
                     a = self._loop_area(pads, net, anchors)
                     if a is not None:
                         out["capsInLoop"] += 0.25 * a

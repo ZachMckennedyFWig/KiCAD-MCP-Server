@@ -184,9 +184,36 @@ BUDGETED_COMMANDS: Dict[str, Tuple[str, float]] = {
     "route_nets": ("maxSeconds", 120.0),
     "route_connection": ("maxSeconds", 60.0),
     "route_diff_pair": ("maxSeconds", 60.0),
+    "route_power_tree": ("maxSeconds", 300.0),
+    "route_tiers": ("maxSeconds", 3600.0),
 }
 BUDGET_RESERVE_SEC = 30.0
 _BOARD_PATH_PARAMS = ("boardPath", "pcbPath")
+
+# Parameters many operations share. detail:"full" lists them on one "common:" line instead of
+# repeating their documentation per operation (TOKEN_AUDIT: half of three full docs was this
+# boilerplate); the guide (kicad_search {}) explains them once.
+COMMON_PARAMS = ("async", "notifyFile", "limit", "detail", "allowStale", "saveFirst")
+
+# Other names an operation answers to in kicad.<name>() and kicad_search names=[...].
+OP_ALIASES: Dict[str, str] = {
+    "board_stackup": "get_stackup",  # MCP_ISSUES #138: SWIG has no stackup GetList()
+}
+
+# Commands that discard the in-memory board for the file: inside a program they drop the
+# program's unsaved edits instead of saving them first (MCP_ISSUES #113).
+_RELOAD_COMMANDS = {"reload_board", "discard_or_reload"}
+
+# Commands whose purpose is to write the board file: allowed to change it inside a save=false
+# program (any other command that writes it gets the file put back, MCP_ISSUES #114).
+_FILE_WRITE_COMMANDS = {
+    "save_board",
+    "save_project",
+    "save_as",
+    "restore_snapshot",
+    "restore_state",
+    "job_apply",
+}
 
 
 def operating_mode() -> str:
@@ -360,7 +387,10 @@ class ToolInfo:
             return "\n".join(lines)
         if not self.properties:
             lines.append("  No parameters.")
+        common = [n for n in self.ordered_params() if n in COMMON_PARAMS and n not in self.required]
         for name in self.ordered_params():
+            if name in common:
+                continue
             spec = _resolve_ref(self.properties.get(name) or {}, self.schema)
             flag = " (required)" if name in self.required else ""
             desc = " ".join(str(spec.get("description", "")).split())
@@ -374,6 +404,12 @@ class ToolInfo:
                         f"      .{sub}: {render_type(sub_spec, self.schema, 1)}"
                         + (f": {sub_desc}" if sub_desc else "")
                     )
+        if common:
+            lines.append(
+                "  - common: "
+                + ", ".join(self.param_text(n) for n in common)
+                + ' (kicad_search {query: "guide"})'
+            )
         return "\n".join(lines)
 
 
@@ -411,8 +447,35 @@ Delete with kicad.remove_items(uuids), not board.Remove (#45); stuck worker: res
 Keyword-named params take a trailing underscore (from_). Board edits are saved once at the end
 (save=false keeps them in memory) and before DRC/exports/renders/reloads; with save=false, tools
 reading the board file refuse unless saveFirst=True or allowStale=True.
+More (keep-if-better, common params, file/args, gates, report, shapes, news):
+kicad_search {query: "guide"}."""
+
+
+# kicad_search {query: "guide"}: the rest of the guide, kept out of the overview (token budget).
+GUIDE_MORE = """\
 Keep-if-better: kicad.checkpoint(), kicad.revert(), kicad.measure(),
-kicad.keep_if_better(fn, kind="completion"|"quality")."""
+kicad.keep_if_better(fn, kind="completion"|"quality").
+Common params (listed as one "common:" line in detail:"full"): async_=True runs a long tool in
+the background (kicad.wait(jobId)); notifyFile=<abs path> gets a JSON when the job ends;
+limit = items per list; detail = summary|items|full; allowStale=True / saveFirst=True for tools
+that read the board file while memory has unsaved edits.
+Programs from disk: kicad_execute {file: "C:/.../step.py", args: {...}}; the program sees args
+and __file__ (a relative file is also looked up next to the loaded board).
+Checks: inside a program every check reply carries result["check"] = {ok, errors, warnings,
+top: [{ref, text, x, y}]} (DRC adds errorsByType, opens, opensCapped). kicad.check("drc") returns
+only that; kicad.gates(["drc", "courtyard", "decap", ("route", {...})]) runs several and gives
+one line each (PASS/FAIL, errors by type, warnings as a number, worst item); print() it.
+kicad.report(name, data, summary) writes <project>/.mcp-reports/<name>.json and returns
+{summary, path}: print the summary, keep the bulk on disk.
+kicad.project_brief() (~1k tokens: parts, blocks, nets, classes, board, rules, last DRC/ERC);
+kicad.net_class(net="VBUS") (effective widths/clearance/vias, neck-down);
+kicad.restore_state(name="baseline") (a saved state over the project board, reloaded).
+save=false: no operation leaves the board file changed (a tool that writes it to do its work
+gets the file put back, boardFileRestored: true); op replies say saved: false + savePending.
+reload_board / discard_or_reload drop the program's unsaved edits and rebind board.
+Reply shapes: kicad_search {names: ["run_drc"], detail: "shape"} (observed + documented).
+What changed: kicad_search {since: "2.10.0"} or {since: "2026-11-20", query: "route"}.
+Aliases: board_stackup = get_stackup."""
 
 
 class Catalog:
@@ -461,8 +524,12 @@ class Catalog:
             self._route_count = len(names)
         return self._tools
 
+    def shape_text(self, tool: ToolInfo) -> str:
+        """The reply shape of ``tool`` (observed and documented; see utils.reply_shapes)."""
+        return _shape_text(tool)
+
     def get(self, name: str) -> Optional[ToolInfo]:
-        return self.tools().get(name)
+        return self.tools().get(OP_ALIASES.get(name, name))
 
     def suggestions(self, name: str, n: int = 3) -> List[str]:
         names = list(self.tools())
@@ -544,13 +611,19 @@ class Catalog:
                     unknown.append(
                         f"{name}" + (f" (did you mean {', '.join(hint)}?)" if hint else "")
                     )
+                elif detail == "shape":
+                    out.append(self.shape_text(tool))
                 else:
+                    if str(name) != tool.name:
+                        out.append(f"({name} is an alias of {tool.name})")
                     out.append(tool.full() if full else tool.brief())
             if unknown:
                 out.append("Unknown operation(s): " + "; ".join(unknown))
             return "\n".join(out)
         if not query or not str(query).strip():
             return self.overview()
+        if str(query).strip().lower() in ("guide", "help", "usage"):
+            return USAGE_GUIDE + "\n" + GUIDE_MORE
         ranked = self.rank(str(query))
         if not ranked:
             return (
@@ -558,9 +631,12 @@ class Catalog:
                 "for the categories."
             )
         if limit is None or limit <= 0:
-            limit = DEFAULT_FULL_LIMIT if full else DEFAULT_SEARCH_LIMIT
+            limit = DEFAULT_FULL_LIMIT if full or detail == "shape" else DEFAULT_SEARCH_LIMIT
         shown = ranked[:limit]
-        body = [tool.full() if full else tool.brief() for tool, _, _ in shown]
+        if detail == "shape":
+            body = [self.shape_text(tool) for tool, _, _ in shown]
+        else:
+            body = [tool.full() if full else tool.brief() for tool, _, _ in shown]
         if len(ranked) > len(shown):
             body.append(
                 f"({len(ranked) - len(shown)} more match; raise limit or refine the query. "
@@ -572,6 +648,18 @@ class Catalog:
 # --------------------------------------------------------------------------- #
 # Execution
 # --------------------------------------------------------------------------- #
+
+
+def _shape_text(tool: ToolInfo) -> str:
+    from utils import check_envelope, reply_shapes
+
+    note = None
+    if check_envelope.is_check(tool.name):
+        note = (
+            'Code Mode adds result["check"] = {ok: bool, errors: int, warnings: int, '
+            "top: [{ref, text, x, y}], errorsByType?, opens?, opensCapped?}"
+        )
+    return "\n".join(reply_shapes.describe(tool.name, tool.description, note))
 
 
 class KicadToolError(Exception):
@@ -719,6 +807,9 @@ class KicadNamespace:
         "revert",
         "measure",
         "keep_if_better",
+        "report",
+        "gates",
+        "check",
     )
 
     def __init__(self, run: "_Run") -> None:
@@ -833,6 +924,42 @@ class KicadNamespace:
         run: _Run = object.__getattribute__(self, "_run")
         return run.keep_if_better(fn, kind, secondary, label, before)
 
+    def report(self, name: str, data: Any, summary: Any = None) -> Dict[str, Any]:
+        """Write ``data`` as JSON to ``<project>/.mcp-reports/<name>.json`` (a fixed name: the
+        next report of that name replaces it) and return {summary, path}: print the summary,
+        keep the bulk on disk."""
+        run: _Run = object.__getattribute__(self, "_run")
+        return run.report(str(name), data, summary)
+
+    def gates(self, specs: Any, top: int = 3) -> "GateResults":
+        """Run checks and give one line each: PASS/FAIL, error count (by type), opens,
+        warnings as a number, worst item. specs: aliases ("drc", "erc", "courtyard",
+        "placement", "clearance", "mechanical", "decap", "route", "escapes", "current",
+        "vias", "connectivity"), operation names, (name, params) or {op, params, label}.
+        print() the result for the lines; .ok, .passed, .failed, .gates hold the data."""
+        run: _Run = object.__getattribute__(self, "_run")
+        return run.gates(specs, int(top))
+
+    def check(self, name: str, **params: Any) -> Dict[str, Any]:
+        """Run one check and return only its common envelope {ok, errors, warnings, top:
+        [{ref, text, x, y}], ...} (the full reply stays out of the program's way)."""
+        from utils.check_envelope import resolve_gate
+
+        run: _Run = object.__getattribute__(self, "_run")
+        _, op, base = resolve_gate(name)
+        base.update(params)
+        result = run.call(op, base, check=True)
+        return result.get("check") or {"ok": None, "error": f"{op} is not a check"}
+
+
+class GateResults(dict):
+    """kicad.gates() result: a dict whose str() is the gate lines."""
+
+    def __str__(self) -> str:
+        return "\n".join([self.get("summary", "")] + list(self.get("lines") or []))
+
+    __repr__ = __str__
+
 
 def _number(value: Any, default: float, cast: Callable[[Any], Any]) -> Any:
     try:
@@ -849,6 +976,7 @@ def _run_options(params: Dict[str, Any]) -> Dict[str, Any]:
         "save": params.get("save", True) is not False,
         "max_chars": _number(params.get("maxResultChars"), DEFAULT_MAX_RESULT_CHARS, int),
         "max_images": _number(params.get("maxImages"), DEFAULT_MAX_IMAGES, int),
+        "args": params.get("args"),
     }
 
 
@@ -882,6 +1010,15 @@ class _Run:
         self.real_save: Callable[[], Dict[str, Any]] = self.iface._auto_save_board
         self.remove_guard = _RemoveGuard()
         self.checkpoints: List[str] = []  # ids taken by kicad.checkpoint() in this program
+        self.deferred_saves = 0  # deferred_save calls (op replies then say saved: false)
+        # save=false: (board path, (mtime_ns, size), bytes) of the board file, put back when an
+        # operation writes the file behind the program's back (MCP_ISSUES #114).
+        self.file_guard: Optional[Tuple[str, Tuple[int, int], bytes]] = None
+        self.args = options.get("args")
+        self.source_file: Optional[str] = None
+        from utils.wx_guard import via_width_calls
+
+        self.via_calls_at_start = via_width_calls()
 
     # -- deadline ---------------------------------------------------------- #
 
@@ -916,7 +1053,90 @@ class _Run:
         """Stands in for _auto_save_board while the program runs."""
         self.pending = True
         self.mutated = True
+        self.deferred_saves += 1
         return {"saved": True, "deferred": True}
+
+    # -- save=false: the board file stays as it was (MCP_ISSUES #114) ------ #
+
+    def _board_file(self) -> Optional[str]:
+        getter = getattr(self.iface, "_current_board_path", None)
+        try:
+            path = getter() if callable(getter) else None
+        except Exception:
+            path = None
+        return path if isinstance(path, str) and path else None
+
+    @staticmethod
+    def _stat(path: str) -> Optional[Tuple[int, int]]:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def guard_file_before(self) -> None:
+        """Remember the board file before an operation of a save=false program."""
+        if self.save_enabled:
+            return
+        path = self._board_file()
+        if not path:
+            self.file_guard = None
+            return
+        sig = self._stat(path)
+        if sig is None:
+            self.file_guard = None
+            return
+        if self.file_guard and self.file_guard[0] == path and self.file_guard[1] == sig:
+            return
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            self.file_guard = None
+            return
+        self.file_guard = (path, sig, data)
+
+    def guard_file_after(self, name: str, result: Dict[str, Any]) -> None:
+        """Put the board file back when ``name`` wrote it inside a save=false program; its
+        change stays in memory. Commands that exist to write the file keep their write."""
+        if self.save_enabled or not self.file_guard:
+            return
+        path, sig, data = self.file_guard
+        now = self._stat(path)
+        if now == sig:
+            return
+        if name in _FILE_WRITE_COMMANDS:
+            self.file_guard = None
+            result.setdefault("boardFileWritten", True)
+            return
+        from utils.file_io import write_bytes_atomic
+
+        try:
+            write_bytes_atomic(Path(path), data)
+        except OSError as exc:
+            self.warnings.append(
+                f"{name} wrote the board file and it could not be put back ({exc}); the file "
+                "now holds the program's in-memory state (save=false not honoured)"
+            )
+            self.file_guard = None
+            return
+        recorder = getattr(self.iface, "_record_board_signature", None)
+        if callable(recorder):
+            try:
+                recorder()
+            except Exception:
+                pass
+        self.file_guard = (path, self._stat(path) or sig, data)
+        self.pending = True
+        self.mutated = True
+        result["boardFileRestored"] = True
+        if result.get("saved") is True:
+            result["saved"] = False
+        note = (
+            f"{name} writes the board file to do its work; the file was put back (save=false), "
+            "so its result is in memory only"
+        )
+        if note not in self.warnings:
+            self.warnings.append(note)
 
     def take_baseline(self) -> None:
         board = getattr(self.iface, "board", None)
@@ -963,6 +1183,7 @@ class _Run:
             self.namespace["board"] = getattr(self.iface, "board", None)
         if status.get("saved"):
             self.saved = True
+            self.file_guard = None
             self.take_baseline()
         else:
             message = status.get("warning") or status.get("error") or status.get("skipped")
@@ -985,6 +1206,39 @@ class _Run:
                 if not current or os.path.normcase(wanted) != os.path.normcase(current):
                     return True
         return False
+
+    def is_reload(self, name: str, args: Dict[str, Any]) -> bool:
+        """``name`` replaces the in-memory board with the same board's file (MCP_ISSUES #113)."""
+        if name in _RELOAD_COMMANDS:
+            return True
+        if name not in ("open_board", "open_project"):
+            return False
+        target = args.get("boardPath") or args.get("path") or args.get("filename")
+        current = self._board_file()
+        if not target or not current:
+            return False
+        target = str(target)
+        if target.lower().endswith(".kicad_pro"):
+            target = os.path.splitext(target)[0] + ".kicad_pcb"
+        try:
+            target = str(Path(target).resolve())
+        except OSError:
+            return False
+        return os.path.normcase(target) == os.path.normcase(current)
+
+    def after_reload(self, name: str) -> None:
+        """The board was reloaded from its file: the program's unsaved edits are gone."""
+        dropped = self.pending
+        self.pending = False
+        if not self.saved:
+            self.mutated = False
+        self.file_guard = None
+        self.take_baseline()
+        if dropped:
+            self.warnings.append(
+                f"{name} dropped this program's unsaved board edits (the board is the file "
+                "again; nothing is saved at the end for them)"
+            )
 
     def has_unsaved_edits(self) -> bool:
         """The program changed the board and that change is not on disk yet."""
@@ -1098,6 +1352,7 @@ class _Run:
                 name,
                 "unknown operation" + (f"; did you mean {', '.join(hint)}?" if hint else ""),
             )
+        name = OP_ALIASES.get(name, name)
         params = dict(params)
         stale_options: Dict[str, Any] = {}
         if name in STALE_GUARDED_COMMANDS:
@@ -1115,6 +1370,7 @@ class _Run:
         adapter = ARGUMENT_ADAPTERS.get(name)
         if adapter is not None:
             args = adapter(args)
+        reload = self.is_reload(name, args)
         if name in STALE_GUARDED_COMMANDS:
             try:
                 args.update(self.before_stale_guarded(name, args, stale_options))
@@ -1123,10 +1379,18 @@ class _Run:
                 if check:
                     raise
                 return {**exc.result, "errorDetails": exc.message}
+        elif reload:
+            pass  # discards the program's edits instead of saving them first (#113)
         elif self.needs_flush(name, args):
             self.flush(name)
         clamped = self.clamp_budget(name, args)
         board_before = getattr(self.iface, "board", None)
+        if args.get("dryRun") is True and self.uses_board:
+            # A dry run may reorder items it restores: record direct edits made so far, then
+            # re-baseline after it so the reorder does not read as a change (#107).
+            self.has_unsaved_edits()
+        self.guard_file_before()
+        deferred_before = self.deferred_saves
 
         previous = sys.gettrace()
         sys.settrace(None)  # nested commands run untraced (and at full speed)
@@ -1146,15 +1410,30 @@ class _Run:
         ok = result.get("success", True) is not False
         if not ok:
             self.failed += 1
+        self.guard_file_after(name, result)
         if ok and name in _SAVING_COMMANDS and not args.get("filename"):
             self.pending = False
             self.saved = True
+            self.file_guard = None
             self.take_baseline()
         board_after = getattr(self.iface, "board", None)
         if board_after is not board_before:
             self.namespace["board"] = board_after
             self.take_baseline()
+        if ok and reload:
+            self.after_reload(name)
+        elif args.get("dryRun") is True and self.uses_board and ok:
+            self.take_baseline()
+        if self.deferred_saves > deferred_before:
+            self.honest_save_flags(result)
         result = _strip_private(result)
+        self.note_skipped(name, result)
+        from utils import check_envelope, reply_shapes
+
+        reply_shapes.observe(name, result)
+        envelope = check_envelope.envelope(name, result)
+        if envelope is not None and "check" not in result:
+            result["check"] = envelope
         self.collect_images(result, images)
         broken = self.broken_reason(result)
         if broken:
@@ -1170,6 +1449,155 @@ class _Run:
                 message += f" ({str(details).strip().splitlines()[0][:300]})"
             raise KicadToolError(name, message, result)
         return result
+
+    def honest_save_flags(self, result: Dict[str, Any]) -> None:
+        """The operation's save was deferred: its reply must not say it was saved
+        (MCP_ISSUES #123: cleanup_dangling said saved:true inside a save=false program)."""
+        status = result.get("autoSave")
+        if isinstance(status, dict) and status.get("deferred"):
+            result.pop("autoSave", None)
+        if result.get("saved") is True:
+            result["saved"] = False
+            result["savePending"] = (
+                "written at the end of the program"
+                if self.save_enabled
+                else "in memory only: this program runs with save=false"
+            )
+
+    def note_skipped(self, name: str, result: Dict[str, Any]) -> None:
+        """Requested items an operation skipped become a program warning (#87/#129)."""
+        skipped = result.get("skipped")
+        if not isinstance(skipped, dict) or result.get("success") is False:
+            return
+        counts = {k: v for k, v in skipped.items() if isinstance(v, int) and v}
+        if counts:
+            self.warnings.append(
+                f"{name} skipped "
+                + ", ".join(f"{n} {k}" for k, n in counts.items())
+                + (f" ({result['warnings'][0]})" if result.get("warnings") else "")
+            )
+
+    # -- report / gates (TOKEN_AUDIT T2/T3, MCP_ISSUES #78) ----------------- #
+
+    def report(self, name: str, data: Any, summary: Any) -> Dict[str, Any]:
+        from utils.file_io import write_text_atomic
+        from utils.reply_digest import REPORT_DIRNAME, _user_report_dir, find_project_dir
+
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "report"
+        project = find_project_dir(
+            self._board_file() or "", getattr(self.iface, "_current_project_path", None) or ""
+        )
+        folder = project / REPORT_DIRNAME if project is not None else _user_report_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{slug}.json"
+        text = json.dumps(_to_json_compatible(data), indent=1, default=_json_default)
+        write_text_atomic(path, text + "\n", "\n")
+        if summary is None:
+            if isinstance(data, dict):
+                summary = f"{len(data)} keys: " + ", ".join(list(map(str, data))[:8])
+            elif isinstance(data, (list, tuple)):
+                summary = f"{len(data)} items"
+            else:
+                summary = _trim(str(data), 200)
+        return {"summary": summary, "path": str(path), "bytes": len(text)}
+
+    def gates(self, specs: Any, top: int) -> "GateResults":
+        from utils import check_envelope
+
+        if isinstance(specs, (str, dict)):
+            specs = [specs]
+        lines: List[str] = []
+        compact: List[Dict[str, Any]] = []
+        for spec in specs or []:
+            failure: Optional[str] = None
+            env: Optional[Dict[str, Any]] = None
+            try:
+                label, op, params = check_envelope.resolve_gate(spec)
+            except Exception as exc:
+                label, op, params = str(spec), "", {}
+                failure = str(exc)
+            if failure is None:
+                try:
+                    result = self.call(op, params, check=False)
+                except KicadToolError as exc:  # unknown operation, bad params
+                    result = {"success": False, "message": exc.message}
+                if result.get("success") is False:
+                    failure = _trim(str(result.get("message") or "failed"), 200)
+                else:
+                    env = result.get("check") or check_envelope.envelope(op, result, top)
+            line = check_envelope.gate_line(label, env, failure)
+            lines.append(line)
+            gate = {"gate": label, "op": op, "pass": line.startswith("PASS")}
+            if env:
+                gate.update({k: env.get(k) for k in ("errors", "warnings", "opens") if k in env})
+                gate["top"] = list(env.get("top") or [])[:top]
+            if failure:
+                gate["error"] = failure
+            compact.append(gate)
+        passed = [g["gate"] for g in compact if g["pass"]]
+        failed = [g["gate"] for g in compact if not g["pass"]]
+        return GateResults(
+            ok=not failed,
+            summary=check_envelope.summarize_gates(lines),
+            lines=lines,
+            passed=passed,
+            failed=failed,
+            gates=compact,
+        )
+
+    # -- freshness at program start (MCP_ISSUES #113) ---------------------- #
+
+    def sync_board(self) -> None:
+        """Make every handler see iface.board, and reload a board whose file changed on disk
+        while memory holds no unsaved edits, so a program never starts on a stale board."""
+        iface = self.iface
+        board = getattr(iface, "board", None)
+        handlers = [
+            getattr(iface, n, None)
+            for n in ("board_commands", "routing_commands", "component_commands")
+        ]
+        if board is not None and any(
+            h is not None and getattr(h, "board", board) is not board for h in handlers
+        ):
+            updater = getattr(iface, "_update_command_handlers", None)
+            if callable(updater):
+                updater()
+                self.warnings.append(
+                    "Some operations still held a previous board object; they now use the "
+                    "loaded board"
+                )
+        if board is None or getattr(iface, "session_backend", None) == "ipc":
+            return
+        path = self._board_file()
+        expected = getattr(iface, "_board_disk_signature", None)
+        signer = getattr(iface, "_disk_signature", None)
+        if not path or not expected or not callable(signer):
+            return
+        current = signer(path)
+        if current is None or current[1] == expected[1]:
+            return
+        status = getattr(iface, "_last_auto_save_status", None) or {}
+        if status.get("memChangesUnsaved"):
+            self.warnings.append(
+                "The board file changed on disk and memory holds unsaved edits: the program "
+                "runs on the in-memory board (discard_or_reload loads the file)"
+            )
+            return
+        loader = getattr(iface, "_safe_load_board", None)
+        fresh = loader(path) if callable(loader) else None
+        if fresh is None:
+            return
+        iface.board = fresh
+        updater = getattr(iface, "_update_command_handlers", None)
+        if callable(updater):
+            updater()
+        recorder = getattr(iface, "_record_board_signature", None)
+        if callable(recorder):
+            recorder()
+        self.warnings.append(
+            "The board file changed on disk since it was loaded (no unsaved edits in memory): "
+            "reloaded it before the program ran"
+        )
 
     def clamp_budget(self, name: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Cut a budgeted operation's time limit to the program's remaining time (minus
@@ -1262,6 +1690,7 @@ class _Run:
             raise KicadToolError("revert", str(exc))
         # The board was reloaded from the restored file: memory and disk agree.
         self.namespace["board"] = getattr(self.iface, "board", None)
+        self.file_guard = None
         self.pending = False
         self.saved = True
         self.take_baseline()
@@ -1434,7 +1863,10 @@ class _Run:
             "math": math,
             "re": re,
             "collections": collections,
+            "args": self.args if self.args is not None else {},
         }
+        if self.source_file:
+            ns["__file__"] = self.source_file
         self.namespace = ns
         return ns
 
@@ -1492,11 +1924,16 @@ class CodeModeCommands:
         names = params.get("names")
         if isinstance(names, str):
             names = [names]
-        detail = "full" if params.get("detail") == "full" else "brief"
+        detail = params.get("detail") if params.get("detail") in ("full", "shape") else "brief"
         try:
             limit = int(params["limit"]) if params.get("limit") is not None else None
         except (TypeError, ValueError):
             limit = None
+        since = params.get("since")
+        if since:
+            from utils.changelog_index import since_text
+
+            return {"success": True, "text": since_text(str(since), params.get("query"), limit)}
         text = self.catalog.search_text(
             query=params.get("query"), names=names, detail=detail, limit=limit
         )
@@ -1517,10 +1954,21 @@ class CodeModeCommands:
         if self._active is not None:
             return {"success": False, "message": "kicad_execute cannot be nested"}
         code = params.get("code")
+        source_file: Optional[str] = None
+        if params.get("file"):
+            if isinstance(code, str) and code.strip():
+                return {"success": False, "message": "give code or file, not both"}
+            code, source_file, problem = self._read_program(str(params["file"]))
+            if problem:
+                return {"success": False, "message": problem}
         if not isinstance(code, str) or not code.strip():
-            return {"success": False, "message": "code (Python source) is required"}
+            return {
+                "success": False,
+                "message": "code (Python source) or file (path of a .py program) is required",
+            }
 
         run = _Run(self, _run_options(params))
+        run.source_file = source_file
         code_lines = code.splitlines()
         linecache.cache[CODE_FILENAME] = (
             len(code),
@@ -1552,6 +2000,7 @@ class CodeModeCommands:
                 run.uses_board = _uses_board(tree) or (
                     last_expr is not None and _uses_board(last_expr)
                 )
+                run.sync_board()
                 ns = run.build_namespace()
                 run.take_baseline()
                 sys.settrace(run.tracer())
@@ -1603,9 +2052,43 @@ class CodeModeCommands:
             self.iface._in_code_mode = False
 
         try:
-            return self._reply(run, value, has_value, error, code_lines)
+            from utils import reply_shapes
+
+            reply_shapes.flush()
+        except Exception:
+            pass
+        try:
+            reply = self._reply(run, value, has_value, error, code_lines)
+            if source_file:
+                reply["file"] = source_file
+            return reply
         finally:
             linecache.cache.pop(CODE_FILENAME, None)
+
+    MAX_PROGRAM_BYTES = 1_000_000
+
+    def _read_program(self, file: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """(source, resolved path, problem) of a program file; a relative path is tried
+        against the loaded project's folder too."""
+        path = Path(file).expanduser()
+        if not path.is_absolute() and not path.exists():
+            board_path = None
+            try:
+                board_path = self.iface._current_board_path()
+            except Exception:
+                pass
+            if board_path:
+                candidate = Path(board_path).parent / path
+                if candidate.exists():
+                    path = candidate
+        if path.suffix.lower() != ".py":
+            return None, None, f"file must be a .py program, not {file!r}"
+        try:
+            if path.stat().st_size > self.MAX_PROGRAM_BYTES:
+                return None, None, f"{file} is larger than {self.MAX_PROGRAM_BYTES} bytes"
+            return path.read_text(encoding="utf-8-sig"), str(path.resolve()), None
+        except OSError as exc:
+            return None, None, f"cannot read program file {file}: {exc}"
 
     def _reply(
         self,
@@ -1647,6 +2130,18 @@ class CodeModeCommands:
             reply["images"] = [{"data": i.data, "mimeType": i.mime} for i in run.images]
         if run.remove_guard.count:
             run.warnings.append(run.remove_guard.warning())
+        try:
+            from utils.wx_guard import via_width_calls
+
+            via_calls = via_width_calls() - run.via_calls_at_start
+        except Exception:
+            via_calls = 0
+        if via_calls:
+            run.warnings.append(
+                f"via.GetWidth() without a layer was called {via_calls} time(s): KiCad 10 vias "
+                "are padstacks, so it returned the top-layer width; pass a layer, e.g. "
+                "via.GetWidth(pcbnew.F_Cu) (MCP_ISSUES #112)"
+            )
         if run.images_dropped:
             run.warnings.append(
                 f"{run.images_dropped} image(s) not returned (maxImages={run.max_images})"
@@ -1712,6 +2207,13 @@ def code_mode_routes(iface: Any) -> Dict[str, Callable[[Dict[str, Any]], Dict[st
     """Routes for KiCADInterface.command_routes."""
     commands = CodeModeCommands(iface)
     iface.code_mode_commands = commands
+    try:
+        from utils import rule_fingerprint, wx_guard
+
+        wx_guard.install()  # no modal assert dialog can wedge the worker (#112)
+        rule_fingerprint.install_job_start_note(iface)  # board + rules on job start (#86)
+    except Exception as exc:  # pragma: no cover - best effort
+        logger.debug(f"code mode guards not installed: {exc}")
     return {
         "kicad_search": commands.kicad_search,
         "kicad_execute": commands.kicad_execute,

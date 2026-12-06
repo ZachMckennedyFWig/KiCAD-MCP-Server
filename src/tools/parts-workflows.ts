@@ -170,7 +170,42 @@ Footprints come from the JLCEDA/EasyEDA official library; the footprint descript
         .boolean()
         .optional()
         .describe("Also download the STEP model into <library>.3dshapes"),
-      overwrite: z.boolean().optional().describe("Replace an existing footprint of the same name"),
+      overwrite: z
+        .boolean()
+        .optional()
+        .describe(
+          "Replace an existing footprint of the same name. Without it an existing footprint is " +
+            "not written over: the reply has written:false and existing{} compares the new import " +
+            "with the library copy pad by pad",
+        ),
+      compareTo: z
+        .string()
+        .optional()
+        .describe(
+          "Footprint ('Lib:Name' or .kicad_mod path) to compare the import with pad by pad after " +
+            "aligning them (rotation in 90 degree steps and best-fit shift); pads off by more than " +
+            "thresholdMm and size/drill/shape differences are flagged (reply.compareTo)",
+        ),
+      compareStock: z
+        .boolean()
+        .optional()
+        .describe(
+          "Without compareTo: compare with an obvious KiCad stock equivalent (package family such as " +
+            "R0603/SOT-23/SOIC-8, or a stock footprint named after the part number) with the same " +
+            "pad count, as reply.stockComparison (default true)",
+        ),
+      thresholdMm: z
+        .number()
+        .optional()
+        .describe("Pad offset flagged by the comparisons, mm (default 0.2)"),
+      courtyard: z
+        .enum(["keep", "body"])
+        .optional()
+        .describe(
+          "'body': a courtyard polygon hugging the body outline, pad rows and tabs (+courtyardMargin) " +
+            "instead of one rectangle around everything; 'keep' (default) keeps the rectangle and " +
+            "says when the body courtyard would be much smaller (summary.courtyardBody)",
+        ),
       refresh: z.boolean().optional().describe("Ignore the cache and fetch again"),
       register: z
         .boolean()
@@ -545,6 +580,129 @@ Returns {footprint, path, lcsc, lcscFrom, model{status, offset, rotate, seat, re
           { type: "text" as const, text: JSON.stringify(meta) },
         ],
       };
+    },
+  );
+  // ---- Sync workstream: pin map, footprint comparison, variant check, part swap ----
+
+  server.tool(
+    "pin_map",
+    "Pad number -> [pin name, pin type, net] of one part, from the schematic (kicad-cli's netlist, " +
+      "as KiCad's Update PCB uses it; MCP_ISSUES #126), with the loaded board's pads checked " +
+      "beside it: board{pads, padsWithoutPin, pinsWithoutPad, netDiffers, padPinNamesStale}. " +
+      "Reply: {reference, value, footprint, pinCount, columns:[name,type,net], pins:{'1':[...]}}.",
+    {
+      reference: z.string().describe("Reference designator, e.g. 'U901'"),
+      schematicPath: z
+        .string()
+        .optional()
+        .describe("Root schematic (default: the loaded board's .kicad_sch)"),
+      boardPath: z.string().optional().describe("Board whose project to use (default: loaded)"),
+      pads: z.array(z.string()).optional().describe("Only these pad numbers"),
+      board: z
+        .boolean()
+        .optional()
+        .describe("Check the loaded board's pads against the pins (default true)"),
+    },
+    async (args: Record<string, unknown>) => {
+      const result = await callKicadScript("pin_map", args);
+      return formatKicadResult(result);
+    },
+  );
+
+  server.tool(
+    "compare_footprints",
+    "Compare footprint b against a pad by pad (MCP_ISSUES #135, wishlist #21/#27). Each is " +
+      "'Lib:Name', a .kicad_mod path, or a board reference ('board:J1' or 'J1', brought back to its " +
+      "library frame). b is turned in 90 degree steps and shifted for the best fit (pads matched by " +
+      "number when they share numbers, else by position); pads off by more than thresholdMm and " +
+      "size/drill/shape/type differences are flagged, graphics (silk/fab/courtyard outline sizes) and " +
+      "3D models compared. Reply: {same, message, alignment{rotation, shiftMm, matchedBy}, " +
+      "pads{a, b, matched, onlyInA, onlyInB, maxOffsetMm, renumbered?}, flaggedCount, flagged[{pad, " +
+      "offset, offsetMm, differences}], layers (changed only), models?}; pairs with detail='full'.",
+    {
+      a: z.string().describe("Reference footprint: 'Lib:Name', .kicad_mod path or board reference"),
+      b: z.string().describe("Footprint to check against a (same forms)"),
+      thresholdMm: z.number().optional().describe("Pad offset that is flagged, mm (default 0.2)"),
+      align: z
+        .boolean()
+        .optional()
+        .describe("Find the best rotation/shift first (default true); false compares in place"),
+      projectPath: z
+        .string()
+        .optional()
+        .describe(".kicad_pro or project directory for the fp-lib-table (default: loaded board's)"),
+      limit: z.number().optional().describe("Flagged pads listed (default 10)"),
+      detail: z.enum(["summary", "full"]).optional().describe("'full' adds every pad pair"),
+    },
+    async (args: Record<string, unknown>) => {
+      const result = await callKicadScript("compare_footprints", args);
+      return formatKicadResult(result);
+    },
+  );
+
+  server.tool(
+    "check_variant",
+    "Check a candidate LCSC part before swapping it in for an out-of-stock one (wishlist #24): " +
+      "the current symbol's pins against the candidate's EasyEDA symbol pin by pin (pins{same, " +
+      "onlyCurrent, onlyCandidate, nameDiffers}); the candidate's EasyEDA footprint, imported into a " +
+      "scratch library (renumbered to the current symbol), against the current footprint pad by pad " +
+      "(footprint{same, pads, flagged}); stock and unit price (live when the fab tools provide a live " +
+      "stock helper, else the local JLC catalogue with its date: stockSource, cacheDate); and the " +
+      "catalogue attributes that differ (attributeDifferences, e.g. flash/RAM of an MCU). Writes " +
+      "nothing to the project.",
+    {
+      reference: z.string().describe("Reference of the part to replace, e.g. 'U201'"),
+      newLcsc: z.string().describe("Candidate LCSC number, e.g. 'C114410'"),
+      currentLcsc: z
+        .string()
+        .optional()
+        .describe("Current LCSC number (default: the symbol's LCSC field)"),
+      quantity: z.number().optional().describe("Order quantity for the unit price (default 1)"),
+      liveStock: z
+        .boolean()
+        .optional()
+        .describe("Use a live stock helper when available (default true)"),
+      refresh: z.boolean().optional().describe("Fetch the candidate from EasyEDA again"),
+      schematicPath: z.string().optional().describe("Root schematic (default: the loaded board's)"),
+      boardPath: z.string().optional().describe("Board whose project to use (default: loaded)"),
+    },
+    async (args: Record<string, unknown>) => {
+      const result = await callKicadScript("check_variant", args);
+      return formatKicadResult(result);
+    },
+  );
+
+  server.tool(
+    "swap_part",
+    "Change one part everywhere in one call (wishlist #24, MCP_ISSUES #139): value, LCSC field " +
+      "and/or footprint on every unit of the symbol in the schematic sheets, on the design board " +
+      "(footprint swapped keeping place, side, rotation, lock, fields and pad nets) and on every " +
+      "board derived from it: split copies and panels found through <board>.kicad_mcp.json files " +
+      "that name their source boards, plus derivedBoards. Footprints on derived boards are matched by " +
+      "symbol path, then reference. Reply: {schematic{files, units, sharedWith?}, boards[{board, " +
+      "role, footprints, changed, saved, droppedPadNets?}], needsRebuild (fab_package per changed " +
+      "board, copper checks after a footprint swap), warnings}. dryRun previews on copies read from " +
+      "disk.",
+    {
+      reference: z.string().describe("Reference designator, e.g. 'U201'"),
+      value: z.string().optional().describe("New value"),
+      lcsc: z.string().optional().describe("New LCSC number"),
+      footprint: z.string().optional().describe("New footprint 'Lib:Name'"),
+      lcscField: z
+        .string()
+        .optional()
+        .describe("Field name for the LCSC number (default: the symbol's existing one, else LCSC)"),
+      derivedBoards: z
+        .array(z.string())
+        .optional()
+        .describe("More derived board files to update (absolute paths)"),
+      dryRun: z.boolean().optional().describe("Report what would change; write nothing"),
+      schematicPath: z.string().optional().describe("Root schematic (default: the loaded board's)"),
+      boardPath: z.string().optional().describe("Design board (default: the loaded one)"),
+    },
+    async (args: Record<string, unknown>) => {
+      const result = await callKicadScript("swap_part", args);
+      return formatKicadResult(result);
     },
   );
 }

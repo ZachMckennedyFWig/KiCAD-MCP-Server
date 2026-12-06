@@ -200,6 +200,10 @@ def _fp(ref, x, y, hw=2.0, hh=1.5, flipped=False, thru=()):
     ct = MagicMock()
     ct.OutlineCount.return_value = 1
     ct.BBox.return_value = box(x - hw, y - hh, x + hw, y + hh)
+    chain = MagicMock()  # upstream reads each outline's points (BBox(-Width()))
+    chain.Width.return_value = 0
+    chain.BBox.return_value = box(x - hw, y - hh, x + hw, y + hh)
+    ct.Outline.return_value = chain
     fp.GetCourtyard.return_value = ct
     fp.GetBoundingBox.return_value = box(x - hw, y - hh, x + hw, y + hh)
     pads = []

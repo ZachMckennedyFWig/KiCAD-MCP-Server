@@ -99,6 +99,9 @@ class _Settings:
 
 
 class _Board:
+    def IsLayerEnabled(self, layer_id):  # upstream refuses layers the board lacks
+        return True
+
     def __init__(self, path):
         self.path = str(path)
         self.added = []

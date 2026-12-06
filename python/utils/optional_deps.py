@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+import importlib
+from typing import Any, Dict, Optional, Tuple
 
 #: Commands that cannot run (or would silently run degraded) without shapely.
 NEEDS_SHAPELY = frozenset(
     {
         "plan_escapes",
+        "audit_escapes",
         "complete_opens",
         "resolve_boxed_pins",
         "apply_escape_template",
@@ -17,20 +19,31 @@ NEEDS_SHAPELY = frozenset(
         "add_parallel_vias",
         "power_corridors",
         "power_finish",
+        "placement_probe",
+        "relocate_part",
+        "nudge",
     }
 )
+
+#: Other commands with optional packages: command -> ((import name, pip name), ...).
+NEEDS_PACKAGES: Dict[str, Tuple[Tuple[str, str], ...]] = {
+    # Screenshot analysis of JLC's placement preview (MCP_ISSUES #137).
+    "audit_jlc_preview": (("numpy", "numpy"), ("PIL", "Pillow")),
+}
 
 
 def refuse_missing_package(command: str) -> Optional[Dict[str, Any]]:
     """A failure reply (nothing was changed) when ``command`` needs a missing package."""
-    if command not in NEEDS_SHAPELY:
+    needs = (("shapely", "shapely"),) if command in NEEDS_SHAPELY else NEEDS_PACKAGES.get(command)
+    if not needs:
         return None
-    try:
-        import shapely  # type: ignore[import-untyped]  # noqa: F401
-    except ImportError as exc:
-        return {
-            "success": False,
-            "message": f"{command} needs shapely: pip install shapely",
-            "errorDetails": str(exc),
-        }
+    for module, pip_name in needs:
+        try:
+            importlib.import_module(module)
+        except ImportError as exc:
+            return {
+                "success": False,
+                "message": f"{command} needs {pip_name}: pip install {pip_name}",
+                "errorDetails": str(exc),
+            }
     return None

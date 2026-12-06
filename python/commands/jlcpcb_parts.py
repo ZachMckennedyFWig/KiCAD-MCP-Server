@@ -631,6 +631,16 @@ class JLCPCBPartsManager:
 
         return alternatives[:limit]
 
+    def is_empty(self) -> bool:
+        """True when the database is missing, unopened or holds no parts (#130)."""
+        if self.conn is None:
+            return True
+        try:
+            with closing(self.conn.cursor()) as cursor:
+                return cursor.execute("SELECT 1 FROM components LIMIT 1").fetchone() is None
+        except sqlite3.Error:
+            return True
+
     def close(self) -> None:
         """Close the database connection and release the file handle.
 
@@ -644,6 +654,171 @@ class JLCPCBPartsManager:
                 conn.close()
             except Exception as exc:  # pragma: no cover - defensive
                 logger.debug(f"Closing JLCPCB database failed: {exc}")
+
+
+# --------------------------------------------------------------------------- #
+# Fallback to the jlcparts source cache (MCP_ISSUES #130)
+# --------------------------------------------------------------------------- #
+#
+# ``search_jlcpcb_parts`` / ``get_jlcpcb_part`` read only ``jlcpcb_parts.db``. When a
+# download's final swap failed (WinError 32: another server process held the file
+# open), that file stayed empty while the downloaded source
+# (``jlcparts_cache/cdfer.sqlite3``) was kept, so C114409 / C9006 came back "not found"
+# although the cache (which ``jlc_bom_report`` reads) had them. These helpers answer
+# from the cache, read-only, whenever the server's own database is empty or lacks the
+# part, and say so (``source: "jlcparts-cache"`` plus the data date).
+
+CACHE_SOURCE = "jlcparts-cache"
+
+
+def cache_db_path() -> Path:
+    """The downloader's source cache (yaqwsx/CDFER SQLite)."""
+    return PlatformHelper.get_data_dir() / "jlcparts_cache" / "cdfer.sqlite3"
+
+
+def open_cache_db(path: Optional[Path] = None) -> Any:
+    """A read-only ``jlc_sourcing.PartsDB`` on the source cache, or None."""
+    from commands.jlc_sourcing import PartsDB
+
+    p = Path(path) if path else cache_db_path()
+    try:
+        if not p.is_file() or p.stat().st_size == 0:
+            return None
+        db = PartsDB(p)
+    except Exception as exc:  # unreadable / not a parts DB: no fallback
+        logger.debug(f"jlcparts cache {p} not usable: {exc}")
+        return None
+    if db.count_hint() == 0:
+        db.close()
+        return None
+    return db
+
+
+_LIBRARY_NAMES = {"basic": "Basic", "preferred": "Preferred", "extended": "Extended"}
+
+
+def cache_part_row(part: Dict[str, Any]) -> Dict[str, Any]:
+    """A ``PartsDB`` part in the shape ``JLCPCBPartsManager`` rows have."""
+    prices = part.get("prices") or []
+    return {
+        "lcsc": part["lcsc"],
+        "category": part.get("category", ""),
+        "subcategory": part.get("subcategory", ""),
+        "mfr_part": part.get("mfr", ""),
+        "package": part.get("package", ""),
+        "manufacturer": part.get("manufacturer", ""),
+        "library_type": _LIBRARY_NAMES.get(part.get("libraryType") or "", "Extended"),
+        "description": part.get("description", ""),
+        "stock": part.get("stock", 0),
+        "price_json": json.dumps(prices),
+        "price_breaks": prices,
+        "attributes": part.get("attributes") or {},
+    }
+
+
+def _fallback_note(db: Any) -> Dict[str, Any]:
+    info = db.describe()
+    return {
+        "source": CACHE_SOURCE,
+        "cachePath": info.get("path"),
+        **{k: info[k] for k in ("dataDate", "ageDays") if k in info},
+    }
+
+
+def search_parts_with_fallback(manager: JLCPCBPartsManager, params: Dict[str, Any]) -> Dict:
+    """``search_jlcpcb_parts``: the server's database, else the jlcparts cache (#130)."""
+    library_type = params.get("library_type", "All")
+    if library_type == "All":
+        library_type = None
+    try:
+        limit = max(1, int(params.get("limit", 20) or 20))
+    except (TypeError, ValueError):
+        limit = 20
+    query = params.get("query")
+    in_stock = params.get("in_stock", True)
+    empty = manager.is_empty()
+    parts: List[Dict] = []
+    if not empty:
+        parts = manager.search_parts(
+            query=query,
+            category=params.get("category"),
+            package=params.get("package"),
+            library_type=library_type,
+            manufacturer=params.get("manufacturer"),
+            in_stock=in_stock,
+            limit=limit,
+        )
+        for part in parts:
+            if part.get("price_json"):
+                try:
+                    part["price_breaks"] = json.loads(part["price_json"])
+                except (TypeError, ValueError):
+                    part["price_breaks"] = []
+        if parts:
+            return {"success": True, "parts": parts, "count": len(parts), "source": "local-db"}
+    db = open_cache_db()
+    if db is None:
+        out = {"success": True, "parts": [], "count": 0, "source": "local-db"}
+        if empty:
+            out["warning"] = (
+                f"The JLCPCB parts database {manager.db_path} is empty and no jlcparts cache "
+                "was found: run download_jlcpcb_database."
+            )
+        return out
+    with db:
+        found = db.search(
+            query,
+            params.get("category"),
+            params.get("package"),
+            library_type,
+            params.get("manufacturer"),
+            bool(in_stock),
+            limit,
+        )
+        note = _fallback_note(db)
+    rows = [cache_part_row(p) for p in found]
+    why = "is empty" if empty else "has no match"
+    out = {"success": True, "parts": rows, "count": len(rows), **note}
+    out["note"] = (
+        f"{manager.db_path or 'jlcpcb_parts.db'} {why}: answered from the jlcparts cache"
+        + (f" (data {note['dataDate']}, {note['ageDays']} days old)" if "dataDate" in note else "")
+        + "."
+    )
+    return out
+
+
+def get_part_from_cache(lcsc: str) -> Optional[Dict[str, Any]]:
+    """One part from the jlcparts cache with its data date, or None (#130)."""
+    db = open_cache_db()
+    if db is None:
+        return None
+    with db:
+        part = db.get(lcsc)
+        if part is None:
+            return None
+        row = cache_part_row(part)
+        note = _fallback_note(db)
+        date = db.part_date(lcsc)
+    if date:
+        note["dataDate"] = date
+    row["stockDate"] = note.get("dataDate")
+    row["_note"] = note
+    return row
+
+
+def cache_stats() -> Optional[Dict[str, Any]]:
+    """Path, part count and data date of the jlcparts cache, or None."""
+    db = open_cache_db()
+    if db is None:
+        return None
+    with db:
+        try:
+            total = db.conn.execute(
+                f"SELECT COUNT(*) FROM [{db.relation}] WHERE {db.present_sql}"
+            ).fetchone()[0]
+        except sqlite3.Error:
+            total = None
+        return {"total_parts": total, **_fallback_note(db)}
 
 
 if __name__ == "__main__":

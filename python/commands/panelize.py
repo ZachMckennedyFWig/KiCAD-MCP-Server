@@ -466,26 +466,34 @@ def analyze_seam(
             )
         out["existingTabs"] = existing
     if ignored:
-        half = tab_w / 2
-        remove: Dict[str, Dict[str, Any]] = {}
-        for b in ignored:
-            near = [t for t in tabs if b["interval"][0] < t + half and b["interval"][1] > t - half]
-            if not near:
-                continue
-            key = b.get("uuid") or b["label"]
-            entry = remove.setdefault(
-                key,
-                {
-                    "item": b["label"],
-                    **({"uuid": b["uuid"]} if b.get("uuid") else {}),
-                    **({"net": b["net"]} if b.get("net") else {}),
-                    **({"at": b["at"]} if b.get("at") else {}),
-                    "tabs": [],
-                },
-            )
-            entry["tabs"] = sorted(set(entry["tabs"]) | set(near))
-        out["wouldRemove"] = sorted(remove.values(), key=lambda e: (e["tabs"][0], e["item"]))
+        out["wouldRemove"] = would_remove(ignored, tabs, tab_w)
+        out["_ignored"] = ignored
     return out
+
+
+def would_remove(
+    ignored: List[Dict[str, Any]], tabs: List[float], tab_w: float
+) -> List[Dict[str, Any]]:
+    """The ignored (ignoreNets) items a tab at each of *tabs* would hit."""
+    half = tab_w / 2
+    remove: Dict[str, Dict[str, Any]] = {}
+    for b in ignored:
+        near = [t for t in tabs if b["interval"][0] < t + half and b["interval"][1] > t - half]
+        if not near:
+            continue
+        key = b.get("uuid") or b["label"]
+        entry = remove.setdefault(
+            key,
+            {
+                "item": b["label"],
+                **({"uuid": b["uuid"]} if b.get("uuid") else {}),
+                **({"net": b["net"]} if b.get("net") else {}),
+                **({"at": b["at"]} if b.get("at") else {}),
+                "tabs": [],
+            },
+        )
+        entry["tabs"] = sorted(set(entry["tabs"]) | set(near))
+    return sorted(remove.values(), key=lambda e: (e["tabs"][0], e["item"]))
 
 
 MOUSE_BITE_NAMES = ("mousebite", "mouse_bite", "mouse-bite", "mouse bite")
@@ -915,11 +923,22 @@ def build_panel(params: Dict[str, Any], output: str, with_tabs: bool = True) -> 
 
     # 5. seams and tabs
     seam_spec = (params.get("mouseBites") or {}).get("seams", "auto")
+    seam_source = "given"
     if seam_spec == "auto" or seam_spec is None:
-        seams = seams_between(all_pieces, opts["maxSeamGapMm"], opts["tabWidthMm"])
+        # The facing outline edges, as find_panel_tabs finds them (MCP_ISSUES #133): a
+        # part of one board that sticks out past its bbox no longer hides the real seam.
+        piece_contours = [poly for pl in placements for poly in pl.polys()] + [
+            (r, []) for r in rail_pieces
+        ]
+        seams = seams_between_pieces(piece_contours, opts["maxSeamGapMm"], opts["tabWidthMm"])
+        seam_source = "outline"
+        if not seams:
+            seams = seams_between(all_pieces, opts["maxSeamGapMm"], opts["tabWidthMm"])
+            seam_source = "outlineBoxes"
     else:
         seams = [seam_from_line(s, all_pieces, s.get("gapMm")) for s in seam_spec]
-    obstacles = board_obstacles(base)
+    ignore_nets = _net_list(params.get("ignoreNets"))
+    obstacles = board_obstacles(base, ignore_nets)
     explicit = (params.get("mouseBites") or {}).get("tabs")
     seam_reports, tab_polys, hole_groups = [], [], []
     for k, seam in enumerate(seams):
@@ -929,6 +948,11 @@ def build_panel(params: Dict[str, Any], output: str, with_tabs: bool = True) -> 
             if pos:
                 rep["tabs"] = sorted(float(v) for v in pos[0].get("at", []))
                 rep["tabsSource"] = "explicit"
+                if rep.get("_ignored"):
+                    rep["wouldRemove"] = would_remove(
+                        rep["_ignored"], rep["tabs"], opts["tabWidthMm"]
+                    )
+        rep.pop("_ignored", None)
         if with_tabs and not rep["tabs"]:
             warnings.append(
                 f"seam {k} ({rep['seam']['axis']} at {rep['seam']['edges']}): no clear spot "
@@ -946,6 +970,16 @@ def build_panel(params: Dict[str, Any], output: str, with_tabs: bool = True) -> 
             )
             hole_groups.append(hole_positions(seam, t, opts))
         seam_reports.append(rep)
+
+    # 5b. ignoreNets: remove the tracks/vias of those nets that the chosen tabs hit (#133)
+    removed_items: List[Dict[str, Any]] = []
+    if ignore_nets and with_tabs:
+        removed_items = _remove_for_tabs(base, seam_reports)
+        if removed_items:
+            warnings.append(
+                f"removed {len(removed_items)} {'/'.join(ignore_nets)} track/via item(s) in the "
+                "tab zones (ignoreNets); refill zones and run DRC on the panel"
+            )
 
     # 6. outline
     contours = _union(all_pieces + tab_polys)
@@ -1023,8 +1057,72 @@ def build_panel(params: Dict[str, Any], output: str, with_tabs: bool = True) -> 
         "edgeSegments": edge_segments,
         "duplicateRefs": len(dups),
         "crossBoardOverlaps": [list(c) for c in cross[:20]],
+        "seamSource": seam_source,
+        "removedForTabs": removed_items,
         "warnings": warnings,
     }
+
+
+def _net_list(raw: Any) -> List[str]:
+    if isinstance(raw, str):
+        return [s.strip() for s in raw.split(",") if s.strip()]
+    return [str(n) for n in raw or [] if str(n).strip()]
+
+
+def seams_between_pieces(
+    contours: List[Tuple[g.Polygon, List[g.Polygon]]], max_gap: float, min_len: float
+) -> List[Dict[str, Any]]:
+    """Seams between *different* pieces from their facing outline edges (``seams_in_outline``).
+
+    A notch of one board facing itself is not a seam, and a new panel has no tabs yet
+    (material across a gap is a part of a board, not a bridge)."""
+    out = []
+    for seam in seams_in_outline(contours, max_gap, min_len):
+        if not _joins_two_pieces(seam, contours):
+            continue
+        seam["bridges"] = []
+        out.append(seam)
+    return out
+
+
+def _joins_two_pieces(seam: Dict[str, Any], contours, probe: float = 0.05) -> bool:
+    def piece_at(pt) -> Optional[int]:
+        for i, (o, hs) in enumerate(contours):
+            if g.point_in_polygon(pt, o) and not any(g.point_in_polygon(pt, h) for h in hs):
+                return i
+        return None
+
+    n = 12
+    for k in range(n + 1):
+        s = seam["s0"] + (seam["s1"] - seam["s0"]) * k / n
+        if seam["axis"] == "h":
+            a, b = piece_at((s, seam["c0"] - probe)), piece_at((s, seam["c1"] + probe))
+        else:
+            a, b = piece_at((seam["c0"] - probe, s)), piece_at((seam["c1"] + probe, s))
+        if a is not None and b is not None and a != b:
+            return True
+    return False
+
+
+def _remove_for_tabs(board: Any, seam_reports: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Delete the ignoreNets tracks/vias the chosen tabs hit (``wouldRemove`` of each seam)."""
+    from utils.board_items import delete_board_item
+
+    wanted: Dict[str, Dict[str, Any]] = {}
+    for rep in seam_reports:
+        tabs = set(rep.get("tabs") or [])
+        for item in rep.get("wouldRemove") or []:
+            if item.get("uuid") and tabs & set(item.get("tabs") or []):
+                wanted[item["uuid"]] = item
+    if not wanted:
+        return []
+    victims = [t for t in board.GetTracks() if pb.uuid(t) in wanted]
+    removed: List[Dict[str, Any]] = []
+    for t in victims:
+        info = wanted[pb.uuid(t)]
+        delete_board_item(board, t)
+        removed.append({k: info[k] for k in ("item", "net", "at") if k in info})
+    return removed
 
 
 def cross_board_overlaps(board: Any, board_of: Dict[str, int]) -> List[Tuple[str, str]]:
@@ -1122,20 +1220,306 @@ def _merge_project_files(placements, stem: Path, net_classes: Dict[str, str]) ->
 # --------------------------------------------------------------------------- #
 
 
+# --------------------------------------------------------------------------- #
+# Split mode and provenance (MCP_ISSUES #133, #139)
+# --------------------------------------------------------------------------- #
+
+#: Key of a panel's provenance in ``<panel>.kicad_mcp.json`` (read by fab_package,
+#: order_check, rebuild_panel and the sync tools).
+PANEL_KEY = "panel"
+PANEL_RECIPE_KEYS = (
+    "boards",
+    "split",
+    "spacingMm",
+    "rails",
+    "mouseBites",
+    "fiducials",
+    "toolingHoles",
+    "ignoreNets",
+    "renameCollidingNets",
+)
+
+
+def _item_xy(item: Any) -> Optional[Tuple[float, float]]:
+    try:
+        if hasattr(item, "GetStart") and hasattr(item, "GetEnd") and not hasattr(item, "Pads"):
+            s, e = item.GetStart(), item.GetEnd()
+            return ((s.x + e.x) / 2e6, (s.y + e.y) / 2e6)
+        p = item.GetPosition()
+        return (p.x / 1e6, p.y / 1e6)
+    except Exception:
+        return None
+
+
+def _zone_xy(zone: Any, index: Any) -> Optional[Tuple[float, float]]:
+    try:
+        outline = zone.Outline()
+        pts = [(outline.CVertex(i).x / 1e6, outline.CVertex(i).y / 1e6)
+               for i in range(outline.TotalVertices())]  # fmt: skip
+    except Exception:
+        return None
+    for pt in pts:
+        if index.outline_of(*pt) is not None:
+            return pt
+    if pts:
+        return (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+    return None
+
+
+def split_board(
+    source: str, out_dir: str, names: Optional[List[str]] = None, overwrite: bool = False
+) -> Dict[str, Any]:
+    """Write one board file per closed Edge.Cuts outline of *source* (MCP_ISSUES #133).
+
+    Outlines are numbered top-to-bottom, then left-to-right (``utils.board_outlines``).
+    Each copy keeps the footprints, tracks, vias, zones and drawings that lie in its outline
+    (an item just outside goes to the nearest outline within 2 mm); the other boards' items
+    are deleted. The .kicad_pro / .kicad_dru are copied next to each piece."""
+    from utils.board_items import delete_board_item
+    from utils.board_outlines import OutlineIndex
+
+    src = Path(source)
+    board = pcbnew.LoadBoard(str(src))
+    index = OutlineIndex.for_board(board, pcbnew)
+    n = len(index)
+    if n < 2:
+        raise ValueError(f"{src.name} has {n} closed outline(s): nothing to split")
+    names = list(names or [])
+    if names and len(names) != n:
+        raise ValueError(f"split.names has {len(names)} name(s) for {n} outlines")
+    os.makedirs(out_dir, exist_ok=True)
+    pieces = []
+    for k in range(n):
+        name = names[k] if names else f"{src.stem}_{k + 1}"
+        out = Path(out_dir) / f"{name}.kicad_pcb"
+        if out.resolve() == src.resolve():
+            raise ValueError("split output would overwrite the source board")
+        if out.exists() and not overwrite:
+            raise ValueError(f"{out} exists; pass overwrite: true to replace it")
+        copy = pcbnew.LoadBoard(str(src))
+        doomed = []
+        unassigned = 0
+        groups = [
+            list(copy.GetFootprints()),
+            list(copy.GetTracks()),
+            list(copy.GetDrawings()),
+        ]
+        for group in groups:
+            for item in group:
+                xy = _item_xy(item)
+                oid = index.outline_of(*xy) if xy else None
+                if oid is None:
+                    unassigned += 1
+                if oid != k:
+                    doomed.append(item)
+        for zone in list(copy.Zones()):
+            xy = _zone_xy(zone, index)
+            if (index.outline_of(*xy) if xy else None) != k:
+                doomed.append(zone)
+        kept_fps = sum(1 for f in copy.GetFootprints()) - sum(
+            1 for d in doomed if hasattr(d, "Pads")
+        )
+        for item in doomed:
+            delete_board_item(copy, item)
+        pcbnew.SaveBoard(str(out), copy)
+        for ext in (".kicad_pro", ".kicad_dru"):
+            side = src.with_suffix(ext)
+            if side.is_file():
+                shutil.copyfile(side, out.with_suffix(ext))
+        o = index.outlines[k]
+        pieces.append(
+            {
+                "outline": k,
+                "path": str(out),
+                "footprints": kept_fps,
+                "bbox": [_r(v) for v in o.bbox],
+                "unassignedItems": unassigned,
+            }
+        )
+    return {"source": str(src), "pieces": pieces}
+
+
+def _resolve_split(params: Dict[str, Any], output: Optional[str]) -> Dict[str, Any]:
+    """Run the split of ``params.split`` and point ``boards`` at the pieces."""
+    split = params.get("split")
+    if isinstance(split, str):
+        split = {"source": split}
+    if not isinstance(split, dict) or not split.get("source"):
+        raise ValueError("split must be {source, outputDir?, names?}")
+    source = str(split["source"])
+    if not os.path.isfile(source):
+        raise ValueError(f"split.source {source} not found")
+    out_dir = split.get("outputDir") or (
+        os.path.dirname(os.path.abspath(output)) if output else os.path.dirname(source)
+    )
+    res = split_board(source, str(out_dir), split.get("names"), bool(params.get("overwrite")))
+    by_key: Dict[Any, Dict[str, Any]] = {}
+    names = split.get("names") or []
+    for piece in res["pieces"]:
+        by_key[piece["outline"]] = piece
+        if names:
+            by_key[names[piece["outline"]]] = piece
+    boards = params.get("boards")
+    if not boards:
+        boards = [{"outline": p["outline"]} for p in res["pieces"]]
+    new_boards = []
+    for i, spec in enumerate(boards):
+        spec = dict(spec)
+        if not spec.get("path"):
+            key = spec.get("outline", i)
+            piece = by_key.get(key)
+            if piece is None:
+                raise ValueError(f"boards[{i}].outline {key!r} is not a split piece")
+            spec["path"] = piece["path"]
+            spec["_splitOutline"] = piece["outline"]
+        new_boards.append(spec)
+    return {"split": res, "boards": new_boards}
+
+
+def record_provenance(
+    output: str, params: Dict[str, Any], boards: List[Dict[str, Any]], split: Optional[Dict]
+) -> Optional[str]:
+    """Write the panel's sources, their hashes and signatures, and the recipe into
+    ``<panel>.kicad_mcp.json`` under ``panel`` (MCP_ISSUES #139)."""
+    import time as _time
+
+    from utils import mcp_project_settings
+    from utils.board_signature import board_signature, file_sha256
+
+    panel_dir = os.path.dirname(os.path.abspath(output))
+    sources = []
+    seen = set()
+
+    def entry(path: str, **extra: Any) -> Dict[str, Any]:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+        return {
+            "path": os.path.abspath(path),
+            "relPath": os.path.relpath(os.path.abspath(path), panel_dir),
+            "sha256": file_sha256(path),
+            "signature": board_signature(text),
+            **extra,
+        }
+
+    if split:
+        src = split["source"]
+        sources.append(entry(src, role="design", splitInto=len(split["pieces"])))
+        seen.add(os.path.abspath(src))
+    for i, spec in enumerate(boards):
+        path = os.path.abspath(spec["path"])
+        if path in seen:
+            continue
+        seen.add(path)
+        if "_splitOutline" in spec:
+            sources.append(
+                {
+                    "path": path,
+                    "relPath": os.path.relpath(path, panel_dir),
+                    "sha256": file_sha256(path),
+                    "role": "split piece",
+                    "outline": spec["_splitOutline"],
+                    "board": i,
+                }
+            )
+        else:
+            sources.append(entry(path, role="board", board=i))
+    recipe = {k: params[k] for k in PANEL_RECIPE_KEYS if params.get(k) is not None}
+    if split and not params.get("boards"):
+        recipe.pop("boards", None)
+    record = {
+        "version": 1,
+        "created": _time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "output": os.path.abspath(output),
+        "sources": sources,
+        "recipe": recipe,
+    }
+    try:
+        return mcp_project_settings.update(output, PANEL_KEY, record)
+    except OSError:
+        logger.warning("could not write the panel provenance", exc_info=True)
+        return None
+
+
+def panel_staleness(board_path: str, limit: int = 10) -> Optional[Dict[str, Any]]:
+    """Compare a panel's recorded sources with the files now (MCP_ISSUES #139).
+
+    None when the board has no panel record; else ``{stale, sources: [{path, role, status:
+    same|changed|missing, diff?}], message}``. A design board that changed is diffed
+    (fields, parts, copper per net) against its signature at panelize time."""
+    from utils import mcp_project_settings
+    from utils.board_signature import board_signature, diff_signatures, file_sha256
+
+    rec = mcp_project_settings.load(board_path).get(PANEL_KEY)
+    if not isinstance(rec, dict) or not rec.get("sources"):
+        return None
+    panel_dir = os.path.dirname(os.path.abspath(board_path))
+    out = []
+    for src in rec["sources"]:
+        path = src.get("path") or ""
+        if not os.path.isfile(path) and src.get("relPath"):
+            alt = os.path.normpath(os.path.join(panel_dir, src["relPath"]))
+            if os.path.isfile(alt):
+                path = alt
+        item: Dict[str, Any] = {"path": path, "role": src.get("role", "board")}
+        if not os.path.isfile(path):
+            item["status"] = "missing"
+        elif file_sha256(path) == src.get("sha256"):
+            item["status"] = "same"
+        else:
+            item["status"] = "changed"
+            if src.get("signature"):
+                text = Path(path).read_text(encoding="utf-8", errors="replace")
+                item["diff"] = diff_signatures(src["signature"], board_signature(text), limit)
+                if not item["diff"]["changed"]:
+                    item["status"] = "changed (no part or copper change)"
+        out.append(item)
+    stale = [s for s in out if s["status"] in ("changed", "missing")]
+    # A split piece is rewritten by every rebuild: only its design source decides.
+    if any(s["role"] == "design" for s in out):
+        stale = [s for s in stale if s["role"] != "split piece"]
+    msg = "panel matches its sources"
+    if stale:
+        parts = []
+        for s in stale[:3]:
+            what = s["diff"]["summary"] if s.get("diff") else s["status"]
+            parts.append(f"{os.path.basename(s['path'])}: {what}")
+        msg = (
+            f"Panel is stale: {len(stale)} source(s) changed since panelize "
+            f"({rec.get('created')}): " + "; ".join(parts) + ". Run rebuild_panel."
+        )
+    return {"stale": bool(stale), "created": rec.get("created"), "sources": out, "message": msg}
+
+
 class PanelCommands:
     def __init__(self, board_provider: Callable[[], Any]):
         self._board = board_provider
 
     def panelize(self, params: Dict[str, Any]) -> Dict[str, Any]:
         output = params.get("output")
-        if not output or not str(output).endswith(".kicad_pcb"):
-            return _fail("output must be a .kicad_pcb path")
-        if os.path.exists(output) and not params.get("overwrite"):
-            return _fail(f"{output} exists; pass overwrite: true to replace it")
-        if not os.path.isdir(os.path.dirname(os.path.abspath(output))):
-            return _fail(f"The folder of {output} does not exist")
+        split_only = bool(params.get("splitOnly"))
+        if not split_only:
+            if not output or not str(output).endswith(".kicad_pcb"):
+                return _fail("output must be a .kicad_pcb path")
+            if os.path.exists(output) and not params.get("overwrite"):
+                return _fail(f"{output} exists; pass overwrite: true to replace it")
+            if not os.path.isdir(os.path.dirname(os.path.abspath(output))):
+                return _fail(f"The folder of {output} does not exist")
+        split_res = None
+        build_params = dict(params)
         try:
-            rep = build_panel(params, str(output))
+            if params.get("split"):
+                resolved = _resolve_split(params, output)
+                split_res = resolved["split"]
+                build_params["boards"] = resolved["boards"]
+                if split_only:
+                    return {
+                        "success": True,
+                        "message": f"Split {os.path.basename(split_res['source'])} into "
+                        f"{len(split_res['pieces'])} board file(s)",
+                        **split_res,
+                    }
+            elif split_only:
+                return _fail("splitOnly needs split {source}")
+            rep = build_panel(build_params, str(output))
         except ValueError as exc:
             return _fail(str(exc))
         except Exception as exc:
@@ -1145,16 +1529,30 @@ class PanelCommands:
         seams = rep.pop("seams")
         for s in seams:
             s.update(summarize_items(s.pop("blockers"), limit, "blockers"))
+            if "wouldRemove" in s:
+                s.update(summarize_items(s.pop("wouldRemove"), limit, "wouldRemove"))
         rep["seams"] = seams
+        rep.update(summarize_items(rep.pop("removedForTabs"), limit, "removedForTabs"))
+        if split_res:
+            rep["split"] = split_res
+        rep["provenanceFile"] = record_provenance(
+            str(output), params, build_params["boards"], split_res
+        )
+        joined = rep["tabs"] > 0 or not seams
         return {
             "success": True,
             "message": f"Panel {rep['panelSizeMm'][0]} x {rep['panelSizeMm'][1]} mm written to "
             f"{rep['output']}: {len(rep['boards'])} board(s), {rep['tabs']} tab(s), "
             f"{rep['mouseBiteHoles']} mouse-bite hole(s)"
             + (f"; {len(rep['warnings'])} warning(s)" if rep["warnings"] else "")
+            + ("" if joined else "; THE BOARDS ARE NOT JOINED (no tab fits)")
             + ". Refill zones and run DRC on the panel before ordering.",
             **rep,
         }
+
+    def rebuild_panel(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Replay a panel's saved recipe (see the module-level ``rebuild_panel``)."""
+        return rebuild_panel(params)
 
     def find_panel_tabs(self, params: Dict[str, Any]) -> Dict[str, Any]:
         try:
@@ -1203,6 +1601,7 @@ class PanelCommands:
             reports = []
             for seam in seams:
                 rep = analyze_seam(seam, pieces, obstacles, opts)
+                rep.pop("_ignored", None)
                 rep.update(summarize_items(rep.pop("blockers"), limit, "blockers"))
                 if "wouldRemove" in rep:
                     rep.update(summarize_items(rep.pop("wouldRemove"), limit, "wouldRemove"))
@@ -1235,3 +1634,40 @@ class PanelCommands:
         if stats.get("mouseBitesIgnored"):
             reply["mouseBitesIgnored"] = stats["mouseBitesIgnored"]
         return reply
+
+
+def rebuild_panel(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Replay a panel's saved recipe (``<panel>.kicad_mcp.json`` ``panel``, #139).
+
+    File based (needs no loaded board): the route entry of ``rebuild_panel``."""
+    from utils import mcp_project_settings
+
+    panel = params.get("boardPath") or params.get("panelPath")
+    if not panel or not os.path.isfile(str(panel)):
+        return _fail("boardPath must name an existing panel .kicad_pcb")
+    rec = mcp_project_settings.load(str(panel)).get(PANEL_KEY)
+    if not isinstance(rec, dict) or not isinstance(rec.get("recipe"), dict):
+        return _fail(
+            f"{os.path.basename(str(panel))} has no panel recipe in its .kicad_mcp.json "
+            "(it was not written by panelize, or by a version before MCP_ISSUES #139)"
+        )
+    before = panel_staleness(str(panel))
+    recipe = dict(rec["recipe"])
+    if params.get("dryRun"):
+        return {
+            "success": True,
+            "dryRun": True,
+            "message": "Would rebuild "
+            + os.path.basename(str(panel))
+            + (": " + before["message"] if before else ""),
+            "recipe": recipe,
+            "staleness": before,
+        }
+    recipe.update(output=str(panel), overwrite=True)
+    if "limit" in params:
+        recipe["limit"] = params["limit"]
+    res = PanelCommands(lambda: None).panelize(recipe)
+    if res.get("success"):
+        res["message"] = "Rebuilt: " + res["message"]
+        res["wasStale"] = bool(before and before.get("stale"))
+    return res
