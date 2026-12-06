@@ -102,3 +102,6 @@ CLAUDE.md
 
 inspect-tools.mjs
 resources/images/icon_b64.txt
+
+# Agent worktrees created by Claude Code sessions
+.claude/worktrees/
