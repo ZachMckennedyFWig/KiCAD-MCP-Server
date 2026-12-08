@@ -430,6 +430,25 @@ set; every verdict names its source and date, and `order_check` only accepts a l
 `panelize(split={"source": design}, boards=[{"outline": 1, ...}, ...])` splits one design file
 with several outlines into boards first; `ignoreNets=["GND"]` lets tabs cross stitching vias.
 
+### Auditing a design at each stage
+
+`design_audit` runs the lesson-learned checks for a stage in one call (about 80 s on a
+400-part board; `quick=True` skips DRC and route_audit). Review its WARN lines once, accept
+the counts that are intended, and later runs fail only on new problems:
+
+```python
+r = kicad.design_audit(stage="routing", params={"current": {"deltaT": 20}}, persistParams=True)
+print(r["message"])                                   # one line per check, worst first
+kicad.design_audit(stage="routing", setBaseline=True)  # after reviewing the WARN lines
+# imported footprints: render each datasheet drawing beside our pads, compare, record
+p = kicad.audit_imported_footprints(datasheets=True)  # files in build/pinmap_review
+kicad.audit_imported_footprints(reviews=[{"ref": "D921", "verdict": "issue", "note": "G/B swapped"}])
+print(kicad.design_audit(stage="order", panelPath="build/panel/X_panel.kicad_pcb",
+                         reportPath="build/design_audit.md")["verdict"])
+```
+
+`design_audit(list=True)` lists every check with its stages and the board that taught it.
+
 ### Placement what-ifs
 
 All placement checks share one exact model (`utils/part_geometry.py`): courtyard polygons

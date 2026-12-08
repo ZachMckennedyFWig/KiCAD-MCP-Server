@@ -439,6 +439,121 @@ Returns {ready, message (the lines), conditions[{name, ok, line}]}.`,
   );
 
   server.tool(
+    "audit_imported_footprints",
+    `Pin-map review of every footprint that is not from KiCad's libraries (EasyEDA imports, project-library footprints; MCP_ISSUES #140, wishlist #29). DRC, parity and JLC's placement preview all use the same footprint, so a pad-numbering error (v3: an RGB LED with pads 3/4 swapped) passes every other check; only the maker's top-view drawing shows it. Groups the board's imported footprints by footprint + LCSC, records each review with a hash of the pad geometry (a footprint changed after its review counts as unreviewed again), and with datasheets:true renders, per open part, the datasheet pages most likely to hold the outline/pin drawing (JLC's own PDF copy, then the catalog link) beside a drawing of our pads with their numbers and nets (top view) in outputDir. Record verdicts with reviews:[{ref|footprint|key, verdict: ok|issue|bringup, note}] (issue and bringup need a note). design_audit fails from the preorder stage while any part is unreviewed or changed.
+Returns {ok (nothing unreviewed or changed), message, counts {unreviewed, changed, ok, issue, bringup}, parts[{key, footprint, lcsc, refs, status, origin, padCount, sharedNumbers?, note?, files? {footprint, datasheet, pages[], datasheetError?}}], howToReview, outputDir?, recorded?, errors?}.`,
+    {
+      boardPath: z
+        .string()
+        .optional()
+        .describe("The .kicad_pcb (default: the loaded board, as saved)"),
+      refs: z.array(z.string()).optional().describe("Only footprints with these references"),
+      reviews: z
+        .array(
+          z.object({
+            ref: z.string().optional().describe("A reference of the footprint group"),
+            footprint: z.string().optional().describe("Footprint lib id or name (all its groups)"),
+            key: z.string().optional().describe("Group key from parts[].key"),
+            verdict: z.enum(["ok", "issue", "bringup"]),
+            note: z
+              .string()
+              .optional()
+              .describe("What is wrong / what to check (required for issue, bringup)"),
+          }),
+        )
+        .optional()
+        .describe("Record review verdicts in <board>.kicad_mcp.json (pinmapReview)"),
+      datasheets: z
+        .boolean()
+        .optional()
+        .describe(
+          "Render datasheet drawing pages and our pad drawing for each part (default false)",
+        ),
+      outputDir: z
+        .string()
+        .optional()
+        .describe("Where the images go (default <board dir>/build/pinmap_review)"),
+      onlyOpen: z
+        .boolean()
+        .optional()
+        .describe("Render only unreviewed/changed parts (default true)"),
+      refresh: z
+        .boolean()
+        .optional()
+        .describe("Download datasheets again instead of using the cache"),
+      pages: z
+        .number()
+        .int()
+        .min(1)
+        .max(8)
+        .optional()
+        .describe("Datasheet pages rendered per part, best-scoring first (default 3)"),
+      dpi: z.number().int().min(60).max(300).optional().describe("Render resolution (default 130)"),
+      detail: z
+        .enum(["summary", "full"])
+        .optional()
+        .describe("full adds pads and the geometry hash"),
+      limit: z.number().int().min(1).optional().describe("Parts listed (default 40)"),
+    },
+    async (args: Record<string, unknown>) =>
+      formatKicadResult(await callKicadScript("audit_imported_footprints", args)),
+  );
+
+  server.tool(
+    "design_audit",
+    `One audit that runs every lesson-learned check at the right stage (wishlist #30): placement (session state, rules files beside the board, ERC, parity, exact body/pad/keep-out conflicts without silk-text noise, courtyards, mechanical rules, fine-pitch escapes, crystal links, decap orientation/distance, imported-footprint pin-map reviews), routing (+ DRC with schematic parity, real opens excluding cross-board cable nets, same-net copper debris, current capacity of power_paths.json, under-width/via-in-pad, standards profile), preorder (+ 3D models, one orderable outline, panel freshness, bring-up list, git) and order (+ order_check on the panel or board). Each check is PASS/WARN/FAIL/INFO/SKIP/ERROR with a one-line result, a fix, and why it exists (which board taught it). A finding FAILs from the check's failsFrom stage and WARNs before it. Counts that may be legitimately non-zero (copper debris, ERC/DRC warnings, current necks, decap distances) compare with the project's baseline: setBaseline:true records the current counts after review, and only a rise fails. Settings in <project>.kicad_mcp.json designAudit {params {checkId: tool params}, baseline, panelPath, skip, last}. Read-only for the design (DRC runs on a copy); takes about 2 minutes on a 400-part board (quick:true skips DRC and route_audit).
+Returns {verdict PASS|WARN|FAIL|INCOMPLETE, stage, message (one line per check, worst first), checks[{id, title, status, line, counts?, top?, fix?, why?}], seconds, baselineRecorded?, reportPath?}.`,
+    {
+      stage: z
+        .enum(["placement", "routing", "preorder", "order", "all"])
+        .optional()
+        .describe("How far the design is (default preorder; all = order)"),
+      boardPath: z
+        .string()
+        .optional()
+        .describe("The design .kicad_pcb (default: the loaded board)"),
+      schematicPath: z.string().optional().describe("Root schematic (default: beside the board)"),
+      panelPath: z
+        .string()
+        .optional()
+        .describe(
+          "The panel that will be ordered (saved as designAudit.panelPath; relative to the project)",
+        ),
+      checks: z.array(z.string()).optional().describe("Run only these check ids (any stage)"),
+      skip: z.array(z.string()).optional().describe("Check ids to skip this run"),
+      params: z
+        .record(z.string(), z.record(z.string(), z.any()))
+        .optional()
+        .describe("Per-check tool params, e.g. {current: {deltaT: 20}}"),
+      persistParams: z.boolean().optional().describe("Save params in designAudit.params"),
+      setBaseline: z
+        .boolean()
+        .optional()
+        .describe("Record this run's counts as the accepted baseline (after reviewing them)"),
+      quick: z.boolean().optional().describe("Skip the slow checks (DRC, opens, route_audit)"),
+      maxSeconds: z
+        .number()
+        .optional()
+        .describe("Skip the remaining checks after this many seconds"),
+      reportPath: z
+        .string()
+        .optional()
+        .describe("Also write a markdown report here (relative to the project)"),
+      list: z
+        .boolean()
+        .optional()
+        .describe("List the checks with their stages and lessons; run nothing"),
+      detail: z
+        .enum(["summary", "full"])
+        .optional()
+        .describe("full adds every check's lesson and timings"),
+      top: z.number().int().min(0).optional().describe("Items listed per check (default 5)"),
+    },
+    async (args: Record<string, unknown>) =>
+      formatKicadResult(await callKicadScript("design_audit", args)),
+  );
+
+  server.tool(
     "list_snapshots",
     `List project snapshots in <project>/snapshots, newest first (MCP_ISSUES I1): manual ones from snapshot_project (kind 'legacy'), automatic ones taken before mutating tools when KICAD_MCP_AUTO_SNAPSHOT=1 (kind 'auto'; last KICAD_MCP_AUTO_SNAPSHOT_KEEP kept, default 20) and 'safety' ones taken by restore_snapshot. Read-only.
 Returns {count, snapshots:[{id, label, kind, tool, created, files}], autoSnapshot:{enabled, keep}}.`,

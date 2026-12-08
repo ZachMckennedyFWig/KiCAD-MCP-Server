@@ -5,9 +5,9 @@
      in this file are preserved, so improving the wording here is safe. -->
 
 **Version:** 2.10.0
-**Tools registered on the server:** 395
-**Tools indexed for keyword discovery:** 395 in 31 categories
-**Last updated:** 2026-12-06
+**Tools registered on the server:** 397
+**Tools indexed for keyword discovery:** 397 in 31 categories
+**Last updated:** 2026-12-08
 
 ## How to read this document
 
@@ -446,7 +446,7 @@ _Source: `src/tools/freerouting.ts`_
 
 | Tool                | Description                                 | Discovery   |
 | ------------------- | ------------------------------------------- | ----------- |
-| `autoroute`         | 5                                           | `autoroute` |
+| `autoroute`         | 6                                           | `autoroute` |
 | `export_dsn`        | Export Specctra DSN file for manual routing | `autoroute` |
 | `import_ses`        | Import routed SES file back into PCB        | `autoroute` |
 | `check_freerouting` | Check Java and Freerouting JAR availability | `autoroute` |
@@ -655,23 +655,25 @@ _Source: `src/tools/digikey-api.ts`_
 
 ---
 
-## fab-bom.ts (11 tools)
+## fab-bom.ts (13 tools)
 
 _Source: `src/tools/fab-bom.ts`_
 
-| Tool                   | Description                | Discovery         |
-| ---------------------- | -------------------------- | ----------------- |
-| `apply_property_map`   | (no description in source) | `schematic_batch` |
-| `jlc_bom_report`       | (no description in source) | `jlcpcb`          |
-| `jlc_find_alternative` | (no description in source) | `jlcpcb`          |
-| `fab_package`          | (no description in source) | `export`          |
-| `audit_jlc_preview`    | (no description in source) | `export`          |
-| `buy_list`             | (no description in source) | `export`          |
-| `order_check`          | (no description in source) | `export`          |
-| `list_snapshots`       | (no description in source) | `snapshots`       |
-| `restore_snapshot`     | (no description in source) | `snapshots`       |
-| `diff_snapshots`       | (no description in source) | `snapshots`       |
-| `run_pcbnew_script`    | (no description in source) | `snapshots`       |
+| Tool                        | Description                | Discovery         |
+| --------------------------- | -------------------------- | ----------------- |
+| `apply_property_map`        | (no description in source) | `schematic_batch` |
+| `jlc_bom_report`            | (no description in source) | `jlcpcb`          |
+| `jlc_find_alternative`      | (no description in source) | `jlcpcb`          |
+| `fab_package`               | (no description in source) | `export`          |
+| `audit_jlc_preview`         | (no description in source) | `export`          |
+| `buy_list`                  | (no description in source) | `export`          |
+| `order_check`               | (no description in source) | `export`          |
+| `audit_imported_footprints` | (no description in source) | `export`          |
+| `design_audit`              | (no description in source) | `export`          |
+| `list_snapshots`            | (no description in source) | `snapshots`       |
+| `restore_snapshot`          | (no description in source) | `snapshots`       |
+| `diff_snapshots`            | (no description in source) | `snapshots`       |
+| `run_pcbnew_script`         | (no description in source) | `snapshots`       |
 
 ---
 
@@ -905,7 +907,7 @@ _Source: `src/tools/worker.ts`_
 | `copper-checks.ts`         | copper-checks.ts                       | 3       |
 | `copper-normalize.ts`      | copper-normalize.ts                    | 2       |
 | `digikey-api.ts`           | digikey-api.ts                         | 3       |
-| `fab-bom.ts`               | fab-bom.ts                             | 11      |
+| `fab-bom.ts`               | fab-bom.ts                             | 13      |
 | `finishing.ts`             | finishing.ts                           | 5       |
 | `gui-driver.ts`            | gui-driver.ts                          | 12      |
 | `jobs.ts`                  | jobs.ts                                | 5       |
@@ -920,17 +922,17 @@ _Source: `src/tools/worker.ts`_
 | `stage-placement.ts`       | stage-placement.ts                     | 3       |
 | `toolboxes.ts`             | toolboxes.ts                           | 3       |
 | `worker.ts`                | worker.ts                              | 1       |
-| **Total**                  |                                        | **395** |
+| **Total**                  |                                        | **397** |
 
 ## Summary by discovery category
 
-These are the categories `search_tools` searches. They cover 395 of the 395 registered tools.
+These are the categories `search_tools` searches. They cover 397 of the 397 registered tools.
 
 | Category                   | Tools indexed |
 | -------------------------- | ------------- |
 | `board`                    | 23            |
 | `component`                | 25            |
-| `export`                   | 31            |
+| `export`                   | 33            |
 | `drc`                      | 20            |
 | `schematic`                | 43            |
 | `library`                  | 9             |
@@ -959,6 +961,6 @@ These are the categories `search_tools` searches. They cover 395 of the 395 regi
 | `gui-driver`               | 12            |
 | `snapshots`                | 6             |
 | `code_mode`                | 2             |
-| **Indexed total**          | **395**       |
+| **Indexed total**          | **397**       |
 | Registered but not indexed | 0             |
-| **Registered total**       | **395**       |
+| **Registered total**       | **397**       |

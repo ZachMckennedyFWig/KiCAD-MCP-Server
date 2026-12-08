@@ -97,6 +97,35 @@ def _lcsc_url(lcsc: str, db_path: Optional[str]) -> str:
     return LCSC_DATASHEET_URL.format(lcsc=lcsc)
 
 
+def _resolve_lcsc(lcsc: str, refresh: bool, db_path: Optional[str]) -> Tuple[Path, str]:
+    """An LCSC part's datasheet, cached as ``lcsc_<C>.pdf`` (MCP_ISSUES #140).
+
+    Tries JLC's signed link to its own copy first (lcsc.com's datasheet URLs often answer with
+    a JavaScript page, not the PDF), then the catalog's URL, then LCSC's. Every failure is kept
+    so the error says what was tried."""
+    dest = cache_dir() / f"lcsc_{lcsc}.pdf"
+    if dest.is_file() and not refresh:
+        return dest, "cache"
+    urls: List[str] = []
+    errors: List[str] = []
+    try:
+        from commands.jlc_live import datasheet_urls
+
+        urls += datasheet_urls(lcsc)
+    except Exception as exc:  # offline, JLC changed its answer
+        errors.append(f"JLC search: {type(exc).__name__}: {str(exc)[:80]}")
+    for url in (_lcsc_url(lcsc, db_path), LCSC_DATASHEET_URL.format(lcsc=lcsc)):
+        if url not in urls:
+            urls.append(url)
+    for url in urls:
+        try:
+            _download(url, dest)
+            return dest, "lcsc-download"
+        except DatasheetError as exc:
+            errors.append(str(exc)[:160])
+    raise DatasheetError(f"no PDF for {lcsc}: " + "; ".join(errors))
+
+
 def resolve_pdf(pdf: Any, refresh: bool = False, db_path: Optional[str] = None) -> Tuple[Path, str]:
     """(local file, origin) for a path, URL or LCSC number."""
     raw = str(pdf or "").strip()
@@ -104,8 +133,7 @@ def resolve_pdf(pdf: Any, refresh: bool = False, db_path: Optional[str] = None) 
         raise DatasheetError("pdf is required (a path, an http(s) URL or an LCSC number)")
     origin = "file"
     if re.fullmatch(r"[Cc]\d{2,10}", raw):
-        raw = _lcsc_url(raw.upper(), db_path)
-        origin = "lcsc"
+        return _resolve_lcsc(raw.upper(), refresh, db_path)
     if re.match(r"^https?://", raw, re.I):
         digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
         tail = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw.rsplit("/", 1)[-1].split("?")[0])[:60]

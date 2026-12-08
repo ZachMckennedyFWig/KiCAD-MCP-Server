@@ -2877,6 +2877,106 @@
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
+  "audit_imported_footprints": {
+    "name": "audit_imported_footprints",
+    "description": "Pin-map review of every footprint that is not from KiCad's libraries (EasyEDA imports, project-library footprints; MCP_ISSUES #140, wishlist #29). DRC, parity and JLC's placement preview all use the same footprint, so a pad-numbering error (v3: an RGB LED with pads 3/4 swapped) passes every other check; only the maker's top-view drawing shows it. Groups the board's imported footprints by footprint + LCSC, records each review with a hash of the pad geometry (a footprint changed after its review counts as unreviewed again), and with datasheets:true renders, per open part, the datasheet pages most likely to hold the outline/pin drawing (JLC's own PDF copy, then the catalog link) beside a drawing of our pads with their numbers and nets (top view) in outputDir. Record verdicts with reviews:[{ref|footprint|key, verdict: ok|issue|bringup, note}] (issue and bringup need a note). design_audit fails from the preorder stage while any part is unreviewed or changed.\nReturns {ok (nothing unreviewed or changed), message, counts {unreviewed, changed, ok, issue, bringup}, parts[{key, footprint, lcsc, refs, status, origin, padCount, sharedNumbers?, note?, files? {footprint, datasheet, pages[], datasheetError?}}], howToReview, outputDir?, recorded?, errors?}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "boardPath": {
+          "type": "string",
+          "description": "The .kicad_pcb (default: the loaded board, as saved)"
+        },
+        "refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only footprints with these references"
+        },
+        "reviews": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "ref": {
+                "type": "string",
+                "description": "A reference of the footprint group"
+              },
+              "footprint": {
+                "type": "string",
+                "description": "Footprint lib id or name (all its groups)"
+              },
+              "key": {
+                "type": "string",
+                "description": "Group key from parts[].key"
+              },
+              "verdict": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "issue",
+                  "bringup"
+                ]
+              },
+              "note": {
+                "type": "string",
+                "description": "What is wrong / what to check (required for issue, bringup)"
+              }
+            },
+            "required": [
+              "verdict"
+            ],
+            "additionalProperties": false
+          },
+          "description": "Record review verdicts in <board>.kicad_mcp.json (pinmapReview)"
+        },
+        "datasheets": {
+          "type": "boolean",
+          "description": "Render datasheet drawing pages and our pad drawing for each part (default false)"
+        },
+        "outputDir": {
+          "type": "string",
+          "description": "Where the images go (default <board dir>/build/pinmap_review)"
+        },
+        "onlyOpen": {
+          "type": "boolean",
+          "description": "Render only unreviewed/changed parts (default true)"
+        },
+        "refresh": {
+          "type": "boolean",
+          "description": "Download datasheets again instead of using the cache"
+        },
+        "pages": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "description": "Datasheet pages rendered per part, best-scoring first (default 3)"
+        },
+        "dpi": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 300,
+          "description": "Render resolution (default 130)"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "full adds pads and the geometry hash"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Parts listed (default 40)"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
   "audit_jlc_preview": {
     "name": "audit_jlc_preview",
     "description": "Check JLC's placement-preview screenshots for rotation and polarity errors (MCP_ISSUES #137, wishlist #23). Each image is mapped to board mm (by the board outline found in the image, or two calibration points); the pin-1 dots (default: magenta/pink, dotColor) of JLC's part models are matched to the parts on the board, and each dot's angle about the part centre is compared with the board's pin 1. Polarity marks (markColor) are checked on diodes (cathode = pad 2? -> + mark) and polarised caps. Parts off by more than toleranceDeg get a suggested correction, merged with the CPL's (cplPath) or the rotation rules' current one: suggestedLcscRotationOverrides {LCSC: deg} for fab_package options.lcscRotationOverrides, and per ref. Records the result under jlcPreviewAudit in <board>.kicad_mcp.json (record:false to skip) for order_check. Needs Pillow and numpy. Read-only.\nReturns {counts{parts, matched, ok, off, polarityWrong, noDot}, images[], suggestedLcscRotationOverrides, suggestedRotationOverrides, parts[] (first limit), polarity[]}.",
@@ -7219,6 +7319,99 @@
         "includeVias": {
           "type": "boolean",
           "description": "Include vias in net-based deletion"
+        }
+      },
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "design_audit": {
+    "name": "design_audit",
+    "description": "One audit that runs every lesson-learned check at the right stage (wishlist #30): placement (session state, rules files beside the board, ERC, parity, exact body/pad/keep-out conflicts without silk-text noise, courtyards, mechanical rules, fine-pitch escapes, crystal links, decap orientation/distance, imported-footprint pin-map reviews), routing (+ DRC with schematic parity, real opens excluding cross-board cable nets, same-net copper debris, current capacity of power_paths.json, under-width/via-in-pad, standards profile), preorder (+ 3D models, one orderable outline, panel freshness, bring-up list, git) and order (+ order_check on the panel or board). Each check is PASS/WARN/FAIL/INFO/SKIP/ERROR with a one-line result, a fix, and why it exists (which board taught it). A finding FAILs from the check's failsFrom stage and WARNs before it. Counts that may be legitimately non-zero (copper debris, ERC/DRC warnings, current necks, decap distances) compare with the project's baseline: setBaseline:true records the current counts after review, and only a rise fails. Settings in <project>.kicad_mcp.json designAudit {params {checkId: tool params}, baseline, panelPath, skip, last}. Read-only for the design (DRC runs on a copy); takes about 2 minutes on a 400-part board (quick:true skips DRC and route_audit).\nReturns {verdict PASS|WARN|FAIL|INCOMPLETE, stage, message (one line per check, worst first), checks[{id, title, status, line, counts?, top?, fix?, why?}], seconds, baselineRecorded?, reportPath?}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "stage": {
+          "type": "string",
+          "enum": [
+            "placement",
+            "routing",
+            "preorder",
+            "order",
+            "all"
+          ],
+          "description": "How far the design is (default preorder; all = order)"
+        },
+        "boardPath": {
+          "type": "string",
+          "description": "The design .kicad_pcb (default: the loaded board)"
+        },
+        "schematicPath": {
+          "type": "string",
+          "description": "Root schematic (default: beside the board)"
+        },
+        "panelPath": {
+          "type": "string",
+          "description": "The panel that will be ordered (saved as designAudit.panelPath; relative to the project)"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Run only these check ids (any stage)"
+        },
+        "skip": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Check ids to skip this run"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {}
+          },
+          "description": "Per-check tool params, e.g. {current: {deltaT: 20}}"
+        },
+        "persistParams": {
+          "type": "boolean",
+          "description": "Save params in designAudit.params"
+        },
+        "setBaseline": {
+          "type": "boolean",
+          "description": "Record this run's counts as the accepted baseline (after reviewing them)"
+        },
+        "quick": {
+          "type": "boolean",
+          "description": "Skip the slow checks (DRC, opens, route_audit)"
+        },
+        "maxSeconds": {
+          "type": "number",
+          "description": "Skip the remaining checks after this many seconds"
+        },
+        "reportPath": {
+          "type": "string",
+          "description": "Also write a markdown report here (relative to the project)"
+        },
+        "list": {
+          "type": "boolean",
+          "description": "List the checks with their stages and lessons; run nothing"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ],
+          "description": "full adds every check's lesson and timings"
+        },
+        "top": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Items listed per check (default 5)"
         }
       },
       "additionalProperties": false,

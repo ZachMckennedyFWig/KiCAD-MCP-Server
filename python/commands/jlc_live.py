@@ -142,6 +142,29 @@ def parse_answer(lcsc: str, data: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+def datasheet_urls(lcsc: str, fetch: Optional[Fetch] = None) -> List[str]:
+    """Datasheet download URLs JLC's parts search gives for *lcsc*, best first (MCP_ISSUES #140).
+
+    ``dataManualFileAccessIdUrl`` is a signed link to JLC's own copy of the PDF (it expires
+    after about 30 minutes, so download it at once); ``dataManualUrl`` is LCSC's page, which
+    often answers with a JavaScript shell instead of the PDF. Raises on network errors."""
+    lcsc = str(lcsc or "").strip().upper()
+    data = (fetch or http_fetch)(lcsc)
+    try:
+        items = data["data"]["componentPageInfo"]["list"] or []
+    except (KeyError, TypeError):
+        return []
+    out: List[str] = []
+    for it in items:
+        if str(it.get("componentCode") or "").upper() != lcsc:
+            continue
+        for key in ("dataManualFileAccessIdUrl", "dataManualUrl"):
+            url = str(it.get(key) or "")
+            if url.startswith("http") and url not in out:
+                out.append(url)
+    return out
+
+
 def live_parts(
     lcscs: Iterable[str],
     fetch: Optional[Fetch] = None,

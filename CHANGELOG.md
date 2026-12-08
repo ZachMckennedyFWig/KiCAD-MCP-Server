@@ -99,6 +99,33 @@ All notable changes to the KiCAD MCP Server project are documented here.
   nothing short, preview audit (or a recorded manual review), every extended line priced,
   hand-solder list sourced (wishlist #28).
 - `rebuild_panel`: replays the recipe `panelize` recorded for a panel (MCP_ISSUES #139).
+- `audit_imported_footprints`: pin-map review of every footprint not from KiCad's libraries
+  (EasyEDA imports and project-library footprints), grouped by footprint + LCSC. With
+  `datasheets:true` it renders, per part, the datasheet pages most likely to hold the outline
+  drawing (scored on dimension-unit notes, drawing titles, vector and image area) beside a top
+  view of our pads with numbers and nets. Verdicts (`ok` / `issue` / `bringup`, with a note) are
+  stored with a hash of the pad geometry, so a footprint changed after its review counts as
+  unreviewed again (MCP_ISSUES #140, wishlist #29).
+- `design_audit {stage: placement|routing|preorder|order}`: one call that runs every check
+  the BC_Player boards taught us, at the stage where it matters, with PASS/WARN/FAIL per check,
+  a fix line and the lesson behind it. It covers:
+  - session state and rules files beside every checked board;
+  - ERC, parity, exact body/keep-out conflicts (silk text overlaps ignored), courtyards,
+    mechanical rules, escapes, crystals and decaps;
+  - pin-map reviews;
+  - DRC with real opens (cross-board cable nets excluded), copper debris, current capacity,
+    route quality and the standards profile;
+  - 3D models, a single orderable outline, panel freshness, the bring-up list and git;
+  - `order_check`.
+
+  Counts that may legitimately be non-zero are compared with a reviewed baseline
+  (`setBaseline:true`): only a rise fails. Settings, baseline and the last run are kept in
+  `<board>.kicad_mcp.json` under `designAudit`; `reportPath` writes a markdown report
+  (wishlist #30).
+- Fixed: `datasheet_pdf` (and `datasheet_page`) for an LCSC number tried lcsc.com's datasheet
+  link, which answers with a JavaScript page instead of the PDF. It now uses JLC's signed copy
+  (`dataManualFileAccessIdUrl` from the parts search, `jlc_live.datasheet_urls`) first, then
+  the catalog and LCSC links, and names every source it tried when all fail.
 
 - **`route_board` (MCP_UPGRADE_SPEC 3.6 and section 1; lab `tools/finish_chain.sh`,
   `p4_audit.py`)**, with `budgetGlobal`, `attempts`, `signalLayers`, `finish`, `powerPaths`,

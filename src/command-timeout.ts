@@ -167,6 +167,8 @@ export const CHECK_COMMANDS = [
   "route_audit",
   // Two kicad-cli DRC runs (keep rule) around parallel vias, corridors and a full refill.
   "power_finish",
+  // Every check of a stage in one call: ERC, two DRC runs (run_drc, route_audit), copper scans.
+  "design_audit",
 ] as const;
 
 /** Loading, saving and launching: usually quick, but a big project can exceed 30 s. */
@@ -202,6 +204,8 @@ export const MEDIUM_COMMANDS = [
   "buy_list",
   "order_check",
   "rebuild_panel",
+  // Pin-map review: datasheet downloads and page renders per imported footprint.
+  "audit_imported_footprints",
   // Parts workflows: netlist export + catalog scans, EasyEDA/datasheet downloads
   "assign_lcsc",
   "suggest_divider",

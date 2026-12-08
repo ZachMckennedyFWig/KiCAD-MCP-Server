@@ -109,6 +109,10 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   // there (as fab_package does) and never write the design.
   "audit_jlc_preview",
   "order_check",
+  // Pin-map review and the stage audit: they record reviews / baselines / the last run in
+  // <board>.kicad_mcp.json and never write the design (DRC runs on a copy).
+  "audit_imported_footprints",
+  "design_audit",
   // Catalog-only divider maths; datasheet search and page images (downloads go to
   // the cache; datasheet_page writes a file only when given outputPath).
   "suggest_divider",

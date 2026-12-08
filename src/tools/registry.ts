@@ -89,12 +89,14 @@ export const toolCategories: ToolCategory[] = [
   {
     name: "export",
     description:
-      "File export for fabrication and documentation: one-call JLCPCB fab package, JLC preview audit, hand-solder buy list, order-readiness gate, Gerber, PDF, BOM, 3D models",
+      "File export for fabrication and documentation: one-call JLCPCB fab package, JLC preview audit, hand-solder buy list, order-readiness gate, imported-footprint pin-map review, stage-aware design audit, Gerber, PDF, BOM, 3D models",
     tools: [
       "fab_package",
       "audit_jlc_preview",
       "buy_list",
       "order_check",
+      "audit_imported_footprints",
+      "design_audit",
       "export_gerber",
       "export_gerbers",
       "export_drill",

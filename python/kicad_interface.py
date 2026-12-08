@@ -461,6 +461,8 @@ try:
     from commands.fab_package import fab_package
     from commands.jlc_preview_audit import audit_jlc_preview
     from commands.order_tools import buy_list, order_check
+    from commands.pinmap_review import pinmap_review_routes
+    from commands.design_audit import design_audit_routes
     from commands.panelize import rebuild_panel
     from commands.model3d_tools import check_3d_models
     from commands.model_alignment import check_3d_alignment
@@ -716,6 +718,10 @@ class KiCADInterface(SchematicHandlersMixin):
             "buy_list": buy_list,
             "order_check": order_check,
             "rebuild_panel": rebuild_panel,
+            # Imported-footprint pin-map review (MCP_ISSUES #140, wishlist #29) and the
+            # stage-aware audit that runs every lesson-learned check (wishlist #30).
+            **pinmap_review_routes(self),
+            **design_audit_routes(self),
             # 3D model audit (read-only; reads the saved board, the loaded one by default)
             "check_3d_models": lambda params: check_3d_models(params, self._current_board_path()),
             # Placed STEP models against the board top and the courtyard (#53; read-only)
@@ -2080,6 +2086,8 @@ class KiCADInterface(SchematicHandlersMixin):
         "fab_package",
         "jlc_bom_report",
         "order_check",
+        "audit_imported_footprints",
+        "design_audit",
         "net_report",
         "project_status",
         "query_region",
