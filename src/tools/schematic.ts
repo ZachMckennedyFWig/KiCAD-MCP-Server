@@ -762,8 +762,10 @@ edit_schematic_component and set its value to an empty string.`,
     "Connect a component pin to a named net by adding a wire stub and net label at the exact pin endpoint. " +
       "The response includes pin_location (exact pin coords), label_location (where the label was placed), " +
       "and wire_stub (the wire segment added) so you can confirm the placement. " +
-      "scope selects the label kind (default 'local'; 'auto' = global when the net name is " +
-      "already used on another sheet); the response's label_type says which was placed.",
+      "scope selects the label kind (default 'local'; 'global' always places a global label; 'auto' = global " +
+      "when the net name is already used on another sheet). A local request still ends on what already names " +
+      "the net in the project: a global label, or a power symbol of the same kind (label_type power_symbol, " +
+      "with its reference). The response's label_type says which was placed.",
     {
       schematicPath: z.string().describe("Path to the schematic file"),
       componentRef: z.string().describe("Component reference (e.g., U1, R1)"),

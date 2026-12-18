@@ -6,6 +6,17 @@ A Model Context Protocol (MCP) server that enables AI assistants like Claude to 
 reports, pull requests and [discussion](https://github.com/mixelpixx/KiCAD-MCP-Server/discussions)
 are welcome here.
 
+> ## Moving to KiCad 11
+>
+> From **January 1, 2027**, development targets **KiCad 11** (the 10.99 nightly
+> builds today), and the SWIG (`pcbnew`) dependency is being removed in favour of
+> KiCad's IPC API and `kicad-cli`. On KiCad 8, 9 or 10? Pin your current release;
+> existing releases keep working. Details are in the
+> [announcement](https://github.com/mixelpixx/KiCAD-MCP-Server/discussions/682), and
+> the porting work is tracked in
+> [#681](https://github.com/mixelpixx/KiCAD-MCP-Server/issues/681), where help is
+> welcome.
+
 > ## Konnect is now Konnect-EDA, at Orchis.ai
 >
 > **[Konnect-EDA](https://github.com/Orchis-ai-LLC/Konnect-EDA)** grew out of this
@@ -1147,11 +1158,12 @@ throwaway copy.
 - `remove_library_table_entry` - Unregister a library
 - `set_library_table_uri` - Repoint a library that moved
 
-### Footprint Creator (7 tools) and Symbol Creator (8 tools)
+### Footprint Creator (8 tools) and Symbol Creator (8 tools)
 
 Create custom components when existing libraries do not have what you need.
 
 - `create_footprint` / `create_symbol` - Build from scratch with pads/pins
+- `create_footprint_from_image` - Trace PNG or JPEG logos into reusable silkscreen footprints
 - `edit_footprint_pad` - Modify pad properties
 - `add_footprint_3d_model` / `add_component_3d_model` / `import_3d_model` - Attach 3D models
 - `register_footprint_library` / `register_symbol_library` - Register in lib-table

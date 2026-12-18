@@ -123,6 +123,8 @@ export const LONG_RUNNING_COMMANDS = [
   "suggest_schematic_declutter",
   "find_orphaned_wires",
   "find_wires_crossing_symbols",
+  // verifyWithDrc runs kicad-cli DRC with a zone refill on a copy of the board
+  // (budget 480 s in python/commands/routing.py).
   "add_gnd_stitching_vias",
   // Finishing passes: zone refills and whole-board collision/connectivity checks
   "stitch_ground",

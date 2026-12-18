@@ -370,19 +370,20 @@ _Source: `src/tools/library-symbol.ts`_
 
 ---
 
-## Footprint Creator (7 tools)
+## Footprint Creator (8 tools)
 
 _Source: `src/tools/footprint.ts`_
 
-| Tool                         | Description                                                                                                                                     | Discovery   |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| `create_footprint`           | Create custom .kicad_mod footprint (SMD/THT pads, courtyard, silkscreen)                                                                        | `footprint` |
-| `add_footprint_3d_model`     | Attach (or replace) a 3D model — .step/.stp/.wrl — to a .kicad_mod footprint file.                                                              | `footprint` |
-| `import_3d_model`            | Copy a 3D model file (.step/.stp/.wrl/.x3d/.iges) into the project's \*.3dshapes library folder and return a portable ${KIPRJMOD}/...           | `footprint` |
-| `add_component_3d_model`     | Attach a 3D model to one or more PLACED footprints on the open board, live via the KiCAD IPC API (changes appear instantly, no file conflicts). | `footprint` |
-| `edit_footprint_pad`         | Edit pad in existing footprint (size, position, drill, shape)                                                                                   | `footprint` |
-| `register_footprint_library` | Register .pretty library in fp-lib-table                                                                                                        | `library`   |
-| `list_footprint_libraries`   | List available .pretty libraries                                                                                                                | `library`   |
+| Tool                          | Description                                                                                                                                     | Discovery   |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `create_footprint`            | Create custom .kicad_mod footprint (SMD/THT pads, courtyard, silkscreen)                                                                        | `footprint` |
+| `create_footprint_from_image` | Trace a PNG or JPEG logo into a reusable .kicad_mod silkscreen footprint.                                                                       | `footprint` |
+| `add_footprint_3d_model`      | Attach (or replace) a 3D model — .step/.stp/.wrl — to a .kicad_mod footprint file.                                                              | `footprint` |
+| `import_3d_model`             | Copy a 3D model file (.step/.stp/.wrl/.x3d/.iges) into the project's \*.3dshapes library folder and return a portable ${KIPRJMOD}/...           | `footprint` |
+| `add_component_3d_model`      | Attach a 3D model to one or more PLACED footprints on the open board, live via the KiCAD IPC API (changes appear instantly, no file conflicts). | `footprint` |
+| `edit_footprint_pad`          | Edit pad in existing footprint (size, position, drill, shape)                                                                                   | `footprint` |
+| `register_footprint_library`  | Register .pretty library in fp-lib-table                                                                                                        | `library`   |
+| `list_footprint_libraries`    | List available .pretty libraries                                                                                                                | `library`   |
 
 ---
 
