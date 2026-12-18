@@ -676,11 +676,11 @@
         },
         "viaSize": {
           "type": "number",
-          "description": "Via pad diameter in mm (default 0.6)."
+          "description": "Via pad diameter in mm (default 0.6). Refused below the board's minimum via diameter or annular ring."
         },
         "viaDrill": {
           "type": "number",
-          "description": "Via drill diameter in mm (default 0.3). Must be smaller than viaSize."
+          "description": "Via drill diameter in mm (default 0.3). Must be smaller than viaSize; refused below the board's minimum drill."
         },
         "clearance": {
           "type": "number",
@@ -704,6 +704,10 @@
         "edgeMargin": {
           "type": "number",
           "description": "Gap between a via's copper and the board edge in mm (default 0.5)."
+        },
+        "verifyWithDrc": {
+          "type": "boolean",
+          "description": "Check the placed vias with kicad-cli DRC (all rules, custom .kicad_dru ones included) and remove the ones it flags, running DRC again while a type is at kicad-cli's 199-per-type report limit. Rules come from the saved .kicad_pro / .kicad_dru: save the project first if they changed in this session (default false)."
         },
         "maxVias": {
           "type": "integer",
@@ -5825,7 +5829,7 @@
   },
   "connect_to_net": {
     "name": "connect_to_net",
-    "description": "Connect a component pin to a named net by adding a wire stub and net label at the exact pin endpoint. The response includes pin_location (exact pin coords), label_location (where the label was placed), and wire_stub (the wire segment added) so you can confirm the placement. scope selects the label kind (default 'local'; 'auto' = global when the net name is already used on another sheet); the response's label_type says which was placed.",
+    "description": "Connect a component pin to a named net by adding a wire stub and net label at the exact pin endpoint. The response includes pin_location (exact pin coords), label_location (where the label was placed), and wire_stub (the wire segment added) so you can confirm the placement. scope selects the label kind (default 'local'; 'global' always places a global label; 'auto' = global when the net name is already used on another sheet). A local request still ends on what already names the net in the project: a global label, or a power symbol of the same kind (label_type power_symbol, with its reference). The response's label_type says which was placed.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -6236,6 +6240,66 @@
       "required": [
         "libraryPath",
         "name"
+      ],
+      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  "create_footprint_from_image": {
+    "name": "create_footprint_from_image",
+    "description": "Trace a PNG or JPEG logo into a reusable .kicad_mod silkscreen footprint. Crops blank margins, preserves holes and leaves the board untouched.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "imagePath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to a PNG or JPEG file"
+        },
+        "libraryPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Output .pretty directory (created if missing)"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Footprint name without extension"
+        },
+        "width": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 2000,
+          "description": "Visible artwork width in mm. Height scales proportionally."
+        },
+        "threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255,
+          "description": "Pixels darker than this grayscale level become ink (default 128)"
+        },
+        "invert": {
+          "type": "boolean",
+          "description": "Use light pixels as ink. Transparent pixels stay blank (default false)"
+        },
+        "layer": {
+          "type": "string",
+          "enum": [
+            "F.SilkS",
+            "B.SilkS"
+          ],
+          "description": "F.SilkS (default) or B.SilkS, mirrored for reading from the back"
+        },
+        "overwrite": {
+          "type": "boolean",
+          "description": "Replace an existing footprint (default false)"
+        }
+      },
+      "required": [
+        "imagePath",
+        "libraryPath",
+        "name",
+        "width"
       ],
       "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"

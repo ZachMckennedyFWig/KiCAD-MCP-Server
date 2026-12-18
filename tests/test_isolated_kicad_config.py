@@ -1,4 +1,5 @@
-"""In stub mode every test sees KiCad's config variables pointed at its own empty temp directory.
+"""In stub mode every test sees KiCad's config variables pointed at its own empty temp directory
+(empty KiCad version folders only).
 
 Deleting them (the old behaviour) let a test that runs kicad-cli fall back to the user's real config
 (%APPDATA%\\kicad, ~/.config/kicad) and write kicad_common.json there.
@@ -24,7 +25,10 @@ def test_config_vars_point_at_an_empty_temp_dir():
         assert value, f"{var} is not set"
         d = Path(value).resolve()
         assert d.is_dir(), f"{var}={value} is not a directory"
-        assert not any(d.iterdir()), f"{var}={value} is not empty"
+        # Empty KiCad version folders are made up front (so parallel pcbnew
+        # workers don't race to create them); no file may be there.
+        files = [f for f in d.rglob("*") if not f.is_dir()]
+        assert not files, f"{var}={value} is not empty: {files}"
         assert (
             d != home / ".config" and d != home / ".config" / "kicad"
         ), f"{var} is the real config"

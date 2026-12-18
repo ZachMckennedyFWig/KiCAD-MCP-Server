@@ -975,6 +975,15 @@
   {
    "version": "Unreleased",
    "date": null,
+   "section": "New Tools",
+   "text": "create_footprint_from_image converts a PNG or JPEG logo into a reusable silkscreen footprint with a specified width in millimetres.",
+   "tools": [
+    "create_footprint_from_image"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
    "section": "New Features",
    "text": "route_connection {ripupRadius, ripupLocked: true} also rips locked other-net copper (never plane-net copper) for a pin boxed in by an earlier routing tier; ripped nets are re-routed at their original width and re-lock...",
    "tools": [
@@ -2610,6 +2619,25 @@
   {
    "version": "Unreleased",
    "date": null,
+   "section": "New Features",
+   "text": "add_gnd_stitching_vias: verifyWithDrc.",
+   "tools": [
+    "add_gnd_stitching_vias",
+    "run_drc"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "New Features",
+   "text": "add_gnd_stitching_vias refuses a via below the board's minimums.",
+   "tools": [
+    "add_gnd_stitching_vias"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
    "section": "Removed",
    "text": "add_component_annotation (use add_board_text).",
    "tools": [
@@ -3520,6 +3548,24 @@
    "version": "Unreleased",
    "date": null,
    "section": "Bug Fixes",
+   "text": "add_sheet_pin puts the pin name inside the sheet box.",
+   "tools": [
+    "add_sheet_pin"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
+   "text": "add_gnd_stitching_vias: no via on top of an existing drill.",
+   "tools": [
+    "add_gnd_stitching_vias"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
    "text": "export_bom leaves out footprints marked \"Exclude from bill of materials\".",
    "tools": [
     "export_bom"
@@ -3827,6 +3873,63 @@
    "text": "The IPC route_trace reads each point's unit and draws on the requested layer.",
    "tools": [
     "route_trace"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
+   "text": "The IPC route_arc_trace checks the layer against the board, like route_trace.",
+   "tools": [
+    "route_arc_trace",
+    "route_trace",
+    "top_layer"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
+   "text": "connect_to_net uses a power symbol for a power net.",
+   "tools": [
+    "connect_to_net",
+    "label_type",
+    "power_symbol"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
+   "text": "route_pad_to_pad adds the via between a front and a back pad on boards with renamed copper layers.",
+   "tools": [
+    "route_pad_to_pad",
+    "top_layer",
+    "bottom_layer"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
+   "text": "get_component_geometry returns silk_bbox, so check_placement_clearance reports silkscreen overlaps.",
+   "tools": [
+    "get_component_geometry",
+    "silk_bbox",
+    "check_placement_clearance",
+    "silk_overlap",
+    "fab_bbox",
+    "body_bbox"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
+   "text": "The IPC add_copper_pour pours on the requested layer.",
+   "tools": [
+    "add_copper_pour",
+    "add_zone"
    ]
   },
   {

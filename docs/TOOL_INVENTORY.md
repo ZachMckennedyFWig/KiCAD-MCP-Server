@@ -5,9 +5,9 @@
      in this file are preserved, so improving the wording here is safe. -->
 
 **Version:** 2.10.0
-**Tools registered on the server:** 397
-**Tools indexed for keyword discovery:** 397 in 31 categories
-**Last updated:** 2026-12-08
+**Tools registered on the server:** 398
+**Tools indexed for keyword discovery:** 398 in 31 categories
+**Last updated:** 2026-12-18
 
 ## How to read this document
 
@@ -888,7 +888,7 @@ _Source: `src/tools/worker.ts`_
 | `validation.ts`            | File Validation                        | 2       |
 | `library.ts`               | Footprint Libraries and Library Tables | 7       |
 | `library-symbol.ts`        | Symbol Libraries                       | 9       |
-| `footprint.ts`             | Footprint Creator                      | 7       |
+| `footprint.ts`             | Footprint Creator                      | 8       |
 | `symbol-creator.ts`        | Symbol Creator                         | 8       |
 | `datasheet.ts`             | Datasheet Tools                        | 2       |
 | `jlcpcb-api.ts`            | JLCPCB Integration                     | 5       |
@@ -923,11 +923,11 @@ _Source: `src/tools/worker.ts`_
 | `stage-placement.ts`       | stage-placement.ts                     | 3       |
 | `toolboxes.ts`             | toolboxes.ts                           | 3       |
 | `worker.ts`                | worker.ts                              | 1       |
-| **Total**                  |                                        | **397** |
+| **Total**                  |                                        | **398** |
 
 ## Summary by discovery category
 
-These are the categories `search_tools` searches. They cover 397 of the 397 registered tools.
+These are the categories `search_tools` searches. They cover 398 of the 398 registered tools.
 
 | Category                   | Tools indexed |
 | -------------------------- | ------------- |
@@ -954,7 +954,7 @@ These are the categories `search_tools` searches. They cover 397 of the 397 regi
 | `jobs`                     | 6             |
 | `variants`                 | 5             |
 | `validation`               | 2             |
-| `footprint`                | 11            |
+| `footprint`                | 12            |
 | `import`                   | 2             |
 | `jlcpcb`                   | 14            |
 | `parts-registry`           | 3             |
@@ -962,6 +962,6 @@ These are the categories `search_tools` searches. They cover 397 of the 397 regi
 | `gui-driver`               | 12            |
 | `snapshots`                | 6             |
 | `code_mode`                | 2             |
-| **Indexed total**          | **397**       |
+| **Indexed total**          | **398**       |
 | Registered but not indexed | 0             |
-| **Registered total**       | **397**       |
+| **Registered total**       | **398**       |

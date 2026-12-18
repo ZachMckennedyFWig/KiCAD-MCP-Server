@@ -128,6 +128,10 @@ def test_lcsc_number_uses_catalog_url(pdf, monkeypatch):
 
     monkeypatch.setattr(dp, "_download", fake_download)
     monkeypatch.setattr(dp, "_lcsc_url", lambda lcsc, db: f"https://example.com/{lcsc}.pdf")
+    # JLC's signed link is tried first; keep the test offline.
+    import commands.jlc_live as jlc_live
+
+    monkeypatch.setattr(jlc_live, "datasheet_urls", lambda lcsc: [])
     r = dp.datasheet_find({"pdf": "c2040", "text": "PA9"})
     assert r["success"] and seen == ["https://example.com/C2040.pdf"]
     assert r["source"] == "lcsc-download"

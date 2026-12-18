@@ -42,6 +42,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from utils.subprocess_flags import windows_no_console_flags
+
 logger = logging.getLogger("kicad_interface")
 
 STAGES = ("placement", "routing", "preorder", "order")
@@ -786,6 +788,8 @@ def c_git(ctx: Ctx) -> Outcome:
             capture_output=True,
             text=True,
             timeout=15,
+            stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
     except (OSError, subprocess.SubprocessError):
         return Outcome("SKIP", "git not available")
@@ -1034,6 +1038,9 @@ class DesignAudit:
         if not board_path or not Path(str(board_path)).is_file():
             return _fail("No board: open a project (open_project) or pass boardPath")
         board_path = str(board_path)
+        schematic_path = params.get("schematicPath")
+        if schematic_path and not Path(str(schematic_path)).is_file():
+            return _fail(f"schematicPath not found: {schematic_path}")
         if params.get("list"):
             return {
                 "success": True,
@@ -1212,7 +1219,7 @@ def write_report(
             *details,
         ]
     )
-    p.write_text(text + "\n", encoding="utf-8")
+    p.write_text(text + "\n", encoding="utf-8", newline="\n")
     return str(p)
 
 

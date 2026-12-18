@@ -127,6 +127,13 @@ def _no_real_kicad_config(monkeypatch, tmp_path_factory):
     for var in ("KICAD_CONFIG_HOME", "APPDATA", "XDG_CONFIG_HOME"):
         d = root / var.lower()
         d.mkdir()
+        # Create KiCad's per-version folders up front. Worker subprocesses that
+        # load the real pcbnew (test_worker_pool runs four at once) otherwise
+        # race to create them, and the loser shows a modal wx error dialog
+        # ("couldn't be created (error 183)") on the developer's desktop.
+        base = d if var == "KICAD_CONFIG_HOME" else d / "kicad"
+        for version in ("9.0", "10.0", "11.0"):
+            (base / version).mkdir(parents=True, exist_ok=True)
         monkeypatch.setenv(var, str(d))
 
 
