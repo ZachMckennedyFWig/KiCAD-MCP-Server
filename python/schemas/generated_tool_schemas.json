@@ -22405,7 +22405,7 @@
   },
   "set_board_origin": {
     "name": "set_board_origin",
-    "description": "Set the auxiliary (drill/place) origin and/or grid origin of a .kicad_pcb. The aux origin is the datum used by export_drill's drillOrigin:'plot' option and by pick-and-place / plot exports with useAuxOrigin. File-based (LoadBoard -> SaveBoard): if the board is open in the KiCad GUI, a later GUI save will overwrite this edit.",
+    "description": "Set the auxiliary (drill/place) origin and/or grid origin of a .kicad_pcb. The aux origin is the datum used by export_drill's drillOrigin:'plot' option and by pick-and-place / plot exports with useAuxOrigin. When the board is open in KiCad, the board in the editor is changed (save it to write the file); otherwise the .kicad_pcb file is edited directly.",
     "inputSchema": {
       "type": "object",
       "properties": {

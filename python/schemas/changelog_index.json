@@ -985,6 +985,16 @@
    "version": "Unreleased",
    "date": null,
    "section": "New Features",
+   "text": "set_board_origin and get_board_origin now use IPC on the board open in KiCad.",
+   "tools": [
+    "set_board_origin",
+    "get_board_origin"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "New Features",
    "text": "route_connection {ripupRadius, ripupLocked: true} also rips locked other-net copper (never plane-net copper) for a pin boxed in by an earlier routing tier; ripped nets are re-routed at their original width and re-lock...",
    "tools": [
     "route_connection"
@@ -2638,6 +2648,25 @@
   {
    "version": "Unreleased",
    "date": null,
+   "section": "New Features",
+   "text": "summarize_vias and summarize_net_copper work over IPC.",
+   "tools": [
+    "summarize_vias",
+    "summarize_net_copper"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "New Features",
+   "text": "audit_via_nets no longer needs pcbnew.",
+   "tools": [
+    "audit_via_nets"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
    "section": "Removed",
    "text": "add_component_annotation (use add_board_text).",
    "tools": [
@@ -3960,6 +3989,77 @@
    "tools": [
     "create_project",
     "get_design_rules"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
+   "text": "import_svg_logo reads compact arc flags and draws smooth curves right.",
+   "tools": [
+    "import_svg_logo"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
+   "text": "Project footprint libraries are found after open_project, create_project and open_board.",
+   "tools": [
+    "open_project",
+    "create_project",
+    "open_board",
+    "place_component",
+    "get_footprint_info",
+    "search_footprints",
+    "list_library_footprints"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
+   "text": "add_layer keeps the copper layer count even.",
+   "tools": [
+    "add_layer"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
+   "text": "place_component_array accepts the parameters its schema sends.",
+   "tools": [
+    "place_component_array"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
+   "text": "duplicate_component works on KiCad 10.",
+   "tools": [
+    "duplicate_component"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
+   "text": "PCB plot exports work without layers.",
+   "tools": [
+    "export_pcb_pdf",
+    "export_pcb_svg",
+    "export_pcb_dxf"
+   ]
+  },
+  {
+   "version": "Unreleased",
+   "date": null,
+   "section": "Bug Fixes",
+   "text": "export_gerber_single works on KiCad 10.",
+   "tools": [
+    "export_gerber_single"
    ]
   },
   {
